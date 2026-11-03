@@ -1,0 +1,19 @@
+id: "test-plugin"
+name: "Test Plugin"
+version: "0.1.0"
+kae_core_version: ">=0.0.0"
+author: "Test"
+license: "MIT"
+permissions:
+  krm_permissions: ["READ", "INSERT", "MUTATE_ATTRIBUTES"]
+  rg_permissions: ["READ", "MUTATE_EDGES"]
+  kg_permissions: ["READ", "MUTATE_ENTITIES", "MUTATE_EDGES"]
+  allow_network: false
+  max_memory_mb: 512
+  timeout_seconds: 300
+entry_points:
+  analyzer:
+    - class: "test_plugin.analyzer.TestAnalyzer"
+      target_recipe: "default"
+signature: ""
+pubkey_id: ""

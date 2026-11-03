@@ -49,6 +49,7 @@ from src.analyzers.title_page import TitlePageAnalyzer
 from src.analyzers.unknown_resolver import UnknownResolverAnalyzer
 from src.analyzers.vision_fallback import VisionFallbackAnalyzer
 
+
 def create_default_pipeline() -> List[BaseAnalyzer]:
     return [
         NormalizationAnalyzer(),
@@ -119,6 +120,26 @@ def create_default_pipeline() -> List[BaseAnalyzer]:
         ReadingOrderAnalyzer(),
     ]
 
+
+def create_pipeline_with_plugins(plugins_dir: str) -> List[BaseAnalyzer]:
+    """Create a pipeline that includes the default analyzers plus any discovered plugin analyzers.
+
+    Args:
+        plugins_dir: Path to the directory containing plugin packages.
+
+    Returns:
+        A list of BaseAnalyzer instances (default + plugin analyzers).
+    """
+    from pathlib import Path
+    from src.analyzers.pipeline import PipelineRunner
+
+    pipeline = create_default_pipeline()
+    runner = PipelineRunner(pipeline)
+    plugin_analyzers = runner._load_plugin_analyzers(Path(plugins_dir))
+    pipeline.extend(plugin_analyzers)
+    return pipeline
+
+
 __all__ = [
     "AlgorithmDetectorAnalyzer",
     "AnalyzerManifest",
@@ -160,4 +181,5 @@ __all__ = [
     "UnknownResolverAnalyzer",
     "VisionFallbackAnalyzer",
     "create_default_pipeline",
+    "create_pipeline_with_plugins",
 ]
