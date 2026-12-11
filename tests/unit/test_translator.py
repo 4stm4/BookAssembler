@@ -20,6 +20,7 @@ from src.krm.models import (
     ParagraphBlock,
     StyledTextSpan,
     TableBlock,
+    TableCell,
     TextLineInline,
     TocEntryBlock,
     VisualLayout,
@@ -146,6 +147,19 @@ class TestJob:
         agent.clear()
         T.translate_document(doc, RU, [EDGE])
         assert agent == [("edge", "The accumulator holds the sum.")]
+
+    def test_audit_checks_source_coverage_without_reusing_a_stale_prompt(self, agent):
+        paragraph = para("The accumulator holds the result.")
+        doc = book(paragraph)
+        T.translate_document(doc, RU, [EDGE])
+        doc.metadata["translation_glossary"] = {"accumulator": "аккумулятор"}
+
+        assert T.translation_completeness(doc, RU)["translated"] == 1
+        assert T.translation_completeness(doc, RU, require_current_prompt=True)["translated"] == 0
+        assert T.translate_document(doc, RU, [EDGE]).done == 1
+
+        paragraph.inlines[0].spans[0].text = "The accumulator holds the sum."
+        assert T.translation_completeness(doc, RU)["translated"] == 0
 
     def test_no_reply_records_nothing(self, monkeypatch):
         monkeypatch.setattr(T, "_call_target", lambda target, prompt: None)
@@ -366,6 +380,69 @@ class TestApi:
 
         again = tc.post(f"/api/v1/jobs/{job_id}/translate/start", json={"target_lang": RU}).json()
         assert again["cached"] == 1
+
+    def test_reloaded_krm_keeps_the_audit_and_cell_translation_cache(self, tmp_path, monkeypatch, agent):
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+
+        from src.adapters.pdf_adapter import PdfSourceAdapter
+        from src.analyzers.pipeline import PipelineRunner
+        from src.api.app import create_app
+
+        paragraph = para("The stack pointer is in-", "cremented by one.")
+        label = para("Supply voltage in standby.")
+        label.visual_layout = None
+        table = TableBlock(grid=[[TableCell(content=[label])]], row_count=1, column_count=1)
+        doc = book(paragraph, table)
+        doc.metadata["translation_glossary"] = {"voltage": "напряжение"}
+
+        monkeypatch.setenv("KAE_DATA_DIR", str(tmp_path / "kae"))
+        monkeypatch.setenv("KAE_SSD_PATH", str(tmp_path / "ssd"))
+        monkeypatch.setenv("KAE_PYJOBKIT_BACKEND", "memory")
+        monkeypatch.setattr(PdfSourceAdapter, "parse", lambda *_: doc)
+        monkeypatch.setattr(PipelineRunner, "execute", lambda *_, **_kwargs: None)
+        monkeypatch.setattr(T, "translation_targets", lambda: [EDGE])
+        with TestClient(create_app()) as tc:
+            upload = tc.post("/api/v1/documents/upload", files={"file": ("example.pdf", b"test", "application/pdf")})
+            assert upload.status_code == 201
+            job_id = upload.json()["job_id"]
+            job = f"/api/v1/jobs/{job_id}"
+            self.wait_done(tc, job_id)
+            assert tc.get(f"{job}/status").json()["status"] == "COMPLETED"
+            start = tc.post(f"{job}/translate/start", json={"target_lang": RU})
+            assert start.status_code == 200
+            self.wait_done(tc, job_id)
+            audit = tc.get(f"{job}/translate/audit").json()
+            assert (audit["translated"], audit["total"]) == (2, 2)
+
+        with TestClient(create_app()) as tc:
+            assert tc.get(f"{job}/translate/audit").json() == audit
+            reloaded_table = tc.get(f"{job}/result").json()["containers"][0]["children"][1]
+            assert reloaded_table["rows"] == [["Supply voltage in standby."]]
+            assert "_grid" not in reloaded_table
+            resume = tc.post(f"{job}/translate/start", json={"target_lang": RU}).json()
+            assert (resume["cached"], resume["total_units"]) == (2, 2)
+        assert len(agent) == 2
+
+    def test_audit_assigns_legacy_cells_without_geometry_to_the_table_page(self, tmp_path, monkeypatch):
+        import json
+
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+        from src.api.app import create_app
+
+        monkeypatch.setenv("KAE_DATA_DIR", str(tmp_path))
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        (docs / "table.json").write_text(json.dumps({
+            "containers": [{"type": "ContainerUnit", "children": [{
+                "type": "TableBlock", "page_index": 3, "rows": [["Supply voltage"]],
+            }]}],
+        }))
+        with TestClient(create_app()) as tc:
+            audit = tc.get("/api/v1/jobs/table/translate/audit").json()
+        assert audit["missing_by_page"] == {"4": 1}
+        assert audit["missing_pages"] == [4]
 
     def test_the_book_is_not_assembled_while_it_is_being_translated(self, client, monkeypatch):
         tc, job_id, _ = client

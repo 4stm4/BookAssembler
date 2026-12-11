@@ -82,6 +82,7 @@ from src.krm.models import (
     KnowledgeDocument,
     ListBlock,
     ListItemBlock,
+    MathInline,
     ParagraphBlock,
     SidebarBlock,
     TocEntryBlock,
@@ -336,7 +337,7 @@ def create_app() -> FastAPI:
             out.append(entry)
         return out if len(out) > 1 else []
 
-    def _serialize_document(doc: KnowledgeDocument) -> Dict[str, Any]:
+    def _serialize_document(doc: KnowledgeDocument, *, for_storage: bool = False) -> Dict[str, Any]:
         def _first_page(node: Any) -> Optional[int]:
             """Smallest page index found anywhere in this node's subtree."""
             vl = getattr(node, "visual_layout", None)
@@ -393,8 +394,7 @@ def create_app() -> FastAPI:
 
         def serialize_node(node: Any) -> Dict[str, Any]:
             result = _serialize_body(node)
-            # Uniformly attach real page/bbox/style from visual_layout (RFC 0002),
-            # falling back to subtree's first page so every node keeps a page number.
+            # Store real geometry (RFC 0002). The editor can also use inferred pages.
             _layout_into(result, node)
             # Per-line geometry, for any block whose inlines kept it. A block is
             # one PDF text block, which can span several laid-out lines; without
@@ -404,7 +404,9 @@ def create_app() -> FastAPI:
                 lines = _serialize_lines(node)
                 if lines:
                     result["lines"] = lines
-            if "page_index" not in result:
+            if for_storage and isinstance(node, (ParagraphBlock, UnknownBlock)):
+                result["_inlines"] = [_serialize_inline(inline) for inline in node.inlines]
+            if not for_storage and "page_index" not in result:
                 cp = _first_page(node)
                 if cp is not None:
                     result["page_index"] = cp
@@ -421,6 +423,21 @@ def create_app() -> FastAPI:
                 slim = {k: v for k, v in md.items() if k not in ("tombstone_reason",)}
                 if slim:
                     result["metadata"] = slim
+            return result
+
+        def _serialize_inline(inline: Any) -> Dict[str, Any]:
+            # Joining span strings loses boundaries and dropping line breaks
+            # loses dehyphenation. Both change the source hash on reload.
+            if isinstance(inline, MathInline):
+                result = {"latex_code": inline.latex_code}
+            else:
+                spans = []
+                for span in inline.spans:
+                    item = {"text": span.text}
+                    _layout_into(item, span)
+                    spans.append(item)
+                result = {"spans": spans}
+            _layout_into(result, inline)
             return result
 
         def _serialize_body(node: Any) -> Dict[str, Any]:
@@ -440,9 +457,6 @@ def create_app() -> FastAPI:
                 }
                 if node.semantic_type:
                     result["semantic_type"] = node.semantic_type
-                cp = _first_page(node)
-                if cp is not None:
-                    result["page_index"] = cp
                 return result
             elif isinstance(node, BlankPageBlock):
                 result = {
@@ -664,6 +678,14 @@ def create_app() -> FastAPI:
                     "rows": rows,
                     "confidence_score": node.confidence_score,
                 }
+                if for_storage:
+                    result["_grid"] = [[serialize_node(cell) for cell in row] for row in node.grid]
+                    result["_table_shape"] = {
+                        "row_count": node.row_count,
+                        "column_count": node.column_count,
+                        "caption_id": node.caption_id,
+                        "span_map": list(node.span_map.items()),
+                    }
                 vl = getattr(node, "visual_layout", None)
                 if vl:
                     if hasattr(vl, "page_or_screen_index"):
@@ -672,6 +694,22 @@ def create_app() -> FastAPI:
                     if bb:
                         result["bbox"] = [bb.x0, bb.y0, bb.x1, bb.y1]
                 return result
+            elif isinstance(node, TableCell):
+                return {
+                    "id": node.id,
+                    "type": "TableCell",
+                    "content": [
+                        serialize_node(child) for child in node.content
+                        if not getattr(child, "is_tombstoned", False)
+                    ],
+                    "row_span": node.row_span,
+                    "col_span": node.col_span,
+                    "border_top": node.border_top,
+                    "border_right": node.border_right,
+                    "border_bottom": node.border_bottom,
+                    "border_left": node.border_left,
+                    "confidence_score": node.confidence_score,
+                }
             elif isinstance(node, EphemeraBlock):
                 return {
                     "id": node.id,
@@ -738,7 +776,8 @@ def create_app() -> FastAPI:
             serialize_node(c) for c in doc.root_containers
             if not getattr(c, "is_tombstoned", False)
         ]
-        _fill_pages(serialized, [None])
+        if not for_storage:
+            _fill_pages(serialized, [None])
 
         semantic = []
         for su in getattr(doc, "semantic_units", []) or []:
@@ -756,7 +795,7 @@ def create_app() -> FastAPI:
                     entry[attr] = val
             semantic.append(entry)
 
-        return {
+        data = {
             "title": doc.title,
             "source_uri": doc.source_uri,
             "source_type": doc.source_type,
@@ -765,6 +804,12 @@ def create_app() -> FastAPI:
             "containers": serialized,
             "semantic_units": semantic,
         }
+        if for_storage:
+            metadata = doc.metadata or {}
+            data["_translation_metadata"] = {
+                key: metadata[key] for key in ("translation_glossary", "ocr_missing_pages") if key in metadata
+            }
+        return data
 
     def _rebuild_document(data: Dict[str, Any]) -> KnowledgeDocument:
         def _layout_from(n: Dict[str, Any], pg: int) -> Any:
@@ -799,6 +844,8 @@ def create_app() -> FastAPI:
             §5.4). Rebuilding a paragraph from its joined text alone put every
             line of it in one box: after a restart the editor could no longer
             lay a scanned page's lines over the scan."""
+            if "_inlines" in n:
+                return [_restore_inline(line) for line in n["_inlines"]]
             lines = n.get("lines")
             pg = n.get("page_index")
             if not isinstance(lines, list) or not lines or pg is None:
@@ -810,6 +857,19 @@ def create_app() -> FastAPI:
                 inline.visual_layout = vl
                 out.append(inline)
             return out
+
+        def _restore_inline(line: Dict[str, Any]) -> Any:
+            if "latex_code" in line:
+                inline = MathInline(latex_code=line["latex_code"])
+            else:
+                spans = []
+                for item in line["spans"]:
+                    span = StyledTextSpan(text=item["text"])
+                    _restore_layout(span, item)
+                    spans.append(span)
+                inline = TextLineInline(spans=spans)
+            _restore_layout(inline, line)
+            return inline
 
         def _restore_layout(node: Any, n: Dict[str, Any]) -> None:
             pg = n.get("page_index")
@@ -841,10 +901,12 @@ def create_app() -> FastAPI:
                     c.children.append(rebuild_node(ch))
                 return c
             elif t in ("ParagraphBlock", "UnknownBlock"):
+                inlines = _restore_lines(n)
+                if inlines is None:
+                    inlines = [TextLineInline(spans=[StyledTextSpan(text=n.get("text", ""))])]
                 p = (ParagraphBlock if t == "ParagraphBlock" else UnknownBlock)(
                     confidence_score=n.get("confidence_score", 1.0),
-                    inlines=_restore_lines(n)
-                    or [TextLineInline(spans=[StyledTextSpan(text=n.get("text", ""))])],
+                    inlines=inlines,
                 )
                 p.id = n.get("id", p.id)
                 _restore_layout(p, n)
@@ -875,7 +937,7 @@ def create_app() -> FastAPI:
                 # A title page is drawn line by line — its arrangement is what
                 # makes it one (RFC 0021 §5.4); keep the lines' boxes.
                 restored = _restore_lines(n)
-                if restored:
+                if restored is not None:
                     tp.inlines = restored
                 elif text:
                     tp.inlines = [TextLineInline(spans=[StyledTextSpan(text=text)])]
@@ -982,21 +1044,33 @@ def create_app() -> FastAPI:
                 _restore_layout(lb, n)
                 return lb
             elif t == "TableBlock":
-                grid = []
-                for row in n.get("rows", []):
-                    cells = []
-                    for cell_text in row:
-                        cell = TableCell(
-                            content=[ParagraphBlock(
-                                inlines=[TextLineInline(spans=[StyledTextSpan(text=cell_text)])]
-                            )]
-                        )
-                        cells.append(cell)
-                    grid.append(cells)
-                tb = TableBlock(grid=grid, confidence_score=n.get("confidence_score", 1.0))
+                if "_grid" in n:
+                    grid = [[rebuild_node(cell) for cell in row] for row in n["_grid"]]
+                else:
+                    grid = [[TableCell(content=[ParagraphBlock(
+                        inlines=[TextLineInline(spans=[StyledTextSpan(text=text)])]
+                    )]) for text in row] for row in n.get("rows", [])]
+                shape = n.get("_table_shape") or {}
+                tb = TableBlock(
+                    grid=grid, confidence_score=n.get("confidence_score", 1.0),
+                    row_count=shape.get("row_count", len(grid)),
+                    column_count=shape.get("column_count", max(map(len, grid), default=0)),
+                    caption_id=shape.get("caption_id"),
+                    span_map={tuple(position): tuple(origin) for position, origin in shape.get("span_map", [])},
+                )
                 tb.id = n.get("id", tb.id)
                 _restore_layout(tb, n)
                 return tb
+            elif t == "TableCell":
+                cell = TableCell(
+                    id=n["id"], content=[rebuild_node(child) for child in n.get("content", [])],
+                    row_span=n.get("row_span", 1), col_span=n.get("col_span", 1),
+                    border_top=n.get("border_top", False), border_right=n.get("border_right", False),
+                    border_bottom=n.get("border_bottom", False), border_left=n.get("border_left", False),
+                    confidence_score=n.get("confidence_score", 1.0),
+                )
+                _restore_layout(cell, n)
+                return cell
             elif t == "EphemeraBlock":
                 eb = EphemeraBlock(
                     ephemera_type=n.get("ephemera_type", "header"),
@@ -1050,6 +1124,7 @@ def create_app() -> FastAPI:
             source_uri=data.get("_source_uri", data.get("source_uri", "")),
             source_type=data.get("_source_type", data.get("source_type", "pdf")),
             metadata={
+                **(data.get("_translation_metadata") or {}),
                 "page_count": data.get("page_count", 0),
                 # Without them the editor falls back to drawing every page as A4.
                 **({"page_sizes_pt": data["page_sizes_pt"]} if data.get("page_sizes_pt") else {}),
@@ -1151,7 +1226,7 @@ def create_app() -> FastAPI:
 
     def _persist_doc(job_id: str, doc: KnowledgeDocument, analyzed: bool = True) -> None:
         path = os.path.join(_docs_dir, f"{job_id}.json")
-        data = _serialize_document(doc)
+        data = _serialize_document(doc, for_storage=True)
         data["_source_uri"] = doc.source_uri
         data["_source_type"] = doc.source_type
         # False for the adapter's output saved before the pipeline runs: if
@@ -2432,7 +2507,7 @@ def create_app() -> FastAPI:
                 raise HTTPException(status_code=409, detail="Translation start cancelled")
             if not targets:
                 raise HTTPException(status_code=503, detail="No reachable translation agent")
-            audit = translation_completeness(doc, body.target_lang)
+            audit = translation_completeness(doc, body.target_lang, require_current_prompt=True)
             cached, total = audit["translated"], audit["total"]
             progress_store[job_id] = {
                 "step": cached,

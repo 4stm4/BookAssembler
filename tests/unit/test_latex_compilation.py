@@ -19,6 +19,20 @@ def test_recognized_degree_uses_document_preamble():
     assert table_latex in tex
 
 
+@pytest.mark.parametrize("environment", ["tabular", "tabular*", "longtable"])
+def test_recognized_inline_tables_are_fit_to_line_width(environment):
+    width = r"{\linewidth}" if environment == "tabular*" else ""
+    table_latex = rf"\begin{{{environment}}}{width}{{ll}} Input & Output \end{{{environment}}}"
+    table = TableBlock(metadata={"latex": table_latex})
+    document = KnowledgeDocument(root_containers=[ContainerUnit(children=[table])])
+
+    tex = latex_builder.build_latex(document, target_lang="Russian")
+
+    assert r"\ifdim\wd\kaeTableBox>\linewidth" in tex
+    assert table_latex in tex
+    assert (f"\\kaeFitTable{{%\n{table_latex}" in tex) == (environment != "longtable")
+
+
 @pytest.mark.parametrize("failed_pass", [1, 2])
 @pytest.mark.parametrize("previous_build", [False, True])
 def test_failed_pass_never_publishes_partial_pdf(monkeypatch, tmp_path, failed_pass, previous_build):

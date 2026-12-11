@@ -62,6 +62,15 @@ _PREAMBLE = r"""\documentclass[11pt]{book}
 \usepackage{graphicx}
 % Recognized tables can contain \degree, including inside math mode.
 \providecommand{\degree}{\ensuremath{{}^{\circ}}}
+% Keep a recognized tabular at its natural width whenever it fits.
+\newsavebox{\kaeTableBox}
+\newcommand{\kaeFitTable}[1]{%
+  \sbox{\kaeTableBox}{#1}%
+  \ifdim\wd\kaeTableBox>\linewidth
+    \resizebox{\linewidth}{!}{\usebox{\kaeTableBox}}%
+  \else
+    \usebox{\kaeTableBox}%
+  \fi}
 % A box of no height or no width has no size to scale from: an underscore
 % OCR read on its own ("\_") stands wholly under the baseline, height 0pt,
 % and \resizebox{w}{\height}{\_} stopped the whole build with graphics'
@@ -755,6 +764,17 @@ def _crop_source_figure_png(node: Any) -> Optional[str]:
         return None
 
 
+def _render_recognized_table(latex: str) -> str:
+    safe = _sanitize_latex_fragment(latex).strip()
+    # A tabular is an inline box. Float and multipage environments need to
+    # stay in vertical mode so they can still break across pages.
+    for environment in ("tabular", "tabular*"):
+        if safe.startswith(f"\\begin{{{environment}}}") and safe.endswith(f"\\end{{{environment}}}"):
+            safe = f"\\kaeFitTable{{%\n{safe}\n}}"
+            break
+    return "\\par\\smallskip\\begin{center}\n\\footnotesize\n" + safe + "\n\\end{center}\\par\\smallskip\n"
+
+
 def _render_translated_table(table: TableBlock, target_lang: str) -> str:
     """Render a TableBlock using translated cell segments (RFC 0021).
 
@@ -774,9 +794,7 @@ def _render_translated_table(table: TableBlock, target_lang: str) -> str:
 
             llm_translated = _translated(table, recognized, target_lang)
             if llm_translated != recognized and table_translation_preserves_structure(recognized, llm_translated):
-                safe = _sanitize_latex_fragment(llm_translated.strip())
-                return "\\par\\smallskip\\begin{center}\n\\footnotesize\n" + safe + "\n\\end{center}\\par\\smallskip\n"
-            safe = _sanitize_latex_fragment(recognized)
+                return _render_recognized_table(llm_translated)
             # Translate common column header words inside recognized LaTeX tables.
             if target_lang.strip().lower() in ("ru", "russian", "русский"):
                 for eng, rus in (
@@ -801,8 +819,8 @@ def _render_translated_table(table: TableBlock, target_lang: str) -> str:
                     ("Input Capacitance", "Входная ёмкость"),
                     ("Output Capacitance", "Выходная ёмкость"),
                 ):
-                    safe = safe.replace(eng, rus)
-            return "\\par\\smallskip\\begin{center}\n\\footnotesize\n" + safe + "\n\\end{center}\\par\\smallskip\n"
+                    recognized = recognized.replace(eng, rus)
+            return _render_recognized_table(recognized)
     if not grid:
         return _render_table(table)
 

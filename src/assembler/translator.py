@@ -290,7 +290,7 @@ def extract_book_glossary(
 
     counts: Counter[str] = Counter()
     for container in getattr(doc, "root_containers", None) or []:
-        for kind, node in _walk(container):
+        for kind, node, _ in _walk(container):
             if kind == "table_latex":
                 continue
             txt = source_text(kind, node)
@@ -358,28 +358,28 @@ def source_text(kind: str, node: Any) -> str:
     return join_lines(_line_text(i) for i in (node.inlines or []))
 
 
-def _walk(node: Any) -> Iterator[Tuple[str, Any]]:
-    """Translatable nodes in reading order. Code, formulas, tables and figures
-    are atomic and go through as they are (RFC 0021 §2.3)."""
+def _walk(node: Any) -> Iterator[Tuple[str, Any, Optional[int]]]:
+    """Translatable nodes in reading order, with their source page for audit."""
     if getattr(node, "is_tombstoned", False):
         return  # RFC 0001 §2.4: tombstoned nodes are excluded from output
+    page = _page(node)
     if isinstance(node, ContainerUnit):
         # the container that stands for the document has no heading set,
         # and none to translate (its title a file's name as often)
         if node.title and node.semantic_type != DOCUMENT_CONTAINER:
-            yield "title", node
+            yield "title", node, page
         for child in node.children:
             yield from _walk(child)
     elif isinstance(node, ParagraphBlock):
-        yield "paragraph", node
+        yield "paragraph", node, page
     elif isinstance(node, TocEntryBlock):
-        yield "toc", node
+        yield "toc", node, page
     elif isinstance(node, CaptionBlock):
-        yield "caption", node
+        yield "caption", node, page
     elif isinstance(node, FootnoteBlock):
-        yield "footnote", node
+        yield "footnote", node, page
     elif isinstance(node, BibEntryBlock):
-        yield "bibentry", node
+        yield "bibentry", node, page
     elif isinstance(node, ListBlock):
         for item in node.items:
             if not getattr(item, "is_tombstoned", False):
@@ -395,7 +395,7 @@ def _walk(node: Any) -> Iterator[Tuple[str, Any]]:
         if recognized:
             rec_rows = recognized.count("\\\\")
             if not grid or (len(grid) <= 2 and rec_rows >= len(grid) + 2):
-                yield "table_latex", node
+                yield "table_latex", node, page
                 return
         _SKIP_MNEMONICS = {
             "VCC", "GND", "STB", "CLR", "INT", "CLK", "OUT", "DS1", "DS2", "MD",
@@ -408,7 +408,10 @@ def _walk(node: Any) -> Iterator[Tuple[str, Any]]:
                         txt = source_text("table_cell", child).strip()
                         words = re.findall(r"[A-Za-z]{3,}", txt)
                         if any(w.upper() not in _SKIP_MNEMONICS for w in words):
-                            yield "table_cell", child
+                            # Legacy snapshots have plain cell strings and no
+                            # cell geometry. The table still identifies the page.
+                            cell_page = next((p for p in (_page(child), _page(cell), page) if p is not None), None)
+                            yield "table_cell", child, cell_page
 
 
 # ── units ───────────────────────────────────────────────────────────────────
@@ -421,6 +424,7 @@ class Unit:
     blocks: List[Any]
     texts: List[str]
     text: str
+    page_index: Optional[int] = None
     attempts: int = 0
     failed_models: Set[str] = field(default_factory=set)
 
@@ -464,11 +468,11 @@ _WORDLIKE = re.compile(r"[^\W\d_]{3,}")
 def collect_units(doc: KnowledgeDocument) -> List[Unit]:
     units: List[Unit] = []
     for container in doc.root_containers:
-        for kind, node in _walk(container):
+        for kind, node, page in _walk(container):
             text = source_text(kind, node)
             if not _WORDLIKE.search(text):
                 continue
-            unit = Unit(kind, [node], [text], text)
+            unit = Unit(kind, [node], [text], text, page_index=page)
             if units and _continues(units[-1], unit):
                 prev = units[-1]
                 prev.blocks.append(node)
@@ -557,14 +561,8 @@ def _record_merged(block: Any, head: Any, original: str, target_lang: str, promp
     }
 
 
-def is_translated(
-    unit: Unit,
-    target_lang: str,
-    *,
-    glossary: Optional[Dict[str, str]] = None,
-    protected_terms: Optional[List[str]] = None,
-) -> bool:
-    """Done already: made from this very text with this very prompt."""
+def _covers_source(unit: Unit, target_lang: str) -> bool:
+    """Check whether a stored segment covers the current source unit."""
     seg = _segment(unit.head, target_lang)
     if not seg.get("target_text"):
         return False
@@ -574,13 +572,24 @@ def is_translated(
         return False
     if (seg.get("lineage") or {}).get("input_hash") != _sha(unit.text):
         return False
+    return all(_segment(b, target_lang).get("merged_into") == unit.head.id
+               for b in unit.blocks[1:])
+
+
+def is_translated(
+    unit: Unit,
+    target_lang: str,
+    *,
+    glossary: Optional[Dict[str, str]] = None,
+    protected_terms: Optional[List[str]] = None,
+) -> bool:
+    """Reuse a cached translation only with the same source and prompt."""
+    if not _covers_source(unit, target_lang):
+        return False
     prompt = _build_unit_prompt(
         unit, target_lang, glossary=glossary, protected_terms=protected_terms
     )
-    if (seg.get("transformation") or {}).get("prompt_hash") != _sha(prompt):
-        return False
-    return all(_segment(b, target_lang).get("merged_into") == unit.head.id
-               for b in unit.blocks[1:])
+    return (_segment(unit.head, target_lang).get("transformation") or {}).get("prompt_hash") == _sha(prompt)
 
 
 def _record_unit(unit: Unit, translated: str, target_lang: str, prompt: str, target: "Target") -> None:
@@ -950,21 +959,31 @@ def translate_document(
     return stats
 
 
-def translation_completeness(doc: KnowledgeDocument, target_lang: str) -> Dict[str, Any]:
-    """Audit translation coverage across all translatable units and pages."""
+def translation_completeness(
+    doc: KnowledgeDocument, target_lang: str, *, require_current_prompt: bool = False,
+) -> Dict[str, Any]:
+    """Audit stored coverage, or count reusable units for a new translation run."""
     units = collect_units(doc)
-    book_glossary, protected_terms = extract_book_glossary(doc, target_lang)
+    if require_current_prompt:
+        book_glossary, protected_terms = extract_book_glossary(doc, target_lang)
+
+        def covers(unit: Unit) -> bool:
+            return is_translated(unit, target_lang, glossary=book_glossary, protected_terms=protected_terms)
+    else:
+        def covers(unit: Unit) -> bool:
+            return _covers_source(unit, target_lang)
+
     translated_units = 0
     models: Set[str] = set()
     missing_by_page: Dict[int, int] = {}
     for u in units:
-        if is_translated(u, target_lang, glossary=book_glossary, protected_terms=protected_terms):
+        if covers(u):
             translated_units += 1
             model = (_segment(u.head, target_lang).get("transformation") or {}).get("model") or ""
             if model:
                 models.add(model)
         else:
-            pg = _page(u.head)
+            pg = u.page_index
             page_num = (pg + 1) if pg is not None else 0
             missing_by_page[page_num] = missing_by_page.get(page_num, 0) + 1
     total = len(units)
