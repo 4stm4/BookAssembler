@@ -39,7 +39,7 @@ export class KAEApiClient {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           content: content || '',
-          source_uri: sourceUri || 'upload://document.txt',
+          source_uri: sourceUri || 'workspace://document.txt',
         }),
       });
       if (!res.ok) {
@@ -244,6 +244,54 @@ export class KAEApiClient {
     return res.json();
   }
 
+  async reconstructDiagram(
+    jobId: string,
+    blockId: string,
+    targetLang = 'Russian',
+    force = false,
+  ): Promise<{
+    status: string;
+    block_id: string;
+    model: {
+      title: string;
+      diagram_type: string;
+      summary: string;
+      nodes: Array<{ id: string; label: string; kind: string; gate?: string | null }>;
+      edges: Array<{ from: string; to: string; label?: string }>;
+      signals: Array<{ name: string; direction: string; description: string }>;
+    };
+    mermaid: string;
+    tikz: string;
+    summary: string;
+    agent_model?: string;
+    verified?: boolean;
+  }> {
+    const res = await fetch(`${API_BASE}/jobs/${jobId}/diagram/${blockId}/reconstruct`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target_lang: targetLang, force }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(err.detail || 'Не удалось распознать схему');
+    }
+    return res.json();
+  }
+
+  async reconstructAllDiagrams(
+    jobId: string,
+    targetLang = 'Russian',
+    force = false,
+  ): Promise<{ status: string; total: number; reconstructed: number }> {
+    const res = await fetch(`${API_BASE}/jobs/${jobId}/diagrams/reconstruct-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target_lang: targetLang, force }),
+    });
+    if (!res.ok) throw new Error(`Failed to reconstruct diagrams: ${res.statusText}`);
+    return res.json();
+  }
+
   async translatePage(jobId: string, pageNumber: number, sourceText: string): Promise<{ translated_text: string; page_number: number }> {
     const res = await fetch(`${API_BASE}/jobs/${jobId}/translate`, {
       method: 'POST',
@@ -271,17 +319,17 @@ export class KAEApiClient {
     return res.json();
   }
 
-  async getAgentConfig(): Promise<{ agents: Array<{ name: string; host: string; kind?: string; roles?: string[]; models: string[]; active_model: string; available: boolean; runner?: string; runner_url?: string; queue_depth?: number }> }> {
+  async getAgentConfig(): Promise<{ agents: Array<{ name: string; host: string; kind?: string; roles?: string[]; api_key_env?: string; models: string[]; active_model: string; available: boolean; runner?: string; runner_url?: string; queue_depth?: number }> }> {
     const res = await fetch(`${API_BASE}/agents/config`);
     if (!res.ok) throw new Error(`Failed to get agent config: ${res.statusText}`);
     return res.json();
   }
 
-  async addAgent(name: string, host: string): Promise<{ status: string }> {
+  async addAgent(name: string, host: string, kind = 'ollama', api_key_env = ''): Promise<{ status: string }> {
     const res = await fetch(`${API_BASE}/agents/config`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, host }),
+      body: JSON.stringify({ name, host, kind, ...(api_key_env ? { api_key_env } : {}) }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: res.statusText }));
@@ -290,11 +338,11 @@ export class KAEApiClient {
     return res.json();
   }
 
-  async updateAgent(name: string, host: string, active_model: string, roles?: string[], kind?: string): Promise<{ status: string }> {
+  async updateAgent(name: string, host: string, active_model: string, roles?: string[], kind?: string, api_key_env?: string): Promise<{ status: string }> {
     const res = await fetch(`${API_BASE}/agents/config`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, host, active_model, roles, kind }),
+      body: JSON.stringify({ name, host, active_model, roles, kind, ...(api_key_env !== undefined ? { api_key_env } : {}) }),
     });
     if (!res.ok) throw new Error(`Failed to update agent: ${res.statusText}`);
     return res.json();

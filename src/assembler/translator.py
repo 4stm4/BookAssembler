@@ -21,14 +21,15 @@ instead of passing English off as Russian.
 Assembly (`assemble_book`) only renders; it never calls a model.
 """
 
+from collections import Counter
 import hashlib
 import logging
 import os
 import queue
 import re
 import threading
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from src.agents.text import generate_text
 from src.krm.models import (
@@ -42,6 +43,7 @@ from src.krm.models import (
     ListBlock,
     MathInline,
     ParagraphBlock,
+    TableBlock,
     TitlePageBlock,
     TocEntryBlock,
 )
@@ -159,6 +161,16 @@ _GLOSSARY: dict[str, dict[str, str]] = {
         "loader": "загрузчик",
         "monitor": "монитор",
         "simulator": "симулятор",
+        "D.C. and operating characteristics": "характеристики по постоянному току и эксплуатационные параметры",
+        "A.C. characteristics": "динамические характеристики (по переменному току)",
+        "pin description": "описание выводов",
+        "package configuration": "конфигурация корпуса",
+        "test load circuit": "схема испытательной нагрузки",
+        "test conditions": "условия испытаний",
+        "waveforms": "временные диаграммы",
+        "24 Pin DIP": "24-выводной корпус DIP",
+        "device select logic": "логика выбора устройства",
+        "service request flip-flop": "триггер запроса обслуживания",
     },
 }
 
@@ -171,7 +183,23 @@ def _glossary_block(target_lang: str) -> str:
     return "Glossary (use these terms):\n" + "\n".join(lines) + "\n\n"
 
 
-def _build_translate_prompt(text: str, target_lang: str) -> str:
+def _build_translate_prompt(
+    text: str,
+    target_lang: str,
+    *,
+    glossary: Optional[Dict[str, str]] = None,
+    protected_terms: Optional[List[str]] = None,
+) -> str:
+    extra = ""
+    if glossary:
+        glines = [f"  {eng} → {loc}" for eng, loc in sorted(glossary.items())]
+        extra += "Book glossary:\n" + "\n".join(glines) + "\n\n"
+    if protected_terms:
+        extra += (
+            "Protected technical terms (keep verbatim, do not translate): "
+            + ", ".join(protected_terms)
+            + "\n\n"
+        )
     return (
         f"You are translating a technical book on computers and programming into {target_lang}.\n"
         "Rules:\n"
@@ -184,8 +212,97 @@ def _build_translate_prompt(text: str, target_lang: str) -> str:
         "- Translate everything and add nothing. Output only the translation: "
         "no notes, quotes or explanations.\n\n"
         f"{_glossary_block(target_lang)}"
+        f"{extra}"
         f"Text:\n{text}"
     )
+
+
+def _build_table_latex_prompt(
+    latex_text: str,
+    target_lang: str,
+    *,
+    glossary: Optional[Dict[str, str]] = None,
+    protected_terms: Optional[List[str]] = None,
+) -> str:
+    extra = ""
+    if glossary:
+        glines = [f"  {eng} → {loc}" for eng, loc in sorted(glossary.items())]
+        extra += "Book glossary:\n" + "\n".join(glines) + "\n\n"
+    if protected_terms:
+        extra += (
+            "Protected technical terms (keep verbatim): "
+            + ", ".join(protected_terms)
+            + "\n\n"
+        )
+    return (
+        f"Translate ONLY the English prose, column headers, parameter names, and conditions inside "
+        f"this LaTeX table into {target_lang}.\n"
+        "Strict rules:\n"
+        "- Preserve ALL LaTeX structure and commands verbatim: \\begin{tabular}, \\end{tabular}, "
+        "column specs, \\hline, \\multicolumn, &, \\\\, subscripts/superscripts.\n"
+        "- Keep numbers, units, signal names, pin numbers, register names, and symbols unchanged.\n"
+        f"- Output ONLY the resulting LaTeX table in {target_lang}, no markdown fences or notes.\n\n"
+        f"{_glossary_block(target_lang)}"
+        f"{extra}"
+        f"Text:\n{latex_text}"
+    )
+
+
+def _build_unit_prompt(
+    unit: "Unit",
+    target_lang: str,
+    *,
+    glossary: Optional[Dict[str, str]] = None,
+    protected_terms: Optional[List[str]] = None,
+) -> str:
+    if unit.kind == "table_latex":
+        return _build_table_latex_prompt(
+            unit.text, target_lang, glossary=glossary, protected_terms=protected_terms
+        )
+    return _build_translate_prompt(
+        unit.text, target_lang, glossary=glossary, protected_terms=protected_terms
+    )
+
+
+_BOOK_TERM_RE = re.compile(r"\b[A-Z][A-Z0-9_-]{1,10}\b")
+_STOP_ACRONYMS = frozenset({
+    "THE", "AND", "FOR", "NOT", "ALL", "ARE", "BUT", "CAN", "HAS", "HIS", "ITS",
+    "MAY", "ONE", "OUT", "SEE", "TWO", "USE", "WHO", "WHY", "HOW", "FROM", "THIS",
+    "THAT", "WITH", "HAVE", "WILL", "WHEN", "EACH", "INTO", "ONLY", "OVER", "SUCH",
+    "THAN", "THEN", "THEY", "VERY", "WERE", "WHAT", "YOUR", "NOTE", "FIG", "TABLE",
+    "SECTION", "CHAPTER", "PAGE", "FIGURE", "EXAMPLE", "YES", "NO",
+})
+
+
+def extract_book_glossary(
+    doc: KnowledgeDocument, target_lang: str
+) -> Tuple[Dict[str, str], List[str]]:
+    """Extract per-book glossary mapping and frequent uppercase technical terms."""
+    md = getattr(doc, "metadata", None) or {}
+    raw_glossary = md.get("translation_glossary")
+    explicit: Dict[str, str] = {}
+    if isinstance(raw_glossary, dict):
+        for k, v in raw_glossary.items():
+            ks, vs = str(k).strip(), str(v).strip()
+            if ks and vs:
+                explicit[ks] = vs
+
+    counts: Counter[str] = Counter()
+    for container in getattr(doc, "root_containers", None) or []:
+        for kind, node in _walk(container):
+            if kind == "table_latex":
+                continue
+            txt = source_text(kind, node)
+            for tok in _BOOK_TERM_RE.findall(txt):
+                if tok in _STOP_ACRONYMS or tok.isdigit():
+                    continue
+                counts[tok] += 1
+
+    protected = [
+        tok for tok, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        if cnt >= 4 and tok not in explicit
+    ][:35]
+    return explicit, protected
 
 
 # ── source text ─────────────────────────────────────────────────────────────
@@ -235,6 +352,8 @@ def source_text(kind: str, node: Any) -> str:
         return join_lines([node.text or ""])
     if kind == "bibentry":
         return join_lines([node.raw_text or node.title or ""])
+    if kind == "table_latex":
+        return str((getattr(node, "metadata", None) or {}).get("latex") or "").strip()
     return join_lines(_line_text(i) for i in (node.inlines or []))
 
 
@@ -268,6 +387,27 @@ def _walk(node: Any) -> Iterator[Tuple[str, Any]]:
     elif isinstance(node, CalloutBlock):
         for child in node.content:
             yield from _walk(child)
+    elif isinstance(node, TableBlock):
+        md = getattr(node, "metadata", None) or {}
+        grid = getattr(node, "grid", None) or []
+        recognized = str(md.get("latex") or "").strip()
+        if recognized:
+            rec_rows = recognized.count("\\\\")
+            if not grid or (len(grid) <= 2 and rec_rows >= len(grid) + 2):
+                yield "table_latex", node
+                return
+        _SKIP_MNEMONICS = {
+            "VCC", "GND", "STB", "CLR", "INT", "CLK", "OUT", "DS1", "DS2", "MD",
+            "DI1", "DO1", "TTL", "MOS", "DIP", "RAM", "ROM", "CPU", "MCU",
+        }
+        for row in grid:
+            for cell in row:
+                for child in (getattr(cell, "content", None) or []):
+                    if isinstance(child, ParagraphBlock) and not getattr(child, "is_tombstoned", False):
+                        txt = source_text("table_cell", child).strip()
+                        words = re.findall(r"[A-Za-z]{3,}", txt)
+                        if any(w.upper() not in _SKIP_MNEMONICS for w in words):
+                            yield "table_cell", child
 
 
 # ── units ───────────────────────────────────────────────────────────────────
@@ -281,6 +421,7 @@ class Unit:
     texts: List[str]
     text: str
     attempts: int = 0
+    failed_models: Set[str] = field(default_factory=set)
 
     @property
     def head(self) -> Any:
@@ -344,8 +485,10 @@ def _sha(text: str) -> str:
 
 
 def _segment(block: Any, target_lang: str) -> Dict[str, Any]:
+    from src.assembler.latex_builder import _lookup_translation_segment
+
     md = getattr(block, "metadata", None) or {}
-    return (md.get("translations") or {}).get(target_lang) or {}
+    return _lookup_translation_segment(md.get("translations") or {}, target_lang) or {}
 
 
 def _bbox(block: Any) -> Optional[Dict[str, Any]]:
@@ -413,14 +556,22 @@ def _record_merged(block: Any, head: Any, original: str, target_lang: str, promp
     }
 
 
-def is_translated(unit: Unit, target_lang: str) -> bool:
+def is_translated(
+    unit: Unit,
+    target_lang: str,
+    *,
+    glossary: Optional[Dict[str, str]] = None,
+    protected_terms: Optional[List[str]] = None,
+) -> bool:
     """Done already: made from this very text with this very prompt."""
     seg = _segment(unit.head, target_lang)
     if not seg.get("target_text"):
         return False
     if (seg.get("lineage") or {}).get("input_hash") != _sha(unit.text):
         return False
-    prompt = _build_translate_prompt(unit.text, target_lang)
+    prompt = _build_unit_prompt(
+        unit, target_lang, glossary=glossary, protected_terms=protected_terms
+    )
     if (seg.get("transformation") or {}).get("prompt_hash") != _sha(prompt):
         return False
     return all(_segment(b, target_lang).get("merged_into") == unit.head.id
@@ -446,10 +597,21 @@ _PROSE_WORD = re.compile(r"[^\W\d_]{5,}")
 _QUOTES = (('"', '"'), ("«", "»"), ("“", "”"))
 
 
+_SELF_CORRECT = re.compile(
+    r"^.*?(?:[—–-]\s*нет,?\s*)?(?:исправление|поправка|точнее|правильнее|корректнее)\s*:\s*",
+    re.I | re.S,
+)
+
+
 def _cleaned(reply: str, original: str) -> str:
     text = (reply or "").strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.I | re.S).strip()
     text = re.sub(r"^```\w*\s*|\s*```$", "", text).strip()
     text = re.sub(r"^(?:translation|перевод)\s*:\s*", "", text, flags=re.I).strip()
+    if len(original) <= 120 and _SELF_CORRECT.search(text):
+        candidate = _SELF_CORRECT.sub("", text).strip()
+        if candidate:
+            text = candidate
     for a, b in _QUOTES:
         if len(text) > 2 and text.startswith(a) and text.endswith(b) \
                 and not original.lstrip().startswith(a):
@@ -457,12 +619,24 @@ def _cleaned(reply: str, original: str) -> str:
     return text
 
 
-def _rejection(original: str, translated: str, target_lang: str) -> Optional[str]:
+def _rejection(
+    original: str, translated: str, target_lang: str, kind: str = "paragraph"
+) -> Optional[str]:
     """Why the reply is not a translation of `original`, or None."""
     if not translated:
         return "empty reply"
     if _CJK.search(translated) and not _CJK.search(original):
         return "reply in another script"
+    if kind == "table_latex":
+        if "\\begin{tabular}" in original and "\\begin{tabular}" not in translated:
+            return "missing LaTeX tabular"
+        if "\\end{tabular}" in original and "\\end{tabular}" not in translated:
+            return "missing LaTeX tabular end"
+        if target_lang.strip().lower() in _CYRILLIC_TARGETS:
+            stripped = re.sub(r"\\[A-Za-z]+(?:\{[^}]*\})?", " ", original)
+            if len(_PROSE_WORD.findall(stripped)) >= 3 and not _CYRILLIC.search(translated):
+                return "reply is not in the target language"
+        return None
     if target_lang.strip().lower() in _CYRILLIC_TARGETS:
         if sum(map(len, _PROSE_WORD.findall(original))) >= 10:
             words = _PROSE_WORD.findall(translated)
@@ -488,49 +662,83 @@ class Target:
         return self.kind != "ollama"
 
 
-def translation_targets() -> List[Target]:
-    """One worker per reachable edge ollama, GPU_WORKERS per reachable GPU
-    agent — among the agents that declare the `translate` role; failing any,
-    every reachable ollama, as router.pick does for text roles."""
-    from src.agents.router import _probe_health, _probe_ollama, load_agents, probe_managed
+def translation_targets(include_fallback: bool = False) -> List[Target]:
+    """Workers for every reachable agent declaring the `translate` role.
+
+    When GPU/openai agents are reachable and `include_fallback=False`, only
+    those agents are returned (keeping bulk speed high); when `include_fallback=True`
+    (rescue pass), reachable local `ollama` agents are appended after them so
+    units missed by cloud models can still complete.
+    """
+    from src.agents.router import (
+        _probe_health,
+        _probe_ollama,
+        _probe_openai,
+        _token_for_agent,
+        load_agents,
+        probe_managed,
+    )
+
+    probe_cache: Dict[Tuple[str, str], Tuple[bool, List[str]]] = {}
 
     def reachable(a: Dict[str, Any]) -> Tuple[bool, List[str]]:
         kind = a.get("kind", "ollama")
+        host = a["host"]
         if kind == "managed":
-            ok, health = probe_managed(a["host"])
+            ok, health = probe_managed(host)
             # Manager reachable is not Runner ready (RFC 0022 §4.1).
             return ok and health.get("runner") == "up", health.get("tasks") or []
-        if kind == "multimodel":
-            return _probe_health(a["host"])
-        if kind == "ollama":
-            return _probe_ollama(a["host"])
-        return False, []  # OCR-only agents
+        cache_key = (kind, host.rstrip("/"))
+        if cache_key in probe_cache:
+            return probe_cache[cache_key]
+        if kind == "openai":
+            res = _probe_openai(host, _token_for_agent(a))
+        elif kind == "multimodel":
+            res = _probe_health(host)
+        elif kind == "ollama":
+            res = _probe_ollama(host)
+        else:
+            res = (False, [])  # OCR-only agents
+        probe_cache[cache_key] = res
+        return res
 
     def target(a: Dict[str, Any], models: List[str]) -> Target:
         return Target(a.get("name") or a["host"], a["host"],
                       a.get("active_model") or (models[0] if models else None),
                       a.get("kind", "ollama"))
 
+    def worker_count(a: Dict[str, Any], t: Target) -> int:
+        raw = a.get("workers")
+        if raw is not None:
+            try:
+                return max(1, min(8, int(raw)))
+            except (TypeError, ValueError):
+                pass
+        return GPU_WORKERS if t.gpu else 1
+
     agents = load_agents()
-    out: List[Target] = []
+    gpu: List[Target] = []
+    edge: List[Target] = []
     for a in agents:
         if "translate" in (a.get("roles") or []):
             ok, models = reachable(a)
             if ok:
                 t = target(a, models)
-                out.extend([t] * (GPU_WORKERS if t.gpu else 1))
-    gpu = [t for t in out if t.gpu]
+                n = worker_count(a, t)
+                if t.gpu:
+                    gpu.extend([t] * n)
+                else:
+                    edge.extend([t] * n)
     if gpu:
-        # The edge cluster is the degradation path for bulk work (RFC 0022
-        # §7.2), not the GPU's partner: at 0.6-1.9 tokens/s it adds next to
-        # nothing, and would put a second model's wording into the book.
-        return gpu
-    if not out:
-        for a in agents:
-            if a.get("kind", "ollama") == "ollama":
-                ok, models = _probe_ollama(a["host"])
-                if ok:
-                    out.append(target(a, models))
+        return (gpu + edge) if include_fallback else gpu
+    if edge:
+        return edge
+    out: List[Target] = []
+    for a in agents:
+        if a.get("kind", "ollama") == "ollama":
+            ok, models = reachable({**a, "kind": "ollama"})
+            if ok:
+                out.append(target(a, models))
     return out
 
 
@@ -574,11 +782,19 @@ def translate_document(
     on_progress: Optional[Callable[[TranslationStats], None]] = None,
     stop: Optional[threading.Event] = None,
 ) -> TranslationStats:
-    """Translate every unit not translated yet. Segments are recorded under
-    `lock` as they come, so whoever persists the document under the same lock
-    saves the job's progress as it goes."""
+    """Translate every unit not translated yet across the multi-model pool.
+
+    Uses model-aware failover so a unit rejected/failed by one model is routed
+    to another model in the pool rather than losing pages.
+    """
+    from src.agents.router import cooldown_remaining
+
     units = collect_units(doc)
-    todo = [u for u in units if not is_translated(u, target_lang)]
+    book_glossary, protected_terms = extract_book_glossary(doc, target_lang)
+    todo = [
+        u for u in units
+        if not is_translated(u, target_lang, glossary=book_glossary, protected_terms=protected_terms)
+    ]
     stats = TranslationStats(total=len(units), cached=len(units) - len(todo))
     if not todo:
         return stats
@@ -593,63 +809,95 @@ def translate_document(
     guard = threading.Lock()
     in_flight = [0]
 
-    def take() -> Tuple[Optional[Unit], bool]:
-        """The next unit, or (None, finished?). Taking and counting it in
-        flight is one step, so no worker sees an empty queue and no work in
-        flight while a unit is on its way back to the queue."""
+    def _model_key(t: Target) -> str:
+        return f"{t.host.rstrip('/')}|{t.model or ''}"
+
+    alive_models: Dict[str, int] = {}
+    for t in targets:
+        mk = _model_key(t)
+        alive_models[mk] = alive_models.get(mk, 0) + 1
+    unit_max_attempts = max(MAX_ATTEMPTS, len(alive_models) + 1)
+
+    def take(model_key: str) -> Tuple[Optional[Unit], bool, bool]:
+        """Return (unit, finished, deferred)."""
         with guard:
             try:
                 unit = pending.get_nowait()
             except queue.Empty:
-                return None, in_flight[0] == 0
+                return None, in_flight[0] == 0, False
+            if model_key in unit.failed_models:
+                has_alternative = any(
+                    cnt > 0 and mk not in unit.failed_models
+                    for mk, cnt in alive_models.items()
+                )
+                if has_alternative:
+                    pending.put(unit)
+                    return None, False, True
             in_flight[0] += 1
-            return unit, False
+            return unit, False, False
 
     def work(target: Target) -> None:
+        mkey = _model_key(target)
         failures = 0
-        while not stop.is_set() and failures < RETIRE_AFTER:
-            unit, finished = take()
-            if finished:
-                return
-            if unit is None:
-                stop.wait(0.5)
-                continue
-            try:
-                prompt = _build_translate_prompt(unit.text, target_lang)
+        try:
+            while not stop.is_set() and failures < RETIRE_AFTER:
+                rem = cooldown_remaining(target.host, target.model)
+                if rem > 0:
+                    stop.wait(min(rem, 15.0))
+                    if stop.is_set():
+                        return
+                unit, finished, deferred = take(mkey)
+                if finished:
+                    return
+                if deferred:
+                    stop.wait(0.05)
+                    continue
+                if unit is None:
+                    stop.wait(0.5)
+                    continue
                 try:
-                    reply = _call_target(target, prompt)
-                except Exception:  # one agent's fault must not end the job
-                    log.exception("translate: %s raised", target.name)
-                    reply = None
-                translated = _cleaned(reply or "", unit.text)
-                why = _rejection(unit.text, translated, target_lang) if reply else "no reply"
-                if why is None:
-                    with lock:
-                        _record_unit(unit, translated, target_lang, prompt, target)
-                    failures = 0
-                    with guard:
-                        stats.done += 1
-                else:
-                    failures += 1
-                    unit.attempts += 1
-                    log.warning("translate: %s, page %s, attempt %d: %s",
-                                target.name, _page(unit.head), unit.attempts, why)
-                    if unit.attempts < MAX_ATTEMPTS:
-                        pending.put(unit)
-                    else:
+                    prompt = _build_unit_prompt(
+                        unit, target_lang, glossary=book_glossary, protected_terms=protected_terms
+                    )
+                    try:
+                        reply = _call_target(target, prompt)
+                    except Exception:  # one agent's fault must not end the job
+                        log.exception("translate: %s raised", target.name)
+                        reply = None
+                    translated = _cleaned(reply or "", unit.text)
+                    why = _rejection(unit.text, translated, target_lang, kind=unit.kind) if reply else "no reply"
+                    if why is None:
+                        with lock:
+                            _record_unit(unit, translated, target_lang, prompt, target)
+                        failures = 0
                         with guard:
-                            stats.failed += 1
-            finally:
-                with guard:
-                    in_flight[0] -= 1
-            if on_progress:
-                try:
-                    on_progress(stats)
-                except Exception:
-                    log.exception("translate: progress callback failed")
-        if failures >= RETIRE_AFTER:
-            log.warning("translate: %s failed %d units in a row, leaving the job",
-                        target.name, failures)
+                            stats.done += 1
+                    else:
+                        failures += 1
+                        unit.attempts += 1
+                        unit.failed_models.add(mkey)
+                        log.warning("translate: %s (%s), page %s, attempt %d/%d: %s",
+                                    target.name, target.model, _page(unit.head),
+                                    unit.attempts, unit_max_attempts, why)
+                        if unit.attempts < unit_max_attempts:
+                            pending.put(unit)
+                        else:
+                            with guard:
+                                stats.failed += 1
+                finally:
+                    with guard:
+                        in_flight[0] -= 1
+                if on_progress:
+                    try:
+                        on_progress(stats)
+                    except Exception:
+                        log.exception("translate: progress callback failed")
+            if failures >= RETIRE_AFTER:
+                log.warning("translate: %s (%s) failed %d units in a row, leaving the job",
+                            target.name, target.model, failures)
+        finally:
+            with guard:
+                alive_models[mkey] = max(0, alive_models.get(mkey, 1) - 1)
 
     threads = [threading.Thread(target=work, args=(t,), name=f"translate-{t.name}", daemon=True)
                for t in targets]
@@ -661,18 +909,56 @@ def translate_document(
     return stats
 
 
+def translation_completeness(doc: KnowledgeDocument, target_lang: str) -> Dict[str, Any]:
+    """Audit translation coverage across all translatable units and pages."""
+    units = collect_units(doc)
+    book_glossary, protected_terms = extract_book_glossary(doc, target_lang)
+    translated_units = 0
+    models: Set[str] = set()
+    missing_by_page: Dict[int, int] = {}
+    for u in units:
+        if is_translated(u, target_lang, glossary=book_glossary, protected_terms=protected_terms):
+            translated_units += 1
+            model = (_segment(u.head, target_lang).get("transformation") or {}).get("model") or ""
+            if model:
+                models.add(model)
+        else:
+            pg = _page(u.head)
+            page_num = (pg + 1) if pg is not None else 0
+            missing_by_page[page_num] = missing_by_page.get(page_num, 0) + 1
+    total = len(units)
+    missing = total - translated_units
+    pct = round(100.0 * translated_units / total, 2) if total else 100.0
+    md = getattr(doc, "metadata", None) or {}
+    return {
+        "total": total,
+        "translated": translated_units,
+        "missing": missing,
+        "coverage_pct": pct,
+        "complete": missing == 0,
+        "missing_pages": sorted(p for p in missing_by_page if p > 0),
+        "missing_by_page": {str(k): missing_by_page[k] for k in sorted(missing_by_page)},
+        "ocr_missing_pages": list(md.get("ocr_missing_pages") or []),
+        "models_used": sorted(models),
+    }
+
+
 # ── assembly ────────────────────────────────────────────────────────────────
 
 def assemble_book(doc: KnowledgeDocument, target_lang: str, output_path: str,
-                  job_id: str) -> Dict[str, int]:
+                  job_id: str) -> Dict[str, Any]:
     """Render the book with the segments it has; a unit without one keeps its
-    source text. Returns how much of the book is translated."""
-    units = collect_units(doc)
-    done = [u for u in units if is_translated(u, target_lang)]
-    models = sorted({(_segment(u.head, target_lang).get("transformation") or {}).get("model") or ""
-                     for u in done} - {""})
-    _generate_pdf(doc, target_lang, output_path, job_id, page_aware=True, models=models)
-    return {"units": len(units), "translated": len(done)}
+    source text. Returns completeness and coverage stats."""
+    audit = translation_completeness(doc, target_lang)
+    _generate_pdf(doc, target_lang, output_path, job_id, page_aware=True, models=audit["models_used"])
+    return {
+        "units": audit["total"],
+        "translated": audit["translated"],
+        "missing": audit["missing"],
+        "coverage_pct": audit["coverage_pct"],
+        "missing_pages": audit["missing_pages"],
+        "models_used": audit["models_used"],
+    }
 
 
 def _generate_pdf(
@@ -694,7 +980,7 @@ def _generate_pdf(
     base = os.path.splitext(os.path.basename(output_path))[0]
     tex_path = os.path.join(out_dir, f"{base}.tex")
 
-    tex_source = build_latex(doc, target_lang, page_aware=page_aware)
+    tex_source = build_latex(doc, target_lang, page_aware=page_aware, asset_dir=out_dir)
     with open(tex_path, "w", encoding="utf-8") as f:
         f.write(tex_source)
 

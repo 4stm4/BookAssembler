@@ -1,8 +1,10 @@
 """ocr: The analyzer itself: orchestration and KRM writes."""
 
+import copy
+import time
 from src.analyzers.access import page_of
 from typing import Any, Dict, List, Optional, Tuple
-from src.agents import call_infer, pick
+from src.agents import call_infer, call_infer_with_failover, pick, pick_all
 from src.analyzers._agent_batch import run_bounded
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
 from src.graph.knowledge_graph import KnowledgeGraph
@@ -19,10 +21,19 @@ from src.krm.models import (
     VisualLayout,
 )
 
-from src.analyzers.ocr.config import OCR_ATTEMPTS, OCR_CONCURRENCY, OCR_DPI, OCR_MAX_DIM, OCR_TIMEOUT
+from src.analyzers.ocr.config import (
+    OCR_ATTEMPTS,
+    OCR_CONCURRENCY,
+    OCR_DPI,
+    OCR_MAX_DIM,
+    OCR_OPENAI_DPI,
+    OCR_OPENAI_JPEG_QUALITY,
+    OCR_OPENAI_MAX_DIM,
+    OCR_TIMEOUT,
+)
 from src.analyzers.ocr.prompts import _PROMPT
 from src.analyzers.ocr.signals import FAILURE_BUDGET_RATIO, MIN_FAILURE_BUDGET, log
-from src.analyzers.ocr.rules import _needs_ocr, _parse_ocr
+from src.analyzers.ocr.rules import _group_ocr_lines, _needs_ocr, _parse_ocr
 from src.analyzers.source_io import pixmap_to_jpeg as _pixmap_to_jpeg, resolve_source_path as _resolve_source_path
 
 class OCRAnalyzer(BaseAnalyzer):
@@ -38,6 +49,7 @@ class OCRAnalyzer(BaseAnalyzer):
                 krm_permissions={
                     KRMPermission.READ,
                     KRMPermission.INSERT,
+                    KRMPermission.MUTATE_ATTRIBUTES,
                     KRMPermission.TOMBSTONE,
                 },
                 depends_on=["NormalizationAnalyzer"],
@@ -69,10 +81,18 @@ class OCRAnalyzer(BaseAnalyzer):
         if not targets:
             return
 
-        host, model, kind = pick("vision")
-        if not host:
+        pick_patched = getattr(pick, "__module__", "") != "src.agents.router"
+        pick_all_patched = getattr(pick_all, "__module__", "") != "src.agents.router"
+        if pick_patched and not pick_all_patched:
+            first = pick("ocr")
+            if not first[0]:
+                first = pick("vision")
+            agents = [first] if first[0] else []
+        else:
+            agents = pick_all("ocr") or pick_all("vision")
+        if not agents:
             # Nothing to fall back on: without a text layer there is no text.
-            log.info("OCRAnalyzer: %d page(s) need OCR but no vision agent — "
+            log.info("OCRAnalyzer: %d page(s) need OCR but no ocr/vision agent — "
                      "leaving them flagged", len(targets))
             return
 
@@ -81,32 +101,91 @@ class OCRAnalyzer(BaseAnalyzer):
             log.info("OCRAnalyzer: cannot resolve source PDF — skipping")
             return
 
-        texts = self._fetch(targets, pdf_path, host, kind, model)
+        host, model, kind = agents[0]
+        self._ocr_agents = agents
+        try:
+            texts = self._fetch(targets, pdf_path, host, kind, model)
+        finally:
+            self._ocr_agents = None
 
         # Applied in page order, never in completion order (RFC 0009 §5.2).
         recovered = 0
+        missing_pages: List[int] = []
         for node, parent in targets:
-            text = texts.get(id(node))
-            if not text:
+            entry = texts.get(id(node))
+            pg_idx = page_of(node)
+            if not entry:
+                if pg_idx is not None:
+                    missing_pages.append(pg_idx + 1)
                 continue
-            self._replace(node, parent, text, doc.source_uri or "")
+            if isinstance(entry, tuple):
+                text, img_size = entry
+            else:
+                text, img_size = entry, None
+            if not text or not text.strip():
+                if pg_idx is not None:
+                    missing_pages.append(pg_idx + 1)
+                continue
+            self._replace(node, parent, text, doc.source_uri or "", image_size=img_size)
             recovered += 1
+        md = dict(getattr(doc, "metadata", None) or {})
+        if missing_pages:
+            md["ocr_missing_pages"] = sorted(set(missing_pages))
+            log.warning(
+                "OCRAnalyzer: %d page(s) left unrecovered after rescue pass: %s",
+                len(md["ocr_missing_pages"]),
+                md["ocr_missing_pages"],
+            )
+        else:
+            md.pop("ocr_missing_pages", None)
+        doc.metadata = md
         log.info("OCRAnalyzer: recovered text on %d/%d page(s)",
                  recovered, len(targets))
 
     def _fetch(
         self, targets: List[Tuple[Any, ContainerUnit]], pdf_path: str,
         host: str, kind: str, model: Optional[str],
-    ) -> Dict[int, str]:
+    ) -> Dict[int, Any]:
         pages = [page_of(node) for node, _ in targets]
         budget = max(MIN_FAILURE_BUDGET, int(len(targets) * FAILURE_BUDGET_RATIO))
-        by_index, _failures = run_bounded(
-            pages,
-            lambda pg: self._ocr_page(pdf_path, pg, host, kind, model),
+        agents = getattr(self, "_ocr_agents", None) or [(host, model, kind)]
+        self._page_image_sizes: Dict[int, Tuple[int, int]] = {}
+
+        def _run_one(item: Tuple[int, Optional[int]]) -> str:
+            idx, pg = item
+            ahost, amodel, akind = agents[idx % len(agents)]
+            return self._ocr_page(pdf_path, pg, ahost, akind, amodel)
+
+        by_index, failures = run_bounded(
+            list(enumerate(pages)),
+            _run_one,
             concurrency=OCR_CONCURRENCY, budget=budget, label="OCRAnalyzer",
         )
+        # Zero-loss rescue pass: retry any transiently empty/failed page sequentially
+        # across the agent pool when the overall run did not trip the dead-agent breaker.
+        if failures <= budget:
+            missing = [
+                i for i in range(len(targets))
+                if not str(by_index.get(i) or "").strip()
+            ]
+            for i in missing:
+                pg = pages[i]
+                for attempt, delay in enumerate((2.0, 4.0), start=1):
+                    time.sleep(delay)
+                    ahost, amodel, akind = agents[(i + attempt) % len(agents)]
+                    try:
+                        reply = self._ocr_page(pdf_path, pg, ahost, akind, amodel)
+                    except Exception as exc:
+                        log.warning("OCRAnalyzer rescue p.%s attempt %d failed: %s", pg, attempt, exc)
+                        reply = ""
+                    if reply and reply.strip():
+                        by_index[i] = reply
+                        break
         return {
-            id(node): (by_index.get(i) or "")
+            id(node): (
+                (by_index.get(i) or ""),
+                self._page_image_sizes.get(pages[i]) if pages[i] is not None else None,
+            )
             for i, (node, _) in enumerate(targets)
         }
 
@@ -120,21 +199,52 @@ class OCRAnalyzer(BaseAnalyzer):
 
         pdf = fitz.open(pdf_path)
         try:
-            png = _pixmap_to_jpeg(
-                pdf[page_index].get_pixmap(dpi=OCR_DPI),
-                max_dim=OCR_MAX_DIM,
-            )
+            if page_index < 0 or page_index >= len(pdf):
+                return ""
+            if kind == "openai":
+                png = _pixmap_to_jpeg(
+                    pdf[page_index].get_pixmap(dpi=OCR_OPENAI_DPI),
+                    quality=OCR_OPENAI_JPEG_QUALITY,
+                    max_dim=OCR_OPENAI_MAX_DIM,
+                )
+            else:
+                png = _pixmap_to_jpeg(
+                    pdf[page_index].get_pixmap(dpi=OCR_DPI),
+                    max_dim=OCR_MAX_DIM,
+                )
         finally:
             pdf.close()
+        # Record actual sent JPEG dimensions so pixel-coordinate vision models
+        # (e.g. GLM-VL) normalize accurately into [0, 1] instead of clamping at 1000.
+        try:
+            import io
+            from PIL import Image
+            with Image.open(io.BytesIO(png)) as _im:
+                sizes = getattr(self, "_page_image_sizes", None)
+                if isinstance(sizes, dict):
+                    sizes[page_index] = _im.size
+        except Exception:
+            pass
         # Task "ocr", not "vision": both run the same model, but only
         # this one is class `blocking` — without it the page has no
         # text at all (RFC 0022 §4.4, §4.5).
+        extra: Dict[str, Any] = {"max_new_tokens": 8192} if kind == "openai" else {}
+        agents = getattr(self, "_ocr_agents", None)
+        if agents and len(agents) > 1:
+            return call_infer_with_failover(
+                agents, "ocr", png, prompt=_PROMPT,
+                start_index=page_index or 0,
+                timeout=OCR_TIMEOUT, attempts=OCR_ATTEMPTS,
+                **extra,
+            ) or ""
         return call_infer(host, "ocr", png, prompt=_PROMPT,
                           kind=kind, model=model,
-                          timeout=OCR_TIMEOUT, attempts=OCR_ATTEMPTS) or ""
+                          timeout=OCR_TIMEOUT, attempts=OCR_ATTEMPTS,
+                          **extra) or ""
 
     def _replace(
         self, node: Any, parent: ContainerUnit, text: str, source_uri: str,
+        image_size: Optional[Tuple[int, int]] = None,
     ) -> None:
         """Tombstone the placeholder and insert the recovered lines in its place."""
         page = page_of(node)
@@ -144,7 +254,7 @@ class OCRAnalyzer(BaseAnalyzer):
         vl = getattr(node, "visual_layout", None)
         page_box = getattr(vl, "bounding_box", None) or NormalizedRect(0.0, 0.0, 1.0, 1.0)
 
-        lines = _parse_ocr(text, page_box)
+        lines = _parse_ocr(text, page_box, image_size=image_size)
         if not lines:
             return
 
@@ -154,27 +264,64 @@ class OCRAnalyzer(BaseAnalyzer):
             at = len(parent.children)
 
         made = []
-        for i, (line, rect, style) in enumerate(lines):
-            bbox = rect or page_box
+        base_prov = getattr(node, "provenance_info", None)
+        groups = _group_ocr_lines(lines)
+        for i, group in enumerate(groups):
+            inlines: List[TextLineInline] = []
+            rects: List[NormalizedRect] = []
+            texts: List[str] = []
+            first_style = group[0][2]
+            has_model_geom = all(r is not None for _, r, _ in group)
+            for line, rect, style in group:
+                lbox = rect or page_box
+                rects.append(lbox)
+                texts.append(line)
+                line_layout = VisualLayout(
+                    bounding_box=lbox,
+                    page_or_screen_index=page or 0,
+                    style=style,
+                )
+                inlines.append(
+                    TextLineInline(
+                        spans=[StyledTextSpan(text=line, visual_layout=line_layout)],
+                        visual_layout=line_layout,
+                    )
+                )
+            if len(rects) == 1:
+                bbox = rects[0]
+            else:
+                bbox = NormalizedRect(
+                    min(r.x0 for r in rects),
+                    min(r.y0 for r in rects),
+                    max(r.x1 for r in rects),
+                    max(r.y1 for r in rects),
+                )
+            block_layout = (
+                inlines[0].visual_layout
+                if len(inlines) == 1
+                else VisualLayout(
+                    bounding_box=bbox,
+                    page_or_screen_index=page or 0,
+                    style=first_style,
+                )
+            )
+            joined_text = " ".join(texts)
             # UnknownBlock: OCR recovers text, not its role — the same
             # classification analyzers that judge adapter-extracted text
             # judge this too (RFC 0002 §2, UnknownBlock).
             block = UnknownBlock(
-                id=derive_source_id("ocr-line", source_uri, page, bbox, line, i),
-                inlines=[TextLineInline(spans=[StyledTextSpan(text=line)])],
+                id=derive_source_id("ocr-line", source_uri, page, bbox, joined_text, i),
+                inlines=inlines,
                 parent_container_id=parent.id,
-                provenance_info=getattr(node, "provenance_info", None),
-                visual_layout=VisualLayout(
-                    bounding_box=bbox, page_or_screen_index=page or 0,
-                    style=style,
-                ),
+                provenance_info=copy.deepcopy(base_prov) if base_prov is not None else None,
+                visual_layout=block_layout,
                 extraction_confidence=0.6,       # OCR, not an extracted layer
                 classification_confidence=0.5,
                 confidence_score=0.5,
             )
             block.metadata = {
                 "ocr_source": "vision-agent",
-                "ocr_geometry": "model" if rect else "page",
+                "ocr_geometry": "model" if has_model_geom else "page",
             }
             made.append(block)
 

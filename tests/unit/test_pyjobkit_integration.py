@@ -142,6 +142,63 @@ def test_fastapi_websocket_endpoint_tracking() -> None:
     loop.close()
 
 
+def test_sqlite_backend_persists_job_records_and_exposes_stats(tmp_path) -> None:
+    """SQLBackend persists completed job records in SQLite across bridge instances."""
+    db_file = str(tmp_path / "pyjobkit.db")
+
+    async def _run() -> None:
+        bridge = PyJobKitBridge(db_path=db_file, max_concurrency=2, poll_interval=0.02)
+        await bridge.init()
+
+        async def _echo(task_id: str, payload: Dict[str, Any], ctx: ExecContext) -> Dict[str, Any]:
+            await ctx.set_progress(1.0, message="done")
+            return {"echo": payload.get("val")}
+
+        bridge.register_handler("echo_sql", _echo)
+        task_id = await bridge.submit_kae_job(
+            "echo_sql", {"val": 123}, priority=20, max_attempts=2, tags=["unit"],
+        )
+        for _ in range(100):
+            info = await bridge.get_job_info(task_id)
+            if info and str(info.get("status", "")).lower() in ("success", "successful", "completed"):
+                break
+            await asyncio.sleep(0.02)
+
+        stats = await bridge.queue_stats()
+        assert stats["backend"] == "sqlite"
+        assert stats["worker_running"] is True
+        assert "echo_sql" in stats["registered_handlers"]
+        assert info is not None
+        assert info["result"] == {"echo": 123}
+        await bridge.stop_worker()
+
+        # Re-open a fresh bridge on the same SQLite DB and verify record persisted.
+        bridge2 = PyJobKitBridge(db_path=db_file)
+        persisted = await bridge2.get_job_info(task_id)
+        assert persisted is not None
+        assert persisted["result"] == {"echo": 123}
+        await bridge2.stop_worker()
+
+    asyncio.run(_run())
+
+
+def test_pyjobkit_status_and_registered_kae_executors(tmp_path, monkeypatch) -> None:
+    """FastAPI app registers all 5 real KAE pyjobkit executors and exposes /api/v1/pyjobkit/status."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("KAE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("KAE_SSD_PATH", str(tmp_path / "ssd"))
+    app = create_app()
+    with TestClient(app) as client:
+        r = client.get("/api/v1/pyjobkit/status")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["backend"] == "sqlite"
+        assert data["worker_running"] is True
+        for name in ("import_upload", "import_sep", "translate", "reconstruct_diagrams", "assemble"):
+            assert name in data["registered_handlers"]
+
+
 if __name__ == "__main__":
     test_submit_kae_job_lifecycle()
     test_fastapi_sse_stream_endpoint()

@@ -3,7 +3,9 @@ Analyzers package for Knowledge Assembly Engine (KAE).
 Provides base analyzer interface, manifest models, permission enums, and pipeline runner.
 """
 
-from typing import List
+import os
+from pathlib import Path
+from typing import List, Optional, Union
 
 from src.analyzers.base import (
     AnalyzerManifest,
@@ -48,6 +50,7 @@ from src.analyzers.theorem import TheoremDetectorAnalyzer
 from src.analyzers.title_page import TitlePageAnalyzer
 from src.analyzers.unknown_resolver import UnknownResolverAnalyzer
 from src.analyzers.vision_fallback import VisionFallbackAnalyzer
+
 
 def create_default_pipeline() -> List[BaseAnalyzer]:
     return [
@@ -119,6 +122,53 @@ def create_default_pipeline() -> List[BaseAnalyzer]:
         ReadingOrderAnalyzer(),
     ]
 
+
+def create_pipeline_with_plugins(
+    plugins_dir: Union[str, Path],
+    trusted_keys_dir: Optional[Union[str, Path]] = None,
+    target_recipe: str = "default",
+) -> List[BaseAnalyzer]:
+    """Create the core pipeline plus verified, sandboxed plugin analyzers.
+
+    Args:
+        plugins_dir: Directory containing plugin packages.
+        trusted_keys_dir: Directory containing trusted Ed25519 public keys.
+        target_recipe: Only plugin entry points for this recipe are enabled.
+
+    Returns:
+        A list of BaseAnalyzer instances (default + plugin analyzers).
+    """
+    from src.plugins.runtime import load_plugin_analyzers
+
+    pipeline = create_default_pipeline()
+    pipeline.extend(
+        load_plugin_analyzers(
+            plugins_dir,
+            trusted_keys_dir=trusted_keys_dir,
+            target_recipe=target_recipe,
+        )
+    )
+    return pipeline
+
+
+def create_configured_pipeline() -> List[BaseAnalyzer]:
+    """Build the API runtime pipeline from environment configuration."""
+    plugins_dir = os.environ.get("KAE_PLUGINS_DIR", "plugins").strip()
+    if not plugins_dir:
+        return create_default_pipeline()
+    data_dir = os.environ.get("KAE_DATA_DIR", "").strip() or ".kae"
+    trusted_keys_dir = (
+        os.environ.get("KAE_TRUSTED_KEYS_DIR", "").strip()
+        or os.path.join(data_dir, "trusted_keys")
+    )
+    target_recipe = os.environ.get("KAE_PLUGIN_RECIPE", "").strip() or "default"
+    return create_pipeline_with_plugins(
+        plugins_dir,
+        trusted_keys_dir=trusted_keys_dir,
+        target_recipe=target_recipe,
+    )
+
+
 __all__ = [
     "AlgorithmDetectorAnalyzer",
     "AnalyzerManifest",
@@ -160,4 +210,6 @@ __all__ = [
     "UnknownResolverAnalyzer",
     "VisionFallbackAnalyzer",
     "create_default_pipeline",
+    "create_configured_pipeline",
+    "create_pipeline_with_plugins",
 ]

@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import kaeApi from '../api/client';
+import { DiagramViewer } from './DiagramViewer';
 import { HITLTask, KAEJobEvent, KRMNode, PageLayout } from '../types';
 import PageCanvas from './PageCanvas';
 import SEPSourcesDialog from './SEPSourcesDialog';
@@ -315,17 +316,16 @@ const KRMNodeView: React.FC<{
           </div>
         )}
         {isDiagram && jobId && (
-          <div className="mt-2 pl-6">
-            <img
-              src={`/api/v1/jobs/${jobId}/diagram/${node.id}`}
-              alt={fullText}
-              className="max-w-md w-full rounded-lg border border-slate-700 bg-white"
-              loading="lazy"
-            />
-            {(node as any).labels?.length > 0 && (
-              <div className="mt-1 text-[10px] text-slate-500">{(node as any).labels.length} надписей сохранено</div>
-            )}
-          </div>
+          <DiagramViewer
+            jobId={jobId}
+            blockId={node.id}
+            altText={fullText}
+            labelCount={(node as any).labels?.length || 0}
+            initialModel={(node.metadata as any)?.diagram_model || null}
+            initialMermaid={(node.metadata as any)?.diagram_mermaid || ''}
+            initialSummary={(node.metadata as any)?.diagram_summary || ''}
+            initialVerified={Boolean((node.metadata as any)?.diagram_verified)}
+          />
         )}
         {refineStatus === 'sending' && (
           <div className="mt-1.5 pl-6 text-[10px] text-violet-400 animate-pulse">Запрос к агенту…</div>

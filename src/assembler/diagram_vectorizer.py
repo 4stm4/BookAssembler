@@ -219,14 +219,18 @@ def vectorize_diagram(
         if cached is not None:
             return cached
 
-        # Preferred (RFC 0011): a cloud vision model reconstructs the diagram image
-        # into TikZ directly — the only path that reaches ~99% on complex schematics.
-        # Enabled when an API key is present; the CV facts are passed as a strong hint.
+        # Preferred (RFC 0011): configured vision agent
+        # or cloud OPENAI_API_KEY reconstructs the diagram directly into TikZ.
         if os.environ.get("OPENAI_API_KEY"):
             vt = _vision_tikz(img, boxes, inside, header, iw, ih)
             if vt:
                 _cache_write(cache_key, vt)
                 return vt
+
+        vt = _router_vision_tikz(img, boxes, inside, header)
+        if vt:
+            _cache_write(cache_key, vt)
+            return vt
 
         # Local ollama vision agent (llava/qwen-vl) — no cloud, no API key. Best on
         # a GPU agent (incl. Colab); slow but usable on CPU. Opt-in via VISION_OLLAMA.
@@ -444,6 +448,34 @@ def _ollama_vision_tikz(img, inside, header, boxes) -> str:
     except Exception:
         log.exception("Ollama vision call failed")
         return ""
+
+
+def _router_vision_tikz(img, boxes, inside, header) -> str:
+    """Reconstruct TikZ via the configured KAE vision agent."""
+    import base64
+    from src.agents.router import call_infer, pick
+
+    host, model, kind = pick("vision")
+    if not host:
+        return ""
+    b64 = _encode_png_b64(img)
+    if not b64:
+        return ""
+    hint = "\nDetected boxes (id: text / title): " + "; ".join(
+        f"{i}: {inside.get(i, '')!r}/{header.get(i, '')!r}" for i in range(len(boxes))
+    )
+    reply = call_infer(
+        host,
+        "vision",
+        image_png=base64.b64decode(b64),
+        prompt=_VISION_PROMPT + hint,
+        kind=kind,
+        model=model,
+        timeout=120,
+        attempts=1,
+        max_new_tokens=3072,
+    )
+    return _extract_tikz(reply or "")
 
 
 def _vision_tikz(img, boxes, inside, header, iw, ih) -> str:

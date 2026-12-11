@@ -10,10 +10,13 @@ import base64
 import json
 import logging
 import os
+import re
 import socket
+import threading
 import time
+import urllib.error
 import urllib.request
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.agents.tasks import clamp_priority, validate_payload
 
@@ -37,11 +40,43 @@ def load_agents() -> List[dict]:
 
 def _probe_ollama(host: str) -> Tuple[bool, List[str]]:
     try:
-        req = urllib.request.Request(f"{host}/api/tags")
+        req = urllib.request.Request(f"{host.rstrip('/')}/api/tags")
         with urllib.request.urlopen(req, timeout=3) as r:
             data = json.loads(r.read())
             return True, [m["name"] for m in data.get("models", [])]
     except Exception:
+        return False, []
+
+
+def _token_for_agent(agent: dict) -> Optional[str]:
+    """Resolve Bearer token from inline `token` or `api_key_env` env var."""
+    token = agent.get("token")
+    if token:
+        return str(token)
+    api_key_env = str(agent.get("api_key_env") or "").strip()
+    if api_key_env:
+        return os.environ.get(api_key_env) or None
+    return None
+
+
+def _probe_openai(host: str, token: Optional[str] = None) -> Tuple[bool, List[str]]:
+    """Probe an OpenAI-compatible endpoint via GET /v1/models."""
+    try:
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(f"{host.rstrip('/')}/v1/models", headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as r:
+            data = json.loads(r.read())
+        values = data.get("data", data.get("models", []))
+        models = []
+        for item in values:
+            name = item.get("id") or item.get("name") if isinstance(item, dict) else str(item)
+            if name:
+                models.append(name)
+        return True, models
+    except Exception as exc:
+        log.warning("openai agent %s not reachable: %s", host, exc)
         return False, []
 
 
@@ -87,9 +122,95 @@ def probe_managed(host: str) -> Tuple[bool, dict]:
     return (data is not None), (data or {})
 
 
-_VISION_ROLES = {"table", "formula", "vision"}
+_VISION_ROLES = {"table", "formula", "vision", "ocr"}
 
 _OLLAMA_TEXT_NUM_PREDICT = int(os.environ.get("LLM_AGENT_NUM_PREDICT", "1024"))
+
+_COOLDOWN_LOCK = threading.Lock()
+_COOLDOWNS: Dict[Tuple[str, str], float] = {}
+
+
+def mark_cooldown(host: str, model: Optional[str], seconds: float) -> None:
+    """Record a rate-limit cooldown window for (host, model)."""
+    if not host or seconds <= 0:
+        return
+    key = (host.rstrip("/"), str(model or ""))
+    until = time.monotonic() + float(seconds)
+    with _COOLDOWN_LOCK:
+        prev = _COOLDOWNS.get(key, 0.0)
+        if until > prev:
+            _COOLDOWNS[key] = until
+
+
+def cooldown_remaining(host: str, model: Optional[str]) -> float:
+    """Seconds remaining in cooldown for (host, model), or 0.0."""
+    if not host:
+        return 0.0
+    key = (host.rstrip("/"), str(model or ""))
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        until = _COOLDOWNS.get(key, 0.0)
+        if until <= now:
+            _COOLDOWNS.pop(key, None)
+            return 0.0
+        return until - now
+
+
+def _probe_agent_entry(
+    a: dict, probe_cache: Optional[Dict[Tuple[str, str], Tuple[bool, List[str]]]] = None
+) -> Tuple[Optional[str], Optional[str], str]:
+    """Probe a single configured agent dict and return (host, model, kind) or (None, None, '')."""
+    kind = a.get("kind", "ollama")
+    host = a["host"]
+    if kind == "managed":
+        ok, health = probe_managed(host)
+        if ok and health.get("runner") == "up":
+            tasks = health.get("tasks") or []
+            return host, (a.get("active_model") or (tasks[0] if tasks else None)), kind
+        return None, None, ""
+    cache_key = (kind, host.rstrip("/"))
+    if probe_cache is not None and cache_key in probe_cache:
+        ok, models = probe_cache[cache_key]
+    else:
+        if kind == "openai":
+            ok, models = _probe_openai(host, _token_for_agent(a))
+        elif kind in ("got-ocr", "multimodel"):
+            ok, models = _probe_health(host)
+        else:
+            ok, models = _probe_ollama(host)
+        if probe_cache is not None:
+            probe_cache[cache_key] = (ok, models)
+    if ok:
+        return host, (a.get("active_model") or (models[0] if models else None)), kind
+    return None, None, ""
+
+
+def pick_all(role: str) -> List[Tuple[str, Optional[str], str]]:
+    """Return all reachable (host, model, kind) agents declaring `role`.
+
+    For non-vision text roles, falls back to all reachable ollama agents if none
+    explicitly declare `role`. Deduplicates identical endpoints/models in order.
+    """
+    probe_cache: Dict[Tuple[str, str], Tuple[bool, List[str]]] = {}
+    found: List[Tuple[str, Optional[str], str]] = []
+    seen: set[Tuple[str, Optional[str], str]] = set()
+    agents = load_agents()
+    for a in agents:
+        if role not in (a.get("roles") or []):
+            continue
+        res = _probe_agent_entry(a, probe_cache)
+        if res[0] and res not in seen:
+            seen.add(res)
+            found.append(res)
+    if found or role in _VISION_ROLES:
+        return found
+    for a in agents:
+        if a.get("kind", "ollama") == "ollama":
+            res = _probe_agent_entry({**a, "kind": "ollama"}, probe_cache)
+            if res[0] and res not in seen:
+                seen.add(res)
+                found.append(res)
+    return found
 
 
 def pick(role: str) -> Tuple[Optional[str], Optional[str], str]:
@@ -112,6 +233,11 @@ def pick(role: str) -> Tuple[Optional[str], Optional[str], str]:
                 return a["host"], (a.get("active_model")
                                    or (tasks[0] if tasks else None)), kind
             continue
+        if kind == "openai":
+            ok, models = _probe_openai(a["host"], _token_for_agent(a))
+            if ok:
+                return a["host"], (a.get("active_model") or (models[0] if models else None)), kind
+            continue
         ok, models = (_probe_health if kind in ("got-ocr", "multimodel") else _probe_ollama)(a["host"])
         if ok:
             return a["host"], (a.get("active_model") or (models[0] if models else None)), kind
@@ -126,12 +252,126 @@ def pick(role: str) -> Tuple[Optional[str], Optional[str], str]:
 
 
 def _token_for_host(host: Optional[str]) -> Optional[str]:
-    """Look up Bearer token for a host from agents.json."""
+    """Look up Bearer token for a host from agents.json (token or api_key_env)."""
     if not host:
         return None
+    target = host.rstrip("/")
     for a in load_agents():
-        if a.get("host", "").rstrip("/") == host.rstrip("/"):
-            return a.get("token")
+        if a.get("host", "").rstrip("/") == target:
+            token = _token_for_agent(a)
+            if token:
+                return token
+    return None
+
+
+def _image_mime(image_bytes: bytes) -> str:
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _extract_openai_text(data: dict) -> str:
+    choices = data.get("choices") or []
+    choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    raw = message.get("content")
+    if isinstance(raw, list):
+        text = "".join(
+            str(part.get("text") or part.get("content") or "")
+            if isinstance(part, dict) else str(part)
+            for part in raw
+        )
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        text = ""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.I)
+    return text.strip()
+
+
+def _call_openai(
+    host: str,
+    task: str,
+    image_bytes: Optional[bytes],
+    b64: Optional[str],
+    prompt: Optional[str],
+    model: Optional[str],
+    timeout: Optional[int],
+    attempts: Optional[int],
+    max_new_tokens: Optional[int],
+) -> Optional[str]:
+    if not host:
+        log.error("no openai agent available for task %r", task)
+        return None
+    model_name = model or "auto"
+    if b64 is not None and image_bytes is not None:
+        mime = _image_mime(image_bytes)
+        content: Any = [
+            {"type": "text", "text": prompt or f"Describe this image for {task}."},
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+        ]
+    else:
+        content = prompt or ""
+    payload: dict = {
+        "model": model_name,
+        "stream": False,
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": content}],
+    }
+    if max_new_tokens:
+        payload["max_tokens"] = int(max_new_tokens)
+    lower_model = model_name.lower()
+    if any(tag in lower_model for tag in ("glm", "deepseek", "nemotron", "openrouter/free")):
+        payload["reasoning_effort"] = "low"
+    bodies = [payload]
+    if "reasoning_effort" in payload:
+        bodies.append({k: v for k, v in payload.items() if k != "reasoning_effort"})
+    headers: dict = {"Content-Type": "application/json"}
+    token = _token_for_host(host)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"{host.rstrip('/')}/v1/chat/completions"
+    req_timeout = timeout or INFER_TIMEOUT
+    req_attempts = attempts or INFER_ATTEMPTS
+    for body in bodies:
+        encoded = json.dumps(body).encode()
+        fallback_400 = False
+        for attempt in range(req_attempts):
+            try:
+                req = urllib.request.Request(url, data=encoded, headers=headers)
+                with urllib.request.urlopen(req, timeout=req_timeout) as r:
+                    return _extract_openai_text(json.loads(r.read()))
+            except urllib.error.HTTPError as exc:
+                log.warning("openai %s (%s) attempt %d/%d: HTTP %s",
+                            url, model_name, attempt + 1, req_attempts, exc.code)
+                if exc.code == 400 and body is bodies[0] and len(bodies) > 1:
+                    fallback_400 = True
+                    break
+                if exc.code in (429, 502, 503, 504):
+                    if exc.code == 429:
+                        retry_hdr = exc.headers.get("Retry-After") if exc.headers else None
+                        try:
+                            delay = max(2.0, min(20.0, float(retry_hdr))) if retry_hdr else min(15.0, INFER_BACKOFF * (attempt + 1) * 2.0)
+                        except (TypeError, ValueError):
+                            delay = min(15.0, INFER_BACKOFF * (attempt + 1) * 2.0)
+                        mark_cooldown(host, model_name, delay)
+                    else:
+                        delay = min(10.0, INFER_BACKOFF * (attempt + 1))
+                    if attempt + 1 < req_attempts:
+                        time.sleep(min(delay, 10.0))
+                        continue
+                break
+            except Exception as exc:
+                log.warning("openai %s (%s) attempt %d/%d: %s",
+                            url, model_name, attempt + 1, req_attempts, exc)
+                if not _is_timeout(exc):
+                    break
+                if attempt + 1 < req_attempts:
+                    time.sleep(INFER_BACKOFF * (attempt + 1))
+        if not fallback_400:
+            break
     return None
 
 
@@ -213,6 +453,12 @@ def call_infer(
 
     b64 = base64.b64encode(image_png).decode() if image_png is not None else None
 
+    if kind == "openai":
+        return _call_openai(
+            host, task, image_png, b64, prompt, model,
+            timeout=timeout, attempts=attempts, max_new_tokens=max_new_tokens,
+        )
+
     if kind == "ollama":
         options: dict = {"temperature": 0.0, "seed": 42}
         if max_new_tokens:
@@ -285,4 +531,47 @@ def call_infer(
         if exc is not None and _is_timeout(exc):
             break
     log.warning("agent inference failed at %s", host)
+    return None
+
+
+def call_infer_with_failover(
+    agents: List[Tuple[str, Optional[str], str]],
+    task: str,
+    image_png: Optional[bytes] = None,
+    prompt: Optional[str] = None,
+    *,
+    start_index: int = 0,
+    timeout: Optional[int] = None,
+    attempts: Optional[int] = None,
+    priority: Optional[int] = None,
+    max_new_tokens: Optional[int] = None,
+) -> Optional[str]:
+    """Try reachable agents in round-robin order starting from `start_index`."""
+    if not agents:
+        return None
+    n = len(agents)
+    offset = start_index % n
+    ordered = agents[offset:] + agents[:offset]
+    for idx, (host, model, kind) in enumerate(ordered):
+        if not host:
+            continue
+        reply = call_infer(
+            host,
+            task,
+            image_png,
+            prompt=prompt,
+            kind=kind,
+            model=model,
+            timeout=timeout,
+            attempts=attempts,
+            priority=priority,
+            max_new_tokens=max_new_tokens,
+        )
+        if reply and reply.strip():
+            return reply
+        if idx + 1 < n:
+            log.warning(
+                "failover: %s (%s/%s) returned empty on task=%s; trying next agent",
+                host, model, kind, task,
+            )
     return None

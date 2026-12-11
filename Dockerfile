@@ -9,10 +9,10 @@ COPY index.html vite.config.ts tsconfig.json server.ts ./
 COPY src/ src/
 # The UI (dist/) and the gateway (dist/server.cjs), as `npm run build` makes
 # them: here, where esbuild - a dev dependency - is installed at its pin.
-RUN npm run build
+RUN npm run lint && npm run build
 
 
-FROM python:3.13-slim-bookworm
+FROM python:3.13-slim-bookworm AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates && \
@@ -28,6 +28,10 @@ RUN apt-get update && grep -v '^#' /tmp/tex-packages.txt | \
     xargs apt-get install -y --no-install-recommends && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
+# Graphviz (`dot`) for overlap-free vector block-diagram / flowchart PDF rendering.
+RUN apt-get update && apt-get install -y --no-install-recommends graphviz && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 COPY requirements.txt ./
@@ -39,6 +43,9 @@ RUN npm ci --omit=dev
 COPY src/ src/
 # Skill packs (RFC 0006): the API loads skills/*.yaml from the working directory.
 COPY skills/ skills/
+# Verified plugin packages are discovered here; their entry points execute only
+# in the subprocess sandbox. Trusted public keys live in KAE_DATA_DIR.
+COPY plugins/ plugins/
 COPY --from=frontend /app/dist dist/
 COPY bin/docker-entrypoint.sh bin/
 
@@ -55,3 +62,27 @@ EXPOSE 8000
 
 # Both servers, each stopping the container when it stops (see the script).
 CMD ["bash", "bin/docker-entrypoint.sh"]
+
+
+# Linux/arm64 tests use the same Python, native libraries and XeLaTeX as the
+# engine. This target is selected explicitly by docker-compose.test.yml and
+# never mounts production documents or starts the API/gateway.
+FROM runtime AS test
+
+COPY requirements-dev.txt ./
+RUN pip install --no-cache-dir -r requirements-dev.txt
+COPY tests/ tests/
+COPY benchmark/ benchmark/
+COPY colab/kaggle-runner/runner.ipynb colab/kaggle-runner/runner.ipynb
+
+ENV KAE_DATA_DIR=/tmp/kae-test/data
+ENV KAE_SSD_PATH=/tmp/kae-test/ssd
+ENV KAE_PLUGINS_DIR=""
+RUN mkdir -p /tmp/kae-test/data /tmp/kae-test/ssd /reports
+
+CMD ["python", "-m", "pytest", "tests/unit", "tests/contract", "-q", "--asyncio-mode=auto", "--junitxml=/reports/unit-contract.xml"]
+
+
+# Keep an ordinary `docker compose build kae` on the production runtime, even
+# though the explicit test target is declared above.
+FROM runtime AS production

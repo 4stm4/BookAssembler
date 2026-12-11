@@ -9,6 +9,7 @@ via fontspec + polyglossia). Tombstoned nodes are skipped (RFC 0001 §2.4).
 
 import bisect
 import functools
+import hashlib
 import logging
 import math
 import os
@@ -70,6 +71,7 @@ _PREAMBLE = r"""\documentclass[11pt]{book}
 \makeatother
 \usepackage{array}
 \usepackage{multirow}
+\usepackage{multicol}
 \usepackage{colortbl}  % \cellcolor; xcolor itself arrives via tikz below
 \newtheorem{theorem}{Theorem}[chapter]
 \newtheorem{lemma}[theorem]{Lemma}
@@ -82,6 +84,7 @@ _PREAMBLE = r"""\documentclass[11pt]{book}
 \usepackage{framed}  % lightweight alternative to algorithm2e
 \usepackage[framemethod=default]{mdframed}
 \usepackage{tikz}
+\usetikzlibrary{arrows.meta}
 \usepackage[a4paper,margin=2.2cm]{geometry}
 \usepackage{sectsty}
 \setmainfont{DejaVu Serif}
@@ -209,6 +212,84 @@ def _heading_cmd(level: int) -> str:
     return {1: "chapter", 2: "section", 3: "subsection"}.get(level, "subsubsection")
 
 
+_LANG_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "ru": ("ru", "Russian", "russian", "русский"),
+    "russian": ("Russian", "ru", "russian", "русский"),
+    "en": ("en", "English", "english"),
+    "english": ("English", "en", "english"),
+    "uk": ("uk", "Ukrainian", "ukrainian"),
+    "ukrainian": ("Ukrainian", "uk", "ukrainian"),
+    "de": ("de", "German", "german"),
+    "german": ("German", "de", "german"),
+    "fr": ("fr", "French", "french"),
+    "french": ("French", "fr", "french"),
+}
+
+_INK_ASSET_DIR: ContextVar[Optional[str]] = ContextVar("_INK_ASSET_DIR", default=None)
+_SOURCE_PDF_PATH: ContextVar[Optional[str]] = ContextVar("_SOURCE_PDF_PATH", default=None)
+
+
+def _lookup_translation_segment(
+    translations: Dict[str, Any], target_lang: str
+) -> Optional[Dict[str, Any]]:
+    if not translations or not target_lang:
+        return None
+    seg = translations.get(target_lang)
+    if seg is not None:
+        return seg
+    low = target_lang.strip().lower()
+    for alias in _LANG_ALIASES.get(low, ()):
+        if alias in translations:
+            return translations[alias]
+    for k, v in translations.items():
+        if k.strip().lower() == low:
+            return v
+    return None
+
+
+_SELF_CORRECT_OUT = re.compile(
+    r"^.*?(?:[—–-]\s*нет,?\s*)?(?:исправление|поправка|точнее|правильнее|корректнее)\s*:\s*",
+    re.I | re.S,
+)
+
+
+_SHORT_RU_MAP: Dict[str, str] = {
+    "pin": "Вывод",
+    "symbol": "Символ",
+    "type": "Тип",
+    "type(1)": "Тип(1)",
+    "note": "Примечание",
+    "note:": "Примечание:",
+    "24 pin dip": "24-выводной корпус DIP",
+    "active low": "активный НИЗКИЙ",
+    "active high": "активный ВЫСОКИЙ",
+    "three-state": "три состояния",
+    "min.": "Мин.",
+    "typ.": "Тип.",
+    "max.": "Макс.",
+    "unit": "Ед.",
+    "units": "Ед. изм.",
+    "parameter": "Параметр",
+    "conditions": "Условия",
+    "test conditions": "Условия испытаний",
+    "test conditions:": "Условия испытаний:",
+    "test load circuit": "Схема испытательной нагрузки",
+    "test load circuit:": "Схема испытательной нагрузки:",
+    "capacitance(1)": "Ёмкость(1)",
+    "high": "ВЫСОКИЙ",
+    "low": "НИЗКИЙ",
+}
+
+
+def _short_ru_fallback(text: str, target_lang: str) -> str:
+    if not text or not target_lang:
+        return text
+    if target_lang.strip().lower() not in ("ru", "russian", "русский"):
+        return text
+    mapped = _SHORT_RU_MAP.get(text.strip().lower())
+    return mapped if mapped is not None else text
+
+
 def _translated(node: Any, fallback: str, target_lang: str) -> str:
     """Return the translated segment for target_lang if present, else the source.
 
@@ -218,18 +299,26 @@ def _translated(node: Any, fallback: str, target_lang: str) -> str:
     if not target_lang:
         return fallback
     md = getattr(node, "metadata", None) or {}
-    seg = (md.get("translations") or {}).get(target_lang)
+    seg = _lookup_translation_segment(md.get("translations") or {}, target_lang)
     if seg and seg.get("merged_into"):
         # The page break cut this block's sentence: its text went out, and
         # came back, inside the translation of the block it continues.
         return ""
     if seg and seg.get("target_text"):
-        return seg["target_text"]
-    return fallback
+        txt = str(seg["target_text"])
+        if len(fallback) <= 120 and _SELF_CORRECT_OUT.search(txt):
+            cleaned = _SELF_CORRECT_OUT.sub("", txt).strip()
+            if cleaned:
+                txt = cleaned
+        return _short_ru_fallback(txt, target_lang)
+    return _short_ru_fallback(fallback, target_lang)
 
 
 def build_latex(
-    doc: KnowledgeDocument, target_lang: str = "", page_aware: bool = False,
+    doc: KnowledgeDocument,
+    target_lang: str = "",
+    page_aware: bool = False,
+    asset_dir: Optional[str] = None,
 ) -> str:
     """Render the KRM tree to a XeLaTeX document (hybrid strategy, RFC 0021).
 
@@ -240,17 +329,40 @@ def build_latex(
     rendered per-page with positional layout for special pages (title, toc,
     cover) and reflow for text pages (RFC 0021 §3).
     """
-    if page_aware:
-        # No synthetic \maketitle here: assemble_pages already renders the
-        # source's own title/cover page positionally, at its real
-        # page_or_screen_index (POSITIONAL_ROLES in page_assembler.py). A
-        # \maketitle banner would insert an extra page with no source page
-        # index of its own, permanently offsetting every page after it from
-        # its counterpart in the original — breaking the page correspondence
-        # this pipeline exists to preserve.
-        # Imported here: page_assembler imports this module.
-        from src.assembler.page_assembler import assemble_pages
-        return _PREAMBLE + assemble_pages(doc, target_lang) + _POSTAMBLE
+    token = _INK_ASSET_DIR.set(asset_dir)
+    src_path: Optional[str] = None
+    if asset_dir and target_lang:
+        try:
+            from src.analyzers.source_io import resolve_source_path
+            src_path = resolve_source_path(doc)
+        except Exception:
+            src_path = None
+    src_token = _SOURCE_PDF_PATH.set(src_path)
+    try:
+        if page_aware:
+            # No synthetic \maketitle here: assemble_pages already renders the
+            # source's own title/cover page positionally, at its real
+            # page_or_screen_index (POSITIONAL_ROLES in page_assembler.py). A
+            # \maketitle banner would insert an extra page with no source page
+            # index of its own, permanently offsetting every page after it from
+            # its counterpart in the original — breaking the page correspondence
+            # this pipeline exists to preserve.
+            # Imported here: page_assembler imports this module.
+            from src.assembler.page_assembler import assemble_pages
+            lang_setup = (
+                "\\newgeometry{a4paper,left=1.5cm,right=1.5cm,top=1.5cm,bottom=1.7cm}\n"
+                "\\sloppy\\setlength{\\emergencystretch}{3em}\n"
+                if target_lang
+                else ""
+            )
+            return _PREAMBLE + lang_setup + assemble_pages(doc, target_lang) + _POSTAMBLE
+        return _build_linear_latex(doc, target_lang)
+    finally:
+        _SOURCE_PDF_PATH.reset(src_token)
+        _INK_ASSET_DIR.reset(token)
+
+
+def _build_linear_latex(doc: KnowledgeDocument, target_lang: str) -> str:
 
     body: List[str] = []
     title = _esc(doc.title or "Untitled")
@@ -265,6 +377,7 @@ def build_latex(
 def render_node(
     body: List[str], node: Any, target_lang: str = "",
     depth: int = 0, recurse: bool = True, column_left: Optional[float] = None,
+    in_columns: bool = False,
 ) -> None:
     """Render one KRM node into `body` as LaTeX fragments.
 
@@ -305,7 +418,7 @@ def render_node(
                     body.append(f"\\bibitem{{{key}}} {raw}\n")
                 body.append("\\end{thebibliography}\n")
                 return
-        if node.title and _printed_lines(node):
+        if node.title and not target_lang and _printed_lines(node):
             # A heading read off a scanned page's print (HeadingAnalyzer)
             # is set as printed, as its paragraphs are.
             body.append(_printed_block(node, target_lang, column_left))
@@ -313,8 +426,21 @@ def render_node(
             # the container that stands for the document has no heading of
             # its own: set as one, a scan's page opened with "Chapter 1"
             # and its file's name
-            cmd = _heading_cmd(node.level)
-            body.append(f"\\{cmd}{{{_esc(_translated(node, node.title, target_lang))}}}\n")
+            title_txt = _esc(_translated(node, node.title, target_lang))
+            vl = getattr(node, "visual_layout", None)
+            bb = getattr(vl, "bounding_box", None) if vl else None
+            narrow_col_heading = (
+                bool(target_lang)
+                and bb is not None
+                and (bb.x1 - bb.x0) < 0.48
+            )
+            if in_columns or narrow_col_heading:
+                body.append(
+                    f"\\par\\smallskip\\noindent\\textbf{{{title_txt}}}\\par\\nobreak\\smallskip\n"
+                )
+            else:
+                cmd = _heading_cmd(node.level)
+                body.append(f"\\{cmd}{{{title_txt}}}\n")
         if recurse:
             for child in node.children:
                 render(child, depth + 1)
@@ -431,7 +557,12 @@ def render_node(
                 render(child, depth + 1)
         body.append(f"\\end{{{env}}}\n")
     elif isinstance(node, TableBlock):
-        body.append(_render_table(node))
+        if target_lang:
+            body.append(_render_translated_table(node, target_lang))
+        else:
+            body.append(_render_table(node))
+    elif isinstance(node, FigureBlock) and _diagram_tikz(node, target_lang):
+        body.append(_render_translated_diagram(node, target_lang))
     elif isinstance(node, FigureBlock) and _figure_ink(node):
         # A figure of a scanned page, drawn from its own ink where it printed
         # (DiagramDetectorAnalyzer) - its caption is a block of its own
@@ -470,11 +601,12 @@ def render_node(
         refs = ", ".join(_esc(r) for r in node.page_refs) if node.page_refs else ""
         body.append(f"\\noindent {_esc(node.term)}\\dotfill {refs}\\\\\n")
     elif isinstance(node, ParagraphBlock):
-        txt = _esc(_translated(node, _para_text(node), target_lang))
+        raw_txt = _translated(node, _para_text(node), target_lang)
+        txt = _esc(raw_txt)
         printed = _printed_lines(node)
         if not txt:
             pass
-        elif printed and _translated(node, _para_text(node), target_lang) == _para_text(node):
+        elif not target_lang and printed and raw_txt == _para_text(node):
             # A paragraph of a scanned page is set by its printed lines
             # (PrintedLinesAnalyzer): broken anew, its lines came back
             # broken elsewhere, in house type. Translated, it flows as text
@@ -502,6 +634,24 @@ def render_node(
             else:
                 env = _ENV.get(dec, dec)
             body.append(f"\\begin{{{env}}}\n{txt}\n\\end{{{env}}}\n")
+        elif target_lang:
+            vl = getattr(node, "visual_layout", None)
+            style = getattr(vl, "style", None) if vl else None
+            bb = getattr(vl, "bounding_box", None) if vl else None
+            is_short_center_title = (
+                bb is not None
+                and len(raw_txt.strip()) <= 45
+                and bb.x0 > 0.22
+                and bb.x1 < 0.78
+                and abs((bb.x0 + bb.x1) / 2.0 - 0.5) < 0.08
+                and (bool(style and style.is_bold) or raw_txt.strip().isupper())
+            )
+            if is_short_center_title:
+                body.append(f"\\begin{{center}}\n\\textbf{{{txt}}}\n\\end{{center}}\n")
+            elif style and style.is_bold and len(raw_txt.strip()) <= 100:
+                body.append(f"\\par\\medskip\\noindent\\textbf{{{txt}}}\\par\\smallskip\n")
+            else:
+                body.append(f"{txt}\n\n")
         else:
             body.append(_wrap_align(txt, _alignment(node)) + "\n")
 
@@ -546,6 +696,423 @@ def _printed_page_mm(printed: List[Dict[str, Any]]) -> Tuple[float, float]:
     if not size:
         return _PAGE_W_MM, _PAGE_H_MM
     return size[0] * 25.4 / 72.0, size[1] * 25.4 / 72.0
+
+
+def _diagram_tikz(block: Any, target_lang: str) -> str:
+    """Return reconstructed vector TikZ for a translated DiagramBlock, if any."""
+    if not target_lang or not isinstance(block, FigureBlock):
+        return ""
+    md = getattr(block, "metadata", None) or {}
+    tikz = str(md.get("diagram_tikz") or "").strip()
+    if "\\begin{tikzpicture}" in tikz and "\\end{tikzpicture}" in tikz:
+        return tikz
+    return ""
+
+
+_ORIGINAL_SCHEMATIC_TYPES = frozenset({"logic_schematic", "pinout", "timing_diagram"})
+_DIR_LABELS_RU = {"in": "вход", "out": "выход", "inout": "вх/вых", "internal": "внутр."}
+
+
+def _crop_source_figure_png(node: Any) -> Optional[str]:
+    """Crop the original figure region at 200 DPI into asset_dir for crisp schematic rendering."""
+    src_pdf = _SOURCE_PDF_PATH.get()
+    asset_dir = _INK_ASSET_DIR.get()
+    if not src_pdf or not asset_dir or not os.path.isfile(src_pdf):
+        return None
+    vl = getattr(node, "visual_layout", None)
+    if vl is None or vl.bounding_box is None or vl.page_or_screen_index is None:
+        return None
+    bb = vl.bounding_box
+    pg = int(vl.page_or_screen_index)
+    key = hashlib.sha256(
+        f"{src_pdf}:{pg}:{bb.x0:.4f},{bb.y0:.4f},{bb.x1:.4f},{bb.y1:.4f}".encode("utf-8")
+    ).hexdigest()[:12]
+    fname = f"fig_{key}.png"
+    out_path = os.path.join(asset_dir, fname)
+    if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+        return fname
+    try:
+        import pymupdf
+        doc = pymupdf.open(src_pdf)
+        try:
+            if pg < 0 or pg >= len(doc):
+                return None
+            page = doc[pg]
+            pw, ph = page.rect.width, page.rect.height
+            clip = pymupdf.Rect(bb.x0 * pw, bb.y0 * ph, bb.x1 * pw, bb.y1 * ph)
+            if clip.width < 10 or clip.height < 10:
+                return None
+            pix = page.get_pixmap(clip=clip, dpi=200)
+            os.makedirs(asset_dir, exist_ok=True)
+            pix.save(out_path)
+            return fname
+        finally:
+            doc.close()
+    except Exception:
+        return None
+
+
+def _render_translated_table(table: TableBlock, target_lang: str) -> str:
+    """Render a TableBlock using translated cell segments (RFC 0021).
+
+    If a recognized LaTeX table (`metadata["latex"]`) holds significantly more
+    rows than the fallback spatial `grid` (e.g. PageAgent stub grid of 1 row),
+    preserve the recognized LaTeX table so no specification rows are lost.
+    Borderless 1-2 column prose feature boxes render cleanly without heavy
+    table gridlines; data/specification tables render with balanced `p{}` columns.
+    """
+    md = getattr(table, "metadata", None) or {}
+    grid = getattr(table, "grid", None) or []
+    recognized = str(md.get("latex") or "").strip()
+    if recognized:
+        rec_rows = recognized.count("\\\\")
+        if not grid or (len(grid) <= 2 and rec_rows >= len(grid) + 2):
+            llm_translated = _translated(table, recognized, target_lang)
+            if llm_translated and llm_translated.strip() != recognized and "\\begin{tabular}" in llm_translated:
+                safe = _sanitize_latex_fragment(llm_translated.strip())
+                return "\\par\\smallskip\\begin{center}\n\\footnotesize\n" + safe + "\n\\end{center}\\par\\smallskip\n"
+            safe = _sanitize_latex_fragment(recognized)
+            # Translate common column header words inside recognized LaTeX tables.
+            if target_lang.strip().lower() in ("ru", "russian", "русский"):
+                for eng, rus in (
+                    ("Symbol", "Символ"),
+                    ("Parameter", "Параметр"),
+                    ("Conditions", "Условия"),
+                    ("Units", "Ед. изм."),
+                    ("Unit", "Ед."),
+                    ("Min.", "Мин."),
+                    ("Typ.", "Тип."),
+                    ("Max.", "Макс."),
+                    ("Pulse Width", "Длительность импульса"),
+                    ("Data To Output Delay", "Задержка данные→выход"),
+                    ("Write Enable To Output Delay", "Задержка записи→выход"),
+                    ("Write Enable To Output", "Задержка записи→выход"),
+                    ("Data Setup Time", "Время установки данных"),
+                    ("Data Hold Time", "Время удержания данных"),
+                    ("Reset To Output Delay", "Задержка сброса→выход"),
+                    ("Set To Output Delay", "Задержка установки→выход"),
+                    ("Output Enable/Disable Time", "Время вкл./выкл. выхода"),
+                    ("Clear To Output Delay", "Задержка очистки→выход"),
+                    ("Input Capacitance", "Входная ёмкость"),
+                    ("Output Capacitance", "Выходная ёмкость"),
+                ):
+                    safe = safe.replace(eng, rus)
+            return "\\par\\smallskip\\begin{center}\n\\footnotesize\n" + safe + "\n\\end{center}\\par\\smallskip\n"
+    if not grid:
+        return _render_table(table)
+
+    rows_txt: List[List[str]] = []
+    max_cols = 0
+    for row in grid:
+        if not row:
+            continue
+        r_vals: List[str] = []
+        for cell in row:
+            parts: List[str] = []
+            for p in (getattr(cell, "content", None) or []):
+                if isinstance(p, ParagraphBlock) and not getattr(p, "is_tombstoned", False):
+                    raw = _para_text(p)
+                    tr = _translated(p, raw, target_lang)
+                    if tr.strip():
+                        parts.append(tr.strip())
+            r_vals.append(" ".join(parts).strip())
+        if any(r_vals):
+            rows_txt.append(r_vals)
+            max_cols = max(max_cols, len(r_vals))
+    if not rows_txt or max_cols == 0:
+        return ""
+    for r in rows_txt:
+        while len(r) < max_cols:
+            r.append("")
+
+    # Single-column stacked feature lists render cleanly as compact 2-col bullets,
+    # merging orphaned 1-word continuation lines (e.g. "Время", "Максимум", "Триггер").
+    if max_cols == 1:
+        raw_items = [r[0] for r in rows_txt if r[0]]
+        _ORPHAN_CONT = {
+            "время", "максимум", "триггер", "выходы", "выход", "очистка",
+            "сброс", "time", "maximum", "flop", "outputs", "clear",
+        }
+        items: List[str] = []
+        for it in raw_items:
+            low = it.strip().lower().rstrip(".")
+            if items and low in _ORPHAN_CONT:
+                if low not in items[-1].lower():
+                    items[-1] = f"{items[-1]} ({it.strip().lower()})"
+                continue
+            items.append(it)
+        if len(items) >= 4:
+            out = [
+                "\\begin{multicols}{2}\n\\setlength{\\columnsep}{1.4em}\n\\footnotesize\\raggedright\n",
+                "\\begin{itemize}\\setlength{\\itemsep}{1pt}\\setlength{\\parskip}{0pt}\n",
+            ]
+            for it in items:
+                out.append(f"\\item {_esc(it)}\n")
+            out.append("\\end{itemize}\n\\end{multicols}\n")
+            return "".join(out)
+        return "\n\n".join(_esc(it) for it in items) + "\n\n"
+
+    col_lens = [
+        max((len(r[c]) for r in rows_txt), default=4)
+        for c in range(max_cols)
+    ]
+    weights = [max(4.0, min(55.0, float(n))) for n in col_lens]
+    w_sum = sum(weights) or 1.0
+    usable = max(0.70, 0.96 - 0.03 * max_cols)
+    col_widths = [max(0.06, usable * (w / w_sum)) for w in weights]
+    cw_sum = sum(col_widths)
+    col_widths = [cw * (usable / cw_sum) for cw in col_widths]
+
+    numeric_cells = sum(
+        1 for r in rows_txt for cell in r
+        if re.fullmatch(r"[\d.,+\-±~/<>=%°µmnpkMGVAWΩsHz\s\(\)]+", cell.strip())
+    )
+    is_prose_pair = (
+        max_cols == 2
+        and numeric_cells == 0
+        and all(len(r[0]) >= 6 or len(r[1]) >= 6 for r in rows_txt)
+        and not any(k in rows_txt[0][0].upper() for k in ("PIN", "SYMBOL", "СИМВОЛ", "ВЫВОД", "ПАРАМЕТР"))
+    )
+    if is_prose_pair:
+        spec = (
+            f"@{{}}>{{\\raggedright\\arraybackslash}}p{{{col_widths[0]:.3f}\\linewidth}}"
+            f"@{{ \\hspace{{0.04\\linewidth}} }}"
+            f">{{\\raggedright\\arraybackslash}}p{{{col_widths[1]:.3f}\\linewidth}}@{{}}"
+        )
+        lines = [
+            "\\par\\smallskip\\noindent",
+            "{\\footnotesize\\renewcommand{\\arraystretch}{1.15}",
+            f"\\begin{{tabular}}{{{spec}}}",
+        ]
+        for r in rows_txt:
+            c0 = f"\\textbullet~{_esc(r[0])}" if r[0] else ""
+            c1 = f"\\textbullet~{_esc(r[1])}" if r[1] else ""
+            lines.append(f"{c0} & {c1} \\\\")
+        lines.extend(["\\end{tabular}}\\par\\smallskip\n"])
+        return "\n".join(lines)
+
+    spec = "|" + "|".join(f">{{\\raggedright\\arraybackslash}}p{{{cw:.3f}\\linewidth}}" for cw in col_widths) + "|"
+    lines = [
+        "\\par\\smallskip\\begin{center}",
+        "\\footnotesize\\renewcommand{\\arraystretch}{1.15}\\setlength{\\tabcolsep}{4pt}",
+        f"\\begin{{tabular}}{{{spec}}}",
+        "\\hline",
+    ]
+    for idx, r in enumerate(rows_txt):
+        cells = [
+            f"\\textbf{{{_esc(val)}}}" if idx == 0 else _esc(val)
+            for val in r
+        ]
+        lines.append(" & ".join(cells) + " \\\\")
+        lines.append("\\hline")
+    lines.extend(["\\end{tabular}", "\\end{center}\\par\\smallskip\n"])
+    return "\n".join(lines)
+
+
+def _render_signal_table(signals: List[Dict[str, Any]], compact: bool = False) -> str:
+    rows = [s for s in (signals or []) if isinstance(s, dict) and s.get("name")][: (10 if compact else 14)]
+    if not rows:
+        return ""
+    if compact:
+        lines = [
+            "\\scriptsize\\renewcommand{\\arraystretch}{1.12}\\setlength{\\tabcolsep}{3pt}",
+            "\\begin{tabular}{|>{\\raggedright\\arraybackslash}p{0.20\\linewidth}|>{\\raggedright\\arraybackslash}p{0.72\\linewidth}|}",
+            "\\hline",
+            "\\textbf{Сигнал} & \\textbf{Назначение} \\\\",
+            "\\hline",
+        ]
+        for s in rows:
+            name = _esc(str(s.get("name") or ""))
+            direction = _esc(_DIR_LABELS_RU.get(str(s.get("direction") or "internal"), ""))
+            desc = _esc(str(s.get("description") or "—"))
+            dir_tag = f" ({direction})" if direction else ""
+            lines.append(f"\\texttt{{{name}}} & {desc}{dir_tag} \\\\")
+            lines.append("\\hline")
+        lines.append("\\end{tabular}")
+        return "\n".join(lines) + "\n"
+    lines = [
+        "\\begin{center}",
+        "\\footnotesize",
+        "\\renewcommand{\\arraystretch}{1.15}",
+        "\\begin{tabular}{|l|c|p{0.62\\linewidth}|}",
+        "\\hline",
+        "\\textbf{Сигнал} & \\textbf{Тип} & \\textbf{Назначение} \\\\",
+        "\\hline",
+    ]
+    for s in rows:
+        name = _esc(str(s.get("name") or ""))
+        direction = _esc(_DIR_LABELS_RU.get(str(s.get("direction") or "internal"), "внутр."))
+        desc = _esc(str(s.get("description") or "—"))
+        lines.append(f"\\texttt{{{name}}} & {direction} & {desc} \\\\")
+        lines.append("\\hline")
+    lines.extend(["\\end{tabular}", "\\end{center}"])
+    return "\n".join(lines) + "\n"
+
+
+def _render_figure_ink_png(node: Any) -> Optional[str]:
+    """Render a diagram's text-masked `printed_ink` to a tightly autocropped PNG."""
+    ink = _figure_ink(node)
+    asset_dir = _INK_ASSET_DIR.get()
+    if not ink or not asset_dir:
+        return None
+    runs = ink.get("runs") or []
+    shape = ink.get("shape") or []
+    if not runs or len(shape) != 2:
+        return None
+    rows, cols = int(shape[0]), int(shape[1])
+    if rows <= 0 or cols <= 0:
+        return None
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return None
+    h = hashlib.sha256(f"figink-v3:{rows}x{cols}:".encode())
+    for r, a, b in runs:
+        h.update(f"{r},{a},{b};".encode())
+    fname = f"figink_{h.hexdigest()[:12]}.png"
+    out_path = os.path.join(asset_dir, fname)
+    if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+        return fname
+    arr = np.full((rows, cols), 255, dtype=np.uint8)
+    for r, a, b in runs:
+        if 0 <= r < rows:
+            arr[r, max(0, a):min(cols, b)] = 0
+    ys, xs = np.where(arr < 255)
+    if len(ys) == 0:
+        return None
+    # Restrict crop to structural drawing strokes (wires, gates, IC boxes),
+    # excluding stray disconnected prose letters left outside OCR masks while
+    # keeping pin/signal labels adjacent to the schematic.
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    try:
+        import cv2
+        fg = (arr < 255).astype(np.uint8)
+        n_cc, _lbls, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+        min_span = max(18, int(min(rows, cols) * 0.035))
+        sx0, sy0, sx1, sy1 = cols, rows, 0, 0
+        found = 0
+        for cid in range(1, n_cc):
+            cx = int(stats[cid, cv2.CC_STAT_LEFT])
+            cy = int(stats[cid, cv2.CC_STAT_TOP])
+            cw = int(stats[cid, cv2.CC_STAT_WIDTH])
+            ch = int(stats[cid, cv2.CC_STAT_HEIGHT])
+            area = int(stats[cid, cv2.CC_STAT_AREA])
+            # Skip wide horizontal/vertical rule separators that are not circuit boxes
+            if cw > 0.60 * cols and ch <= max(14, int(rows * 0.025)):
+                continue
+            if ch > 0.60 * rows and cw <= max(14, int(cols * 0.025)):
+                continue
+            if (cw >= min_span or ch >= min_span) and area >= min_span:
+                sx0 = min(sx0, cx)
+                sy0 = min(sy0, cy)
+                sx1 = max(sx1, cx + cw)
+                sy1 = max(sy1, cy + ch)
+                found += 1
+        if found > 0 and sx1 > sx0 and sy1 > sy0:
+            # Expand moderately to keep pin/signal labels right next to wires/ICs.
+            lbl_pad_x = max(24, int((sx1 - sx0) * 0.14))
+            lbl_pad_y = max(16, int((sy1 - sy0) * 0.06))
+            x0 = max(0, sx0 - lbl_pad_x)
+            y0 = max(0, sy0 - lbl_pad_y)
+            x1 = min(cols, sx1 + lbl_pad_x)
+            y1 = min(rows, sy1 + lbl_pad_y)
+    except Exception:
+        pass
+    pad = 8
+    y0, y1 = max(0, y0 - pad), min(rows, y1 + pad)
+    x0, x1 = max(0, x0 - pad), min(cols, x1 + pad)
+    cropped = arr[y0:y1, x0:x1]
+    try:
+        os.makedirs(asset_dir, exist_ok=True)
+        Image.fromarray(cropped, mode="L").save(out_path, format="PNG", optimize=True)
+        return fname
+    except OSError:
+        return None
+
+
+def _render_translated_diagram(node: Any, target_lang: str) -> str:
+    """Hybrid translated diagram render:
+    - Real electronic schematics / pinouts / timing diagrams keep the crisp
+      text-masked original drawing (`printed_ink` PNG, fallback 200 DPI crop)
+      placed side-by-side with the translated summary and compact signal table
+      so text + schematic fit on the same page.
+    - Block diagrams / flowcharts render as overlap-free Graphviz vector PDF
+      (falling back to TikZ when Graphviz or asset_dir is unavailable).
+    """
+    md = getattr(node, "metadata", None) or {}
+    model = md.get("diagram_model") or {}
+    dtype = str(model.get("diagram_type") or "block_diagram")
+    title = _esc(
+        _translated(
+            node,
+            str(model.get("title") or getattr(node, "caption_text", "") or ""),
+            target_lang,
+        )
+    )
+    summary = _esc(md.get("diagram_summary") or model.get("summary") or "")
+    signals = model.get("signals") or []
+    asset_dir = _INK_ASSET_DIR.get()
+
+    is_original_img = False
+    graphic = ""
+    if dtype in _ORIGINAL_SCHEMATIC_TYPES:
+        ink_png = _render_figure_ink_png(node)
+        if ink_png:
+            is_original_img = True
+            h_lim = "0.34\\textheight" if dtype in ("logic_schematic", "pinout") else "0.26\\textheight"
+            graphic = f"\\includegraphics[width=\\linewidth,height={h_lim},keepaspectratio]{{{ink_png}}}\n"
+        else:
+            crop = _crop_source_figure_png(node)
+            if crop:
+                is_original_img = True
+                graphic = f"\\includegraphics[width=\\linewidth,height=0.34\\textheight,keepaspectratio]{{{crop}}}\n"
+    if not graphic and asset_dir and isinstance(model, dict) and model.get("nodes"):
+        from src.assembler.diagram_reconstructor import render_dot_pdf
+        dot_pdf = render_dot_pdf(model, asset_dir)
+        if dot_pdf:
+            graphic = f"\\includegraphics[width=0.96\\linewidth,height=0.28\\textheight,keepaspectratio]{{{dot_pdf}}}\n"
+    if not graphic:
+        tikz_code = _sanitize_latex_fragment(_diagram_tikz(node, target_lang))
+        graphic = (
+            f"\\sbox0{{{tikz_code}}}%\n"
+            "\\ifdim\\wd0>\\linewidth\\resizebox{\\linewidth}{!}{\\usebox0}\\else\\usebox0\\fi\n"
+        )
+
+    # Compact side-by-side box for tall/square original schematics & pinouts:
+    # drawing on left (47%), Russian summary + compact signal table on right (50%).
+    if is_original_img and dtype in ("logic_schematic", "pinout") and (summary or signals):
+        sig_tbl = _render_signal_table(signals, compact=True)
+        parts = [
+            "\\par\\smallskip\n\\noindent\\begin{minipage}{\\linewidth}\n",
+        ]
+        if title:
+            parts.append(f"{{\\centering\\small\\textbf{{{title}}}\\par}}\\smallskip\n")
+        parts.append(
+            "\\begin{minipage}[t]{0.47\\linewidth}\n\\vspace{0pt}\\centering\n"
+            + graphic
+            + "\\end{minipage}\\hfill\n"
+            "\\begin{minipage}[t]{0.50\\linewidth}\n\\vspace{0pt}\\raggedright\n"
+        )
+        if summary:
+            parts.append(f"{{\\scriptsize\\textit{{{summary}}}}}\\par\\smallskip\n")
+        if sig_tbl:
+            parts.append(sig_tbl)
+        parts.append("\\end{minipage}\n\\end{minipage}\\par\\smallskip\n")
+        return "".join(parts)
+
+    parts = ["\\par\\smallskip\n\\noindent\\begin{minipage}{\\linewidth}\n\\centering\n"]
+    if title:
+        parts.append(f"{{\\small\\textbf{{{title}}}}}\\par\\smallskip\n")
+    parts.append(graphic)
+    if summary:
+        parts.append(f"\\par\\smallskip\\raggedright{{\\footnotesize\\textit{{{summary}}}}}\\par\n")
+    parts.append("\\end{minipage}\\par\\smallskip\n")
+    sig_table = _render_signal_table(signals, compact=False)
+    if sig_table:
+        parts.append(sig_table)
+    return "".join(parts)
 
 
 def _figure_ink(block: Any) -> Optional[Dict[str, Any]]:
@@ -884,6 +1451,56 @@ def _letter_spans(inks: List[Any], runs: List[Tuple[float, float]]) -> Optional[
 
 
 _FILL_RECTS = 200  # rectangles a path of a print's ink holds at most (_scan_ink)
+# Above this threshold, emit a lossless PNG asset via \includegraphics instead
+# of tens of thousands of TikZ rectangles that exhaust XeLaTeX main_memory.
+_PNG_INK_THRESHOLD = 800
+_RE_PEN_RGB = re.compile(r"red,(\d+);green,(\d+);blue,(\d+)")
+
+
+def _scan_ink_png(
+    scan: Dict[str, Any],
+    page_w: float,
+    page_h: float,
+    origin: Tuple[float, float],
+    pen: str,
+    asset_dir: str,
+) -> Optional[str]:
+    """Rasterize large binary ink runs into a transparent PNG in asset_dir."""
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return None
+    x0, y0, x1, y1 = scan["box"]
+    rows, cols = int(scan["shape"][0]), int(scan["shape"][1])
+    if rows <= 0 or cols <= 0:
+        return None
+    m = _RE_PEN_RGB.search(pen or "")
+    rgb = (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else (0, 0, 0)
+    h = hashlib.sha256()
+    h.update(f"{rows}x{cols}:{rgb}:".encode())
+    for r, a, b in scan["runs"]:
+        h.update(f"{r},{a},{b};".encode())
+    filename = f"ink_{h.hexdigest()[:12]}.png"
+    out_path = os.path.join(asset_dir, filename)
+    if not os.path.exists(out_path):
+        os.makedirs(asset_dir, exist_ok=True)
+        canvas = np.zeros((rows, cols, 4), dtype=np.uint8)
+        color = np.array([rgb[0], rgb[1], rgb[2], 255], dtype=np.uint8)
+        for r, a, b in scan["runs"]:
+            if 0 <= r < rows:
+                ca = max(0, min(cols, int(a)))
+                cb = max(0, min(cols, int(b)))
+                if cb > ca:
+                    canvas[r, ca:cb] = color
+        Image.fromarray(canvas, mode="RGBA").save(out_path, format="PNG", optimize=True)
+    w_mm = max(0.01, (x1 - x0) * page_w)
+    h_mm = max(0.01, (y1 - y0) * page_h)
+    return (
+        f"  \\node[anchor=north west, inner sep=0pt, outer sep=0pt] "
+        f"at ({x0 * page_w - origin[0]:.3f}mm, {origin[1] - y0 * page_h:.3f}mm) "
+        f"{{\\includegraphics[width={w_mm:.3f}mm,height={h_mm:.3f}mm]{{{filename}}}}};\n"
+    )
 
 
 def _scan_ink(scan: Dict[str, Any], page_w: float, page_h: float, origin: Tuple[float, float], pen: str) -> str:
@@ -903,6 +1520,11 @@ def _scan_ink(scan: Dict[str, Any], page_w: float, page_h: float, origin: Tuple[
             held = [r, r + 1, a, b]
             rects.append(held)
             spans[(a, b)] = held
+    asset_dir = _INK_ASSET_DIR.get()
+    if asset_dir and len(rects) > _PNG_INK_THRESHOLD:
+        node = _scan_ink_png(scan, page_w, page_h, origin, pen, asset_dir)
+        if node is not None:
+            return node
     pieces = [
         f"({x0 * page_w + a * pw - origin[0]:.3f}mm, {origin[1] - y0 * page_h - top * ph:.3f}mm) rectangle "
         f"({x0 * page_w + b * pw - origin[0]:.3f}mm, {origin[1] - y0 * page_h - end * ph:.3f}mm)"

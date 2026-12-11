@@ -17,11 +17,17 @@ its capitals' or ascenders' height over the share of the size they reach
 in that face.
 """
 
+import atexit
+import concurrent.futures
 import functools
+import logging
+import math
+import multiprocessing
+import os
 import re
 import statistics
 import subprocess
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.adapters.pdf_adapter import _measure_stroke_pt
 
@@ -137,6 +143,86 @@ _FIT_MIN_WORDS = 3        # a line of fewer words is too little to lay over its 
 _FIT_MIN_LIKENESS = 0.3   # the least its set words' darkness correlates with the print's
 
 
+_DEFAULT_PRINTED_WORKERS = min(4, os.cpu_count() or 2)
+_LOG = logging.getLogger(__name__)
+_FONT_OBJ_CACHE: Dict[str, Any] = {}
+_WORKER_DOC: Any = None
+_WORKER_NP: Any = None
+_WORKER_PYMUPDF: Any = None
+
+
+def _fast_median_uint8(np, arr_1d) -> float:
+    """Exact median of a 1D uint8 array using a 256-bin histogram."""
+    n = int(arr_1d.size)
+    if n == 0:
+        return 0.0
+    hist = np.bincount(arr_1d, minlength=256)
+    cdf = np.cumsum(hist)
+    if n & 1:
+        return float(int(np.searchsorted(cdf, n >> 1, side="right")))
+    half = n >> 1
+    lo = int(np.searchsorted(cdf, half - 1, side="right"))
+    hi = int(np.searchsorted(cdf, half, side="right"))
+    return (lo + hi) * 0.5
+
+
+def _fast_median_uint16(np, arr_1d, minlength: int) -> float:
+    """Exact median of a bounded 1D uint16 array using a histogram."""
+    n = int(arr_1d.size)
+    if n == 0:
+        return 0.0
+    hist = np.bincount(arr_1d, minlength=minlength)
+    cdf = np.cumsum(hist)
+    if n & 1:
+        return float(int(np.searchsorted(cdf, n >> 1, side="right")))
+    half = n >> 1
+    lo = int(np.searchsorted(cdf, half - 1, side="right"))
+    hi = int(np.searchsorted(cdf, half, side="right"))
+    return (lo + hi) * 0.5
+
+
+def _cached_font(pymupdf, path: str) -> Any:
+    """Cache pymupdf.Font instances per process to avoid repeated OTF parses."""
+    font = _FONT_OBJ_CACHE.get(path)
+    if font is None:
+        font = pymupdf.Font(fontfile=path)
+        _FONT_OBJ_CACHE[path] = font
+    return font
+
+
+def _close_worker_doc() -> None:
+    global _WORKER_DOC
+    if _WORKER_DOC is not None:
+        try:
+            _WORKER_DOC.close()
+        except Exception:
+            pass
+        _WORKER_DOC = None
+
+
+def _printed_worker_init(source_path: str) -> None:
+    """Initialize a spawned worker process with its own opened PDF handle."""
+    global _WORKER_DOC, _WORKER_NP, _WORKER_PYMUPDF
+    import numpy as np
+    import pymupdf
+
+    _close_worker_doc()
+    _WORKER_NP = np
+    _WORKER_PYMUPDF = pymupdf
+    _WORKER_DOC = pymupdf.open(source_path)
+    atexit.register(_close_worker_doc)
+
+
+def _printed_worker_page(
+    page_index: int,
+    page_items: List[Tuple[int, str, Any, str]],
+) -> List[Tuple[int, Dict[str, Any]]]:
+    """Worker entry point to measure, settle, and finalize one page."""
+    return _process_page_items(
+        _WORKER_NP, _WORKER_PYMUPDF, _WORKER_DOC[page_index], page_index, page_items
+    )
+
+
 def _thickened(np, mask):
     """A mask grown by a pixel each way, so strokes a pixel apart still meet."""
     out = mask.copy()
@@ -149,7 +235,10 @@ def _thickened(np, mask):
 
 def ink_mask(np, pix):
     """A pixmap's ink, cut to the ink's own bounding box (None if none)."""
-    grey = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3].mean(axis=2)
+    if pix.n == 1:
+        grey = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+    else:
+        grey = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3].mean(axis=2)
     ink = grey < _INK_LEVEL
     rows, cols = np.flatnonzero(ink.any(axis=1)), np.flatnonzero(ink.any(axis=0))
     if not len(rows) or not len(cols):
@@ -331,13 +420,22 @@ def _straightened(np, region, skew: float):
     h, w = region.shape
     lift = _lift(skew, w)
     out = np.zeros((h + int(round(abs(skew) * w)) + 1, w), dtype=bool)
-    for x in range(w):
-        shift = lift - int(round(skew * x))
-        lo = max(0, shift)
-        src_lo = max(0, -shift)
-        n = min(h - src_lo, out.shape[0] - lo)
+    if w == 0 or h == 0:
+        return out
+    if skew == 0.0:
+        out[:h, :] = region
+        return out
+    shifts = lift - np.rint(skew * np.arange(w, dtype=np.float64)).astype(np.int32)
+    changes = np.flatnonzero(shifts[1:] != shifts[:-1]) + 1
+    starts = np.concatenate(([0], changes))
+    ends = np.concatenate((changes, [w]))
+    out_h = out.shape[0]
+    for a, b, s in zip(starts.tolist(), ends.tolist(), shifts[starts].tolist()):
+        lo = s if s > 0 else 0
+        src_lo = -s if s < 0 else 0
+        n = min(h - src_lo, out_h - lo)
         if n > 0:
-            out[lo:lo + n, x] = region[src_lo:src_lo + n, x]
+            out[lo:lo + n, a:b] = region[src_lo:src_lo + n, a:b]
     return out
 
 
@@ -603,33 +701,32 @@ def _word_inks(np, region, body, words, x_of, gap: int) -> List[List[Any]]:
     return out
 
 
-def measure_line(np, pymupdf, page, rect, text: str, words: Optional[List[Any]] = None,
-                 skew: Optional[float] = None) -> Optional[Dict[str, Any]]:
-
-    """The print of one line, boxed (in points) at rect by its source - at
-    the skew given, else at its own (_skew).
-
-    Returns, in points on the page: "box" [x0, y0, x1, y1] - the line's
-    ink; "baseline" - at its left ink edge, and "skew" - how far it falls
-    over its length (dy/dx); "height" - from its capitals' top to the
-    baseline;
-    "stroke" - its strokes' median width; "italic" (and "slant", the lean
-    it was judged by); "scores" - how well each face covers it, regular
-    and bold, upright or italic as it leans; "rgb" - its colour where it
-    is not black; "underline" [y, thickness] where a rule runs under it;
-    "overlines" [[x0, x1, y, thickness]] where rules stand over its words.
-    None where the box holds no ink.
-    """
+def _render_ink_line(
+    np,
+    pymupdf,
+    pix_src,
+    page_rect,
+    rect,
+    text: str,
+    skew: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Render and measure raw ink arrays and baseline geometry for one line."""
     pad_y = rect.height / 2.0
-    clip = pymupdf.Rect(rect.x0 - 2, rect.y0 - pad_y, rect.x1 + 2, rect.y1 + pad_y) & page.rect
+    clip = pymupdf.Rect(rect.x0 - 2, rect.y0 - pad_y, rect.x1 + 2, rect.y1 + pad_y) & page_rect
     if clip.is_empty:
         return None
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(_ZOOM, _ZOOM), clip=clip)
-    rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3].astype(int)
-    ground = np.median(rgb.reshape(-1, 3), axis=0)
-    ink = (np.abs(rgb - ground).sum(axis=2) > _GLYPH_CONTRAST) & (rgb.sum(axis=2) < ground.sum())
+    pix = pix_src.get_pixmap(matrix=pymupdf.Matrix(_ZOOM, _ZOOM), clip=clip)
+    rgb_u8 = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3]
+    ground = np.array(
+        [_fast_median_uint8(np, rgb_u8[:, :, c].ravel()) for c in range(3)],
+        dtype=np.float64,
+    )
+    rgb_i16 = rgb_u8.astype(np.int16)
+    ink = (
+        np.abs(rgb_i16 - ground).sum(axis=2) > _GLYPH_CONTRAST
+    ) & (rgb_u8.sum(axis=2, dtype=np.uint16) < ground.sum())
     # the ink as the overlay reads it - how much of the page the line darkens
-    dark = (rgb.mean(axis=2) < _INK_LEVEL) & ink
+    dark = ((rgb_u8.sum(axis=2, dtype=np.uint16) / 3.0) < _INK_LEVEL) & ink
     ruled = ink.mean(axis=1) > _RULE_SPAN
     glyphs = ink.copy()
     glyphs[ruled, :] = False
@@ -643,27 +740,90 @@ def measure_line(np, pymupdf, page, rect, text: str, words: Optional[List[Any]] 
     if not len(cols):
         return None
     left, right = int(cols[0]), int(cols[-1]) + 1
-    mask = glyphs[top:bottom + 1, left:right]
-    # A scan stands its lines askew, several points over a long one: the
-    # line is stood straight by its skew, and its baseline and capitals'
-    # top are read off the straightened ink - askew, they smear over the
-    # fall - where it prints dark: a scan's blur stands a faint fringe
-    # round each glyph, a row or two under its foot and over its top, and
-    # read off it, a line's baseline stood a fifth of a point low, its
-    # capitals as much too tall.
     region = glyphs[top:bottom + 1, left:right]
     if skew is None:
         skew = _skew(np, region)
+    geom = _baseline_metrics(np, region, dark[top:bottom + 1, left:right], text, top, left, right, skew)
+    if geom is None:
+        return None
+    upright, foot, head, base, height = geom
+    return {
+        "rect": rect,
+        "clip": clip,
+        "pix_height": pix.height,
+        "rgb_u8": rgb_u8,
+        "ink": ink,
+        "dark": dark,
+        "glyphs": glyphs,
+        "top": top,
+        "bottom": bottom,
+        "left": left,
+        "right": right,
+        "region": region,
+        "skew": skew,
+        "upright": upright,
+        "foot": foot,
+        "head": head,
+        "base": base,
+        "height": height,
+        "box_x": [clip.x0 + left / _ZOOM, clip.x0 + right / _ZOOM],
+        "baseline_pt": clip.y0 + base / _ZOOM,
+    }
+
+
+def _baseline_metrics(np, region, dark_crop, text: str, top: int, left: int, right: int, skew: float):
+    """Compute straightened upright/deep masks, foot, head, base, height at skew."""
     upright = _straightened(np, region, skew)
-    deep = _straightened(np, dark[top:bottom + 1, left:right], skew)
+    deep = _straightened(np, dark_crop, skew)
+    tall = _tall_share(text)
+    capitals = any(ch.isalpha() for ch in text) and not any(ch.islower() for ch in text)
     # a line printed light - in colour, or grey - has little dark ink
-    foot, head = _foot_and_head(np, (deep if deep.sum() >= _DARK_SHARE * upright.sum() else upright).mean(axis=1),
-                                _tall_share(text), any(ch.isalpha() for ch in text) and not any(ch.islower() for ch in text))
+    foot, head = _foot_and_head(
+        np,
+        (deep if deep.sum() >= _DARK_SHARE * upright.sum() else upright).mean(axis=1),
+        tall,
+        capitals,
+    )
     if foot is None:
         return None
     # the straightened rows are the line's at its left edge
     base = top + foot + 1.0 - _lift(skew, right - left)
     height = float(foot + 1 - head)
+    return upright, foot, head, base, height
+
+
+def _finalize_prepared_line(
+    np,
+    pymupdf,
+    pix_src,
+    prep: Dict[str, Any],
+    text: str,
+    words: Optional[List[Any]] = None,
+    settled_skew: Optional[float] = None,
+    compute_scores: bool = True,
+) -> Dict[str, Any]:
+    """Complete measurement of a prepared line, optionally re-straightening at settled_skew."""
+    rect = prep["rect"]
+    clip = prep["clip"]
+    pix_height = prep["pix_height"]
+    rgb_u8 = prep["rgb_u8"]
+    ink = prep["ink"]
+    dark = prep["dark"]
+    glyphs = prep["glyphs"]
+    top, bottom, left, right = prep["top"], prep["bottom"], prep["left"], prep["right"]
+    region = prep["region"]
+    mask = region
+    skew = prep["skew"]
+    upright = prep["upright"]
+    foot, head, base, height = prep["foot"], prep["head"], prep["base"], prep["height"]
+
+    if settled_skew is not None and settled_skew != skew:
+        geom = _baseline_metrics(
+            np, region, dark[top:bottom + 1, left:right], text, top, left, right, settled_skew
+        )
+        if geom is not None:
+            upright, foot, head, base, height = geom
+            skew = settled_skew
 
     def pt_x(px: float) -> float:
         return clip.x0 + px / _ZOOM
@@ -714,26 +874,29 @@ def measure_line(np, pymupdf, page, rect, text: str, words: Optional[List[Any]] 
 
     # A rule just under the line, across most of it, underlines it (a link).
     underline = None
-    for r in range(bottom + 1, min(pix.height, bottom + 1 + int(rect.height * _ZOOM / 2))):
+    for r in range(bottom + 1, min(pix_height, bottom + 1 + int(rect.height * _ZOOM / 2))):
         if ink[r, left:right].mean() >= _UNDERLINE_SPAN:
             end = r
-            while end + 1 < pix.height and ink[end + 1, left:right].mean() >= _UNDERLINE_SPAN:
+            while end + 1 < pix_height and ink[end + 1, left:right].mean() >= _UNDERLINE_SPAN:
                 end += 1
             underline = [pt_y((r + end + 1) / 2.0), (end + 1 - r) / _ZOOM]
             break
 
     lean = slant(np, mask)
     variant = 2 if lean >= ITALIC_SLANT else 0
-    scores = {
-        name: [likeness(np, pymupdf, mask, text.strip(), variants[variant + w]) for w in (0, 1)]
-        for name, variants in FACES.items()
-    } if text.strip() else {}
+    if compute_scores:
+        scores = {
+            name: [likeness(np, pymupdf, mask, text.strip(), variants[variant + w]) for w in (0, 1)]
+            for name, variants in FACES.items()
+        } if text.strip() else {}
+    else:
+        scores = {}
 
-    pixels = rgb[top:bottom + 1, left:right][mask]
+    pixels = rgb_u8[top:bottom + 1, left:right][mask]
     colour = None
     if len(pixels):
-        med = np.median(pixels, axis=0)
-        if med.max() - med.min() > _COLOUR_SPREAD:
+        med = [_fast_median_uint8(np, pixels[:, c]) for c in range(3)]
+        if max(med) - min(med) > _COLOUR_SPREAD:
             colour = [int(v) for v in med]
 
     placed = []
@@ -742,7 +905,7 @@ def measure_line(np, pymupdf, page, rect, text: str, words: Optional[List[Any]] 
     # word in a regular line ("refreshed", "algorithm"); and its ink itself,
     # for a word its text does not draw (read_printed_lines).
     for a, b, t in inks:
-        own = dark[top:bottom + 1, left + a:left + b]
+        own = dark[top:bottom + 1, left + a:left + b].copy()
         facts = {"weight": _weight_of(np, own) / _ZOOM,
                  "slant": slant(np, region[:, a:b]) if region[:, a:b].any() else 0.0}
         # where its ink falls apart across - a letter each, or letters
@@ -754,14 +917,14 @@ def measure_line(np, pymupdf, page, rect, text: str, words: Optional[List[Any]] 
         placed.append([pt_x(left + a), pt_x(left + b), t, float(own.sum()) / _ZOOM ** 2, facts])
         marks.append((own, pt_x(left + a), pt_y(top)))
 
-    return {
+    result = {
         "source": [rect.x0, rect.y0, rect.x1, rect.y1],
         "words": placed,
         "box": [pt_x(left), pt_y(min([top] + [bar[0] for bar in bars])), pt_x(right), pt_y(bottom + 1)],
         "baseline": pt_y(base),
         "skew": skew,
         "height": height / _ZOOM,
-        "stroke": _measure_stroke_pt(page, pymupdf.Rect(pt_x(left), pt_y(top), pt_x(right), pt_y(bottom + 1))) or 0.0,
+        "stroke": _measure_stroke_pt(pix_src, pymupdf.Rect(pt_x(left), pt_y(top), pt_x(right), pt_y(bottom + 1))) or 0.0,
         "area": float(dark[top:bottom + 1, left:right].sum()) / _ZOOM ** 2,
         "italic": lean >= ITALIC_SLANT,
         "slant": lean,
@@ -771,6 +934,32 @@ def measure_line(np, pymupdf, page, rect, text: str, words: Optional[List[Any]] 
         "overlines": overlines,
         "marks": marks,
     }
+    if not compute_scores and _letters(text) >= _FACE_MIN_LETTERS and text.strip():
+        result["mask"] = mask.copy()
+    return result
+
+
+def measure_line(np, pymupdf, page, rect, text: str, words: Optional[List[Any]] = None,
+                 skew: Optional[float] = None) -> Optional[Dict[str, Any]]:
+
+    """The print of one line, boxed (in points) at rect by its source - at
+    the skew given, else at its own (_skew).
+
+    Returns, in points on the page: "box" [x0, y0, x1, y1] - the line's
+    ink; "baseline" - at its left ink edge, and "skew" - how far it falls
+    over its length (dy/dx); "height" - from its capitals' top to the
+    baseline;
+    "stroke" - its strokes' median width; "italic" (and "slant", the lean
+    it was judged by); "scores" - how well each face covers it, regular
+    and bold, upright or italic as it leans; "rgb" - its colour where it
+    is not black; "underline" [y, thickness] where a rule runs under it;
+    "overlines" [[x0, x1, y, thickness]] where rules stand over its words.
+    None where the box holds no ink.
+    """
+    prep = _render_ink_line(np, pymupdf, page, page.rect, rect, text, skew)
+    if prep is None:
+        return None
+    return _finalize_prepared_line(np, pymupdf, page, prep, text, words, skew, compute_scores=True)
 
 
 def size_in(face: str, height: float, text: str) -> float:
@@ -1145,7 +1334,371 @@ def _normalised(facts: Dict[str, Any], pw: float) -> Dict[str, Any]:
     return {**facts, "glyphs": [[a / pw, b / pw] for a, b in facts["glyphs"]]}
 
 
-def read_printed_lines(np, pymupdf, source, items: List[Any]) -> List[Any]:
+def _batch_likeness_scores(np, pymupdf, lines: List[Dict[str, Any]]) -> None:
+    """Compute face likeness scores in batched PyMuPDF sheets for voting lines."""
+    voting = [l for l in lines if l.get("mask") is not None]
+    if not voting:
+        return
+    prep_lines = []
+    by_font: Dict[str, List[Tuple[int, str, int, str, float]]] = {}
+    for l in voting:
+        mask = l.pop("mask")
+        text = l["text"].strip()
+        if not text:
+            continue
+        thick = _thickened(np, mask)
+        h, w = mask.shape
+        l_idx = len(prep_lines)
+        prep_lines.append((l, thick, h, w, {name: [0.0, 0.0] for name in FACES}))
+        variant = 2 if l["slant"] >= ITALIC_SLANT else 0
+        w_pt = 40.0 * len(text) + 40.0
+        for name, variants in FACES.items():
+            for slot in (0, 1):
+                fname = variants[variant + slot]
+                by_font.setdefault(fname, []).append((l_idx, name, slot, text, w_pt))
+
+    stride = 140
+    top_pad = 30
+    chunk_size = 80
+    for fname, reqs in by_font.items():
+        path = None
+        if fname.endswith(".otf"):
+            path = _font_file(fname)
+            if not path:
+                continue
+        for start in range(0, len(reqs), chunk_size):
+            chunk = reqs[start:start + chunk_size]
+            max_w = max(r[4] for r in chunk)
+            doc = pymupdf.open()
+            sheet = doc.new_page(width=max_w, height=top_pad + stride * len(chunk))
+            if path is not None:
+                sheet.insert_font(fontname="F", fontfile=path)
+                font_arg = "F"
+            else:
+                font_arg = fname
+            shape = sheet.new_shape()
+            for i, (_l_idx, _name, _slot, text, _w_pt) in enumerate(chunk):
+                shape.insert_text((10, top_pad + stride * i + 50), text, fontsize=30, fontname=font_arg)
+            shape.commit()
+            dlist = sheet.get_displaylist()
+            for i, (l_idx, name, slot, _text, w_pt) in enumerate(chunk):
+                y0 = top_pad + stride * i
+                pix = dlist.get_pixmap(clip=pymupdf.Rect(0, y0, w_pt, y0 + 80), colorspace=pymupdf.csGRAY)
+                rendered = ink_mask(np, pix)
+                if rendered is None:
+                    continue
+                _l, thick_print, h, w, scores = prep_lines[l_idx]
+                scaled = rendered[(np.arange(h) * rendered.shape[0] // h)][:, (np.arange(w) * rendered.shape[1] // w)]
+                b = _thickened(np, scaled)
+                scores[name][slot] = float((thick_print & b).sum()) / max(1, float((thick_print | b).sum()))
+            doc.close()
+
+    for line, _thick, _h, _w, scores in prep_lines:
+        line["scores"] = scores
+
+
+def _fit_baselines_page(np, pymupdf, pix_src, page_rect, lines: List[Dict[str, Any]]) -> None:
+    """Batch baseline fitting across all eligible lines of one page."""
+    candidates = []
+    for line in lines:
+        words = [w for w in line.get("words") or [] if len(w) > 4 and w[2].strip()]
+        if len(words) < _FIT_MIN_WORDS or not line.get("size"):
+            continue
+        x0, y0, x1, y1 = line["box"]
+        clip = pymupdf.Rect(x0 - 1, y0 - 1, x1 + 1, y1 + 1) & page_rect
+        if clip.is_empty:
+            continue
+        face = line["face"]
+        needed = []
+        ok = True
+        for w in words:
+            facts = w[4]
+            variant = ("bold" if facts.get("bold") else "") + ("italic" if facts.get("italic") else "") or "regular"
+            path = _font_file(f"{_GYRE.get(face, 'texgyreheros')}-{variant}.otf")
+            if not path:
+                ok = False
+                break
+            needed.append((w, (face, variant), path))
+        if ok:
+            candidates.append((line, clip, needed))
+
+    if not candidates:
+        return
+
+    reach = int(round(_FIT_REACH * _FIT_ZOOM))
+    chunk_size = 80
+    for start in range(0, len(candidates), chunk_size):
+        chunk = candidates[start:start + chunk_size]
+        strips = []
+        cur_px = math.ceil(16.0 * _FIT_ZOOM)
+        max_w = 1.0
+        used_fonts: Dict[Tuple[str, str], str] = {}
+        for line, clip, needed in chunk:
+            strip_h = clip.height + 2 * _FIT_REACH
+            strip_px = math.ceil(strip_h * _FIT_ZOOM)
+            pad_px = math.ceil(max(24.0, strip_h * 1.5) * _FIT_ZOOM)
+            y_off_px = cur_px
+            y_off = y_off_px / _FIT_ZOOM
+            cur_px = y_off_px + strip_px + pad_px
+            max_w = max(max_w, clip.width)
+            for _w, fkey, path in needed:
+                used_fonts.setdefault(fkey, path)
+            strips.append((line, clip, needed, y_off, y_off_px, strip_px))
+
+        doc = pymupdf.open()
+        sheet = doc.new_page(width=max_w, height=max(1.0, cur_px / _FIT_ZOOM))
+        font_names: Dict[Tuple[str, str], Tuple[str, Any]] = {}
+        for idx, (fkey, path) in enumerate(used_fonts.items()):
+            fname = f"F{idx}"
+            sheet.insert_font(fontname=fname, fontfile=path)
+            font_names[fkey] = (fname, _cached_font(pymupdf, path))
+
+        shape = sheet.new_shape()
+        for line, clip, needed, y_off, _y_off_px, _strip_px in strips:
+            x0 = line["box"][0]
+            skew = line.get("skew") or 0.0
+            size = line["size"]
+            for w, fkey, _path in needed:
+                fname, font = font_names[fkey]
+                txt = w[2].strip()
+                advance = font.text_length(txt, fontsize=size)
+                if advance <= 0:
+                    continue
+                at = pymupdf.Point(
+                    w[0] - clip.x0,
+                    y_off + line["baseline"] + skew * (w[0] - x0) - clip.y0 + _FIT_REACH,
+                )
+                shape.insert_text(
+                    at,
+                    txt,
+                    fontsize=size,
+                    fontname=fname,
+                    morph=(at, pymupdf.Matrix(max(0.2, (w[1] - w[0]) / advance), 0, 0, 1, 0, 0)),
+                )
+        shape.commit()
+
+        syn_dlist = sheet.get_displaylist()
+        for line, clip, _needed, y_off, y_off_px, strip_px in strips:
+            pix = pix_src.get_pixmap(matrix=pymupdf.Matrix(_FIT_ZOOM, _FIT_ZOOM), clip=clip)
+            rgb3 = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3]
+            sum3 = rgb3.sum(axis=2, dtype=np.uint16)
+            med = np.float32(_fast_median_uint16(np, sum3.ravel(), 766) / 3.0)
+            scan = np.clip(med - sum3.astype(np.float32) * np.float32(1.0 / 3.0), 0.0, None)
+            img = syn_dlist.get_pixmap(
+                matrix=pymupdf.Matrix(_FIT_ZOOM, _FIT_ZOOM),
+                clip=pymupdf.Rect(0, y_off, clip.width, (y_off_px + strip_px) / _FIT_ZOOM),
+                colorspace=pymupdf.csGRAY,
+            )
+            set_grey = np.frombuffer(img.samples, dtype=np.uint8).reshape(img.height, img.width).astype(np.float32)
+            setd = np.float32(255.0) - set_grey
+            h, w_ = scan.shape[0], min(scan.shape[1], setd.shape[1])
+            a = scan[:, :w_]
+            a_sq = float((a * a).sum(dtype=np.float64))
+            row_sq = (setd[:, :w_].astype(np.float64) ** 2).sum(axis=1)
+            cs = np.concatenate(([0.0], np.cumsum(row_sq)))
+            setd_h = setd.shape[0]
+            scores = []
+            for k in range(-reach, reach + 1):
+                r0 = reach - k
+                r1 = r0 + h
+                if r0 < 0 or r1 > setd_h:
+                    scores.append(-1.0)
+                    continue
+                s = setd[r0:r1, :w_]
+                s_sq = float(cs[r1] - cs[r0])
+                denom = max(1e-9, math.sqrt(a_sq * s_sq))
+                scores.append(float((a * s).sum(dtype=np.float64)) / denom)
+            best = int(np.argmax(scores))
+            if scores[best] < _FIT_MIN_LIKENESS or best in (0, len(scores) - 1):
+                continue
+            lo, mid, hi = scores[best - 1], scores[best], scores[best + 1]
+            curve = lo - 2.0 * mid + hi
+            between = 0.5 * (lo - hi) / curve if curve < 0 else 0.0
+            line["baseline"] += (best - reach + between) / _FIT_ZOOM
+        doc.close()
+
+
+def _mark_misread_page(np, pymupdf, lines: List[Dict[str, Any]]) -> None:
+    """Batch misread evaluation and word-ink extraction for one page."""
+    requests = []
+    line_judged: Dict[int, List[Any]] = {idx: [] for idx in range(len(lines))}
+    for l_idx, line in enumerate(lines):
+        for word, (mask, x0, y0) in zip(line["words"], line.get("marks") or []):
+            if len(word) < 5 or not word[2].strip() or not mask.any():
+                continue
+            variant = ("bold" if word[4].get("bold") else "") + ("italic" if word[4].get("italic") else "") or "regular"
+            fkey = (line["face"], variant)
+            path = _font_file(f"{_GYRE.get(line['face'], 'texgyretermes')}-{variant}.otf")
+            if not path:
+                continue
+            rows, _cols = mask.shape
+            text = word[2].strip()
+            base = line["baseline"] + (line.get("skew") or 0.0) * (x0 - line["box"][0]) - y0
+            w_pt = max(1.0, line["size"] * (len(text) + 2))
+            requests.append((l_idx, line, word, mask, x0, y0, text, fkey, path, rows, w_pt, base))
+
+    chunk_size = 200
+    for start in range(0, len(requests), chunk_size):
+        chunk = requests[start:start + chunk_size]
+        cur_px = math.ceil(16.0 * _ZOOM)
+        max_w = 1.0
+        used_fonts: Dict[Tuple[str, str], str] = {}
+        strips = []
+        for req in chunk:
+            l_idx, line, word, mask, x0, y0, text, fkey, path, rows, w_pt, base = req
+            pad_px = math.ceil(max(24.0, line["size"] * 2.0) * _ZOOM)
+            y_off_px = cur_px
+            y_off = y_off_px / _ZOOM
+            cur_px = y_off_px + rows + pad_px
+            max_w = max(max_w, w_pt)
+            used_fonts.setdefault(fkey, path)
+            strips.append((l_idx, line, word, mask, x0, y0, text, fkey, rows, w_pt, base, y_off, y_off_px))
+
+        doc = pymupdf.open()
+        sheet = doc.new_page(width=max_w, height=max(1.0, cur_px / _ZOOM))
+        font_names: Dict[Tuple[str, str], str] = {}
+        for idx, (fkey, path) in enumerate(used_fonts.items()):
+            fname = f"F{idx}"
+            sheet.insert_font(fontname=fname, fontfile=path)
+            font_names[fkey] = fname
+
+        shape = sheet.new_shape()
+        for _l_idx, line, _word, _mask, _x0, _y0, text, fkey, _rows, _w_pt, base, y_off, _y_off_px in strips:
+            shape.insert_text((line["size"], y_off + base), text, fontsize=line["size"], fontname=font_names[fkey])
+        shape.commit()
+
+        syn_dlist = sheet.get_displaylist()
+        for l_idx, line, word, mask, x0, y0, _text, _fkey, rows, w_pt, _base, y_off, y_off_px in strips:
+            pix = syn_dlist.get_pixmap(
+                matrix=pymupdf.Matrix(_ZOOM, _ZOOM),
+                clip=pymupdf.Rect(0, y_off, w_pt, (y_off_px + rows) / _ZOOM),
+                colorspace=pymupdf.csGRAY,
+            )
+            grey = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+            drawn = grey[:rows] < _INK_LEVEL
+            if drawn.shape[0] < rows:
+                drawn = np.vstack([drawn, np.zeros((rows - drawn.shape[0], drawn.shape[1]), dtype=bool)])
+            printed_cols, drawn_cols = np.flatnonzero(mask.any(axis=0)), np.flatnonzero(drawn.any(axis=0))
+            if not len(printed_cols):
+                continue
+            if not len(drawn_cols):
+                miss = 1.0
+            else:
+                c0, c1 = int(printed_cols[0]), int(printed_cols[-1]) + 1
+                d0, d1 = int(drawn_cols[0]), int(drawn_cols[-1]) + 1
+                set_ = np.zeros_like(mask)
+                set_[:, c0:c1] = drawn[:, d0 + (np.arange(c1 - c0) * (d1 - d0)) // (c1 - c0)]
+                near_set, near_print = _thickened(np, set_), _thickened(np, mask)
+                total = int(mask.sum()) + int(set_.sum())
+                miss = float((mask & ~near_set).sum() + (set_ & ~near_print).sum()) / total if total else None
+            if miss is None:
+                continue
+            word[4]["miss"] = miss
+            sign = not any(ch.isalnum() for ch in word[2])
+            misread = miss > (_MISREAD_SIGN if sign else _MISREAD) or _lowered(np, mask, x0, y0, word[2], line)
+            line_judged[l_idx].append((word, mask, x0, y0, misread))
+        doc.close()
+
+    for l_idx, line in enumerate(lines):
+        judged = line_judged[l_idx]
+        whole = len(judged) >= 2 and 2 * sum(m for *_, m in judged) >= len(judged)
+        for word, mask, x0, y0, misread in judged:
+            if misread or whole:
+                rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+                ink = mask[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
+                pw, ph = line["pw"], line["ph"]
+                box = [x0 + cols[0] / _ZOOM, y0 + rows[0] / _ZOOM, x0 + (cols[-1] + 1) / _ZOOM, y0 + (rows[-1] + 1) / _ZOOM]
+                word[4]["ink"] = {"box": [box[0] / pw, box[1] / ph, box[2] / pw, box[3] / ph],
+                                  "shape": list(ink.shape), "runs": _runs_of(np, ink)}
+        line["marks"] = []
+
+
+def _serialize_printed_line(m: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert internal pixel measurement dict into compact page-normalized output."""
+    pw, ph = m["pw"], m["ph"]
+    x0, y0, x1, y1 = m["box"]
+    return {
+        "part": m["part"], "text": m["text"], "page": m["page"],
+        "box": [x0 / pw, y0 / ph, x1 / pw, y1 / ph], "baseline": m["baseline"] / ph,
+        "skew": m["skew"],
+        "words": [[w[0] / pw, w[1] / pw] + list(w[2:4]) + [_normalised(w[4], pw)] if len(w) > 4
+                  else [w[0] / pw, w[1] / pw] + list(w[2:]) for w in m["words"]],
+        "area": m["area"], "cap": m["cap"],
+        "size": m["size"], "face": m["face"], "bold": m["bold"], "weight": m.get("weight"),
+        "italic": m["italic"], "rgb": m["rgb"],
+        "underline": [m["underline"][0] / ph, m["underline"][1]] if m["underline"] else None,
+        "overlines": [[a / pw, b / pw, y / ph, t] for a, b, y, t in m["overlines"]],
+        "page_pt": [pw, ph],
+    }
+
+
+def _process_page_items(
+    np,
+    pymupdf,
+    page,
+    page_index: int,
+    page_items: List[Tuple[int, str, Any, str]],
+) -> List[Tuple[int, Dict[str, Any]]]:
+    """Measure, settle, fit, detect misreads, and serialize all items on a single page."""
+    pw, ph = page.rect.width, page.rect.height
+    page_words = page.get_text("words")
+    pix_src = page.get_displaylist() if hasattr(page, "get_displaylist") else page
+
+    prepared = []
+    for item_idx, part, box, text in page_items:
+        rect = pymupdf.Rect(box[0] * pw, box[1] * ph, box[2] * pw, box[3] * ph)
+        own = [
+            w for w in page_words
+            if rect.x0 <= (w[0] + w[2]) / 2 <= rect.x1 and rect.y0 <= (w[1] + w[3]) / 2 <= rect.y1
+        ]
+        prep = _render_ink_line(np, pymupdf, pix_src, page.rect, rect, text)
+        if prep is not None:
+            prepared.append((item_idx, part, text, own, prep))
+
+    if not prepared:
+        return []
+
+    skew_inputs = [
+        {"box": [p["box_x"][0], 0.0, p["box_x"][1], 0.0], "baseline": p["baseline_pt"], "skew": p["skew"]}
+        for _idx, _part, _txt, _own, p in prepared
+    ]
+    skews = _settled_skews(skew_inputs)
+
+    page_lines: List[Dict[str, Any]] = []
+    line_indices: List[int] = []
+    for (item_idx, part, text, own, prep), skew in zip(prepared, skews):
+        m = _finalize_prepared_line(
+            np, pymupdf, pix_src, prep, text, own, settled_skew=skew, compute_scores=False
+        )
+        m.update({"part": part, "text": text, "page": page_index, "pw": pw, "ph": ph})
+        page_lines.append(m)
+        line_indices.append(item_idx)
+
+    _batch_likeness_scores(np, pymupdf, page_lines)
+    settle_page(page_lines)
+    _fit_baselines_page(np, pymupdf, pix_src, page.rect, page_lines)
+    _mark_misread_page(np, pymupdf, page_lines)
+
+    return [(idx, _serialize_printed_line(m)) for idx, m in zip(line_indices, page_lines)]
+
+
+def _printed_worker_count() -> int:
+    raw = os.environ.get("KAE_PRINTED_WORKERS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return max(1, _DEFAULT_PRINTED_WORKERS)
+
+
+def read_printed_lines(
+    np,
+    pymupdf,
+    source,
+    items: List[Any],
+    on_page_done: Optional[Callable[[int, int], None]] = None,
+) -> List[Any]:
     """How a set of lines was printed, as a page rebuilt where it was
     printed needs it: items are (owner, part, page index, page-normalised
     box, text) for each line, source the opened PDF. Each line is measured
@@ -1163,53 +1716,53 @@ def read_printed_lines(np, pymupdf, source, items: List[Any]) -> List[Any]:
     "italic", "rgb", "underline" ([y page-normalised, thickness pt]),
     "overlines" ([x0, x1, y page-normalised, thickness pt] each), "page_pt"
     - its page's width and height."""
-    measured: List[Any] = []
-    words: Dict[int, List[Any]] = {}
-    for owner, part, page_index, box, text in items:
+    owners: List[Any] = []
+    by_page: Dict[int, List[Tuple[int, str, Any, str]]] = {}
+    for item_idx, (owner, part, page_index, box, text) in enumerate(items):
+        owners.append(owner)
         if page_index is None or page_index >= source.page_count:
             continue
-        page = source[page_index]
-        pw, ph = page.rect.width, page.rect.height
-        rect = pymupdf.Rect(box[0] * pw, box[1] * ph, box[2] * pw, box[3] * ph)
-        if page_index not in words:
-            words[page_index] = page.get_text("words")
-        own = [w for w in words[page_index]
-               if rect.x0 <= (w[0] + w[2]) / 2 <= rect.x1 and rect.y0 <= (w[1] + w[3]) / 2 <= rect.y1]
-        m = measure_line(np, pymupdf, page, rect, text, own)
-        if m is not None:
-            m.update({"part": part, "text": text, "page": page_index, "pw": pw, "ph": ph,
-                      "rect": rect, "own": own})
-            measured.append((owner, m))
-    for page_index in sorted({m["page"] for _, m in measured}):
-        # each line measured anew at its column's skew (_settled_skews) -
-        # its baseline and capitals read off it stood straight by it
-        here = [k for k, (_, m) in enumerate(measured) if m["page"] == page_index]
-        for k, skew in zip(here, _settled_skews([measured[k][1] for k in here])):
-            owner, m = measured[k]
-            if skew != m["skew"]:
-                again = measure_line(np, pymupdf, source[page_index], m["rect"], m["text"], m["own"], skew)
-                if again is not None:
-                    again.update({key: m[key] for key in ("part", "text", "page", "pw", "ph")})
-                    measured[k] = (owner, again)
-        settle_page([m for _, m in measured if m["page"] == page_index])
-        for m in (m for _, m in measured if m["page"] == page_index):
-            _fit_baseline(np, pymupdf, source[page_index], m)
-        _mark_misread(np, pymupdf, [m for _, m in measured if m["page"] == page_index])
-    out = []
-    for owner, m in measured:
-        pw, ph = m["pw"], m["ph"]
-        x0, y0, x1, y1 = m["box"]
-        out.append((owner, {
-            "part": m["part"], "text": m["text"], "page": m["page"],
-            "box": [x0 / pw, y0 / ph, x1 / pw, y1 / ph], "baseline": m["baseline"] / ph,
-            "skew": m["skew"],
-            "words": [[w[0] / pw, w[1] / pw] + list(w[2:4]) + [_normalised(w[4], pw)] if len(w) > 4
-                      else [w[0] / pw, w[1] / pw] + list(w[2:]) for w in m["words"]],
-            "area": m["area"], "cap": m["cap"],
-            "size": m["size"], "face": m["face"], "bold": m["bold"], "weight": m.get("weight"),
-            "italic": m["italic"], "rgb": m["rgb"],
-            "underline": [m["underline"][0] / ph, m["underline"][1]] if m["underline"] else None,
-            "overlines": [[a / pw, b / pw, y / ph, t] for a, b, y, t in m["overlines"]],
-            "page_pt": [pw, ph],
-        }))
-    return out
+        by_page.setdefault(page_index, []).append((item_idx, part, box, text))
+
+    if not by_page:
+        return []
+
+    pages = sorted(by_page)
+    total_pages = len(pages)
+    results: List[Tuple[int, Dict[str, Any]]] = []
+    source_path = getattr(source, "name", "") or ""
+    workers = _printed_worker_count()
+    use_pool = workers > 1 and total_pages >= 4 and bool(source_path and os.path.isfile(source_path))
+
+    if use_pool:
+        try:
+            ctx = multiprocessing.get_context("spawn")
+            done_pages = 0
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=min(workers, total_pages),
+                mp_context=ctx,
+                initializer=_printed_worker_init,
+                initargs=(source_path,),
+            ) as executor:
+                futures = [
+                    executor.submit(_printed_worker_page, pg, by_page[pg])
+                    for pg in pages
+                ]
+                for fut in concurrent.futures.as_completed(futures):
+                    results.extend(fut.result())
+                    done_pages += 1
+                    if on_page_done is not None:
+                        on_page_done(done_pages, total_pages)
+        except Exception as exc:
+            _LOG.warning("Falling back to sequential read_printed_lines: %s", exc)
+            use_pool = False
+            results = []
+
+    if not use_pool:
+        for done_pages, pg in enumerate(pages, start=1):
+            results.extend(_process_page_items(np, pymupdf, source[pg], pg, by_page[pg]))
+            if on_page_done is not None:
+                on_page_done(done_pages, total_pages)
+
+    results.sort(key=lambda pair: pair[0])
+    return [(owners[idx], line) for idx, line in results]

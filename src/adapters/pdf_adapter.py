@@ -157,19 +157,16 @@ def _measure_stroke_pt(page: Any, rect: "fitz.Rect", zoom: float = 8.0) -> Optio
         if pix.n >= 3 else arr[:, :, 0].astype(np.int32)
     )
     ink = grey < _STROKE_INK_THRESHOLD
-    runs: List[int] = []
-    for row in ink:
-        run = 0
-        for v in row:
-            if v:
-                run += 1
-            else:
-                if run > 0:
-                    runs.append(run)
-                run = 0
-        if run > 0:
-            runs.append(run)
-    if not runs:
+    if not ink.any():
+        return None
+    # Pad left/right columns with 0 so every horizontal run has a +1 start and
+    # -1 end even when ink touches the crop edge; equivalent to row-by-row scan.
+    padded = np.pad(ink.astype(np.int8), ((0, 0), (1, 1)), mode="constant")
+    diff = np.diff(padded, axis=1)
+    starts = np.flatnonzero(diff == 1)
+    ends = np.flatnonzero(diff == -1)
+    runs = ends - starts
+    if runs.size == 0:
         return None
     return float(np.median(runs)) / zoom
 
@@ -293,255 +290,256 @@ class PdfSourceAdapter(BaseSourceAdapter):
         )
         doc.root_containers.append(current_container)
 
-        for page_idx in range(min(max_pages, len(pdf_doc))):
-            page = pdf_doc.load_page(page_idx)
-            page_is_scanned = _is_scanned_page(page)
-            pw = float(page.rect.width) or 1.0
-            ph = float(page.rect.height) or 1.0
-            # Every bbox is normalised to its page, so the page's own size is
-            # what turns it and a font size in points back into a layout. A
-            # scan is rarely A4; assuming A4 drew every such page too small.
-            doc.metadata.setdefault("page_sizes_pt", []).append([round(pw, 2), round(ph, 2)])
-            page_dict = page.get_text("dict", flags=fitz.TEXT_PRESERVE_LIGATURES | fitz.TEXT_PRESERVE_WHITESPACE)
+        try:
+            for page_idx in range(min(max_pages, len(pdf_doc))):
+                page = pdf_doc.load_page(page_idx)
+                page_is_scanned = _is_scanned_page(page)
+                pw = float(page.rect.width) or 1.0
+                ph = float(page.rect.height) or 1.0
+                # Every bbox is normalised to its page, so the page's own size is
+                # what turns it and a font size in points back into a layout. A
+                # scan is rarely A4; assuming A4 drew every such page too small.
+                doc.metadata.setdefault("page_sizes_pt", []).append([round(pw, 2), round(ph, 2)])
+                page_dict = page.get_text("dict", flags=fitz.TEXT_PRESERVE_LIGATURES | fitz.TEXT_PRESERVE_WHITESPACE)
 
-            page_has_text = False
-            # PyMuPDF occasionally emits two blocks at the identical bbox with
-            # identical text (e.g. a faux-bold double draw) — derive_source_id
-            # hashes (page, bbox, text), so without disambiguation the second
-            # occurrence collides with the first and ReadingOrderAnalyzer later
-            # sees the same node id twice in the reading sequence, which can
-            # close a cycle and abort the whole run.
-            _occurrence_seen: Dict[tuple, int] = {}
+                page_has_text = False
+                # PyMuPDF occasionally emits two blocks at the identical bbox with
+                # identical text (e.g. a faux-bold double draw) — derive_source_id
+                # hashes (page, bbox, text), so without disambiguation the second
+                # occurrence collides with the first and ReadingOrderAnalyzer later
+                # sees the same node id twice in the reading sequence, which can
+                # close a cycle and abort the whole run.
+                _occurrence_seen: Dict[tuple, int] = {}
 
-            def _next_ordinal(key: tuple) -> Optional[int]:
-                n = _occurrence_seen.get(key, 0)
-                _occurrence_seen[key] = n + 1
-                # First occurrence keeps ordinal=None so its id matches what a
-                # source with no duplicate at this spot always produced —
-                # only the 2nd+ occurrence needs disambiguating.
-                return n if n > 0 else None
+                def _next_ordinal(key: tuple) -> Optional[int]:
+                    n = _occurrence_seen.get(key, 0)
+                    _occurrence_seen[key] = n + 1
+                    # First occurrence keeps ordinal=None so its id matches what a
+                    # source with no duplicate at this spot always produced —
+                    # only the 2nd+ occurrence needs disambiguating.
+                    return n if n > 0 else None
 
-            for block in page_dict.get("blocks", []):
-                btype = block.get("type", 0)
-                bbox = block.get("bbox", (0, 0, pw, ph))
+                for block in page_dict.get("blocks", []):
+                    btype = block.get("type", 0)
+                    bbox = block.get("bbox", (0, 0, pw, ph))
 
-                # _norm_rect sorts the corners; a rotated/negative PyMuPDF bbox
-                # with x0 > x1 would otherwise trip NormalizedRect.__post_init__
-                # and abort the whole parse (the inline version here did).
-                norm_rect = _norm_rect(bbox, pw, ph)
-                if norm_rect.x0 >= norm_rect.x1:
-                    continue
-                if norm_rect.y0 >= norm_rect.y1:
-                    continue
+                    # _norm_rect sorts the corners; a rotated/negative PyMuPDF bbox
+                    # with x0 > x1 would otherwise trip NormalizedRect.__post_init__
+                    # and abort the whole parse (the inline version here did).
+                    norm_rect = _norm_rect(bbox, pw, ph)
+                    if norm_rect.x0 >= norm_rect.x1:
+                        continue
+                    if norm_rect.y0 >= norm_rect.y1:
+                        continue
 
-                if btype == 1:
-                    img_data = block.get("image")
-                    img_ext = block.get("ext", "png")
-                    mime = f"image/{img_ext}" if img_ext else "image/png"
-                    image_uri = ""
-                    if img_data:
-                        img_sha = hashlib.sha256(img_data).hexdigest()
-                        image_uri = f"artifact://{img_sha}"
+                    if btype == 1:
+                        img_data = block.get("image")
+                        img_ext = block.get("ext", "png")
+                        mime = f"image/{img_ext}" if img_ext else "image/png"
+                        image_uri = ""
+                        if img_data:
+                            img_sha = hashlib.sha256(img_data).hexdigest()
+                            image_uri = f"artifact://{img_sha}"
 
-                    fig = FigureBlock(
-                        id=derive_source_id(
-                            "figure", source_uri, page_idx, norm_rect, image_uri,
-                            ordinal=_next_ordinal(("figure", page_idx, norm_rect, image_uri)),
-                        ),
-                        image_uri=image_uri,
-                        mime_type=mime,
-                        alt_text="",
-                        parent_container_id=current_container.id,
-                        provenance_info=provenance,
-                        visual_layout=VisualLayout(
-                            bounding_box=norm_rect,
-                            page_or_screen_index=page_idx,
-                        ),
-                    )
-                    current_container.children.append(fig)
-                    continue
-
-                if btype != 0:
-                    continue
-
-                lines = block.get("lines", [])
-                if not lines:
-                    continue
-
-                line_texts: List[str] = []
-                block_spans_info: List[Dict[str, Any]] = []
-                is_mono_block = True
-                max_font_size = 0.0
-                is_bold_block = False
-
-                line_records: List[Dict[str, Any]] = []
-                for line in lines:
-                    line_parts: List[str] = []
-                    for span in line.get("spans", []):
-                        text = span.get("text", "")
-                        if not text:
-                            continue
-                        if not text.strip():
-                            # A space the PDF wrote as a span of its own (one
-                            # text run per word, common in TeX output) is still
-                            # part of the line. Dropping it glued "Command Line
-                            # Editing" into "CommandLineEditing". It carries no
-                            # style of its own, so it stays out of the stats.
-                            line_parts.append(text)
-                            continue
-                        page_has_text = True
-                        line_parts.append(text)
-                        font_name = span.get("font", "")
-                        font_size = span.get("size", 12.0)
-                        flags = span.get("flags", 0)
-                        is_bold = bool(flags & (1 << 4))
-                        is_italic = bool(flags & (1 << 1))
-                        is_mono = _is_monospace(font_name)
-                        if not is_mono:
-                            is_mono_block = False
-                        if font_size > max_font_size:
-                            max_font_size = font_size
-                        if is_bold:
-                            is_bold_block = True
-                        block_spans_info.append({
-                            "text": text,
-                            "font": font_name,
-                            "size": font_size,
-                            "bold": is_bold,
-                            "italic": is_italic,
-                            "mono": is_mono,
-                        })
-                    joined_line = "".join(line_parts).strip()
-                    if joined_line:
-                        line_texts.append(joined_line)
-                        first = line.get("spans", [{}])[0] if line.get("spans") else {}
-                        line_bold = bool(first.get("flags", 0) & (1 << 4))
-                        if not line_bold and page_is_scanned and line.get("bbox"):
-                            measured = _measure_is_bold(page, line["bbox"])
-                            if measured is not None:
-                                line_bold = measured
-                        line_records.append({
-                            "text": joined_line,
-                            "bbox": line.get("bbox"),
-                            "font": first.get("font", ""),
-                            "size": first.get("size", 12.0),
-                            "bold": line_bold,
-                            "italic": bool(first.get("flags", 0) & (1 << 1)),
-                            "mono": _is_monospace(first.get("font", "")),
-                        })
-
-                full_text = " ".join(line_texts).strip()
-                if not full_text:
-                    continue
-
-                style = StyleDescriptor(
-                    font_family=block_spans_info[0]["font"] if block_spans_info else "sans-serif",
-                    font_size_pt=max_font_size,
-                    is_bold=is_bold_block,
-                    is_monospace=is_mono_block,
-                )
-                layout = VisualLayout(
-                    bounding_box=norm_rect,
-                    page_or_screen_index=page_idx,
-                    style=style,
-                )
-
-                if is_mono_block:
-                    ext_conf = _extraction_confidence(full_text)
-                    code = CodeBlock(
-                        id=derive_source_id(
-                            "code", source_uri, page_idx, norm_rect, full_text,
-                            ordinal=_next_ordinal(("code", page_idx, norm_rect, full_text)),
-                        ),
-                        code_text=full_text,
-                        parent_container_id=current_container.id,
-                        provenance_info=provenance,
-                        visual_layout=layout,
-                        extraction_confidence=ext_conf,
-                        classification_confidence=0.80,
-                        confidence_score=min(ext_conf, 0.80),
-                    )
-                    current_container.children.append(code)
-                else:
-                    # One inline per source line, each with the line's own bbox
-                    # and style. Collapsing a block's lines into a single span
-                    # discards the geometry the assembler needs to rebuild a
-                    # laid-out page — a two-column contents list comes back as
-                    # one run-on paragraph (RFC 0021 §3, §5.4).
-                    inlines: List[InlineUnit] = []
-                    for rec in line_records:
-                        line_layout = VisualLayout(
-                            bounding_box=_norm_rect(rec["bbox"], pw, ph),
-                            page_or_screen_index=page_idx,
-                            style=StyleDescriptor(
-                                font_family=rec["font"] or "sans-serif",
-                                font_size_pt=rec["size"],
-                                is_bold=rec["bold"],
-                                is_italic=rec["italic"],
-                                is_monospace=rec["mono"],
+                        fig = FigureBlock(
+                            id=derive_source_id(
+                                "figure", source_uri, page_idx, norm_rect, image_uri,
+                                ordinal=_next_ordinal(("figure", page_idx, norm_rect, image_uri)),
                             ),
-                        )
-                        inline = TextLineInline(spans=[StyledTextSpan(
-                            text=rec["text"], visual_layout=line_layout,
-                        )])
-                        inline.visual_layout = line_layout
-                        inlines.append(inline)
-                    if not inlines:
-                        inlines = [TextLineInline(spans=[StyledTextSpan(
-                            text=full_text,
+                            image_uri=image_uri,
+                            mime_type=mime,
+                            alt_text="",
+                            parent_container_id=current_container.id,
+                            provenance_info=provenance,
                             visual_layout=VisualLayout(
                                 bounding_box=norm_rect,
                                 page_or_screen_index=page_idx,
-                                style=style,
                             ),
-                        )])]
-                    ext_conf = _extraction_confidence(full_text)
-                    # UnknownBlock, not ParagraphBlock: the adapter cannot judge
-                    # whether this run of text is prose, a heading, a caption, or
-                    # a table row without semantic analysis (RFC 0008 §5.2) — that
-                    # judgment belongs to the classification analyzers downstream.
-                    para = UnknownBlock(
+                        )
+                        current_container.children.append(fig)
+                        continue
+
+                    if btype != 0:
+                        continue
+
+                    lines = block.get("lines", [])
+                    if not lines:
+                        continue
+
+                    line_texts: List[str] = []
+                    block_spans_info: List[Dict[str, Any]] = []
+                    is_mono_block = True
+                    max_font_size = 0.0
+                    is_bold_block = False
+
+                    line_records: List[Dict[str, Any]] = []
+                    for line in lines:
+                        line_parts: List[str] = []
+                        for span in line.get("spans", []):
+                            text = span.get("text", "")
+                            if not text:
+                                continue
+                            if not text.strip():
+                                # A space the PDF wrote as a span of its own (one
+                                # text run per word, common in TeX output) is still
+                                # part of the line. Dropping it glued "Command Line
+                                # Editing" into "CommandLineEditing". It carries no
+                                # style of its own, so it stays out of the stats.
+                                line_parts.append(text)
+                                continue
+                            page_has_text = True
+                            line_parts.append(text)
+                            font_name = span.get("font", "")
+                            font_size = span.get("size", 12.0)
+                            flags = span.get("flags", 0)
+                            is_bold = bool(flags & (1 << 4))
+                            is_italic = bool(flags & (1 << 1))
+                            is_mono = _is_monospace(font_name)
+                            if not is_mono:
+                                is_mono_block = False
+                            if font_size > max_font_size:
+                                max_font_size = font_size
+                            if is_bold:
+                                is_bold_block = True
+                            block_spans_info.append({
+                                "text": text,
+                                "font": font_name,
+                                "size": font_size,
+                                "bold": is_bold,
+                                "italic": is_italic,
+                                "mono": is_mono,
+                            })
+                        joined_line = "".join(line_parts).strip()
+                        if joined_line:
+                            line_texts.append(joined_line)
+                            first = line.get("spans", [{}])[0] if line.get("spans") else {}
+                            line_bold = bool(first.get("flags", 0) & (1 << 4))
+                            if not line_bold and page_is_scanned and line.get("bbox"):
+                                measured = _measure_is_bold(page, line["bbox"])
+                                if measured is not None:
+                                    line_bold = measured
+                            line_records.append({
+                                "text": joined_line,
+                                "bbox": line.get("bbox"),
+                                "font": first.get("font", ""),
+                                "size": first.get("size", 12.0),
+                                "bold": line_bold,
+                                "italic": bool(first.get("flags", 0) & (1 << 1)),
+                                "mono": _is_monospace(first.get("font", "")),
+                            })
+
+                    full_text = " ".join(line_texts).strip()
+                    if not full_text:
+                        continue
+
+                    style = StyleDescriptor(
+                        font_family=block_spans_info[0]["font"] if block_spans_info else "sans-serif",
+                        font_size_pt=max_font_size,
+                        is_bold=is_bold_block,
+                        is_monospace=is_mono_block,
+                    )
+                    layout = VisualLayout(
+                        bounding_box=norm_rect,
+                        page_or_screen_index=page_idx,
+                        style=style,
+                    )
+
+                    if is_mono_block:
+                        ext_conf = _extraction_confidence(full_text)
+                        code = CodeBlock(
+                            id=derive_source_id(
+                                "code", source_uri, page_idx, norm_rect, full_text,
+                                ordinal=_next_ordinal(("code", page_idx, norm_rect, full_text)),
+                            ),
+                            code_text=full_text,
+                            parent_container_id=current_container.id,
+                            provenance_info=provenance,
+                            visual_layout=layout,
+                            extraction_confidence=ext_conf,
+                            classification_confidence=0.80,
+                            confidence_score=min(ext_conf, 0.80),
+                        )
+                        current_container.children.append(code)
+                    else:
+                        # One inline per source line, each with the line's own bbox
+                        # and style. Collapsing a block's lines into a single span
+                        # discards the geometry the assembler needs to rebuild a
+                        # laid-out page — a two-column contents list comes back as
+                        # one run-on paragraph (RFC 0021 §3, §5.4).
+                        inlines: List[InlineUnit] = []
+                        for rec in line_records:
+                            line_layout = VisualLayout(
+                                bounding_box=_norm_rect(rec["bbox"], pw, ph),
+                                page_or_screen_index=page_idx,
+                                style=StyleDescriptor(
+                                    font_family=rec["font"] or "sans-serif",
+                                    font_size_pt=rec["size"],
+                                    is_bold=rec["bold"],
+                                    is_italic=rec["italic"],
+                                    is_monospace=rec["mono"],
+                                ),
+                            )
+                            inline = TextLineInline(spans=[StyledTextSpan(
+                                text=rec["text"], visual_layout=line_layout,
+                            )])
+                            inline.visual_layout = line_layout
+                            inlines.append(inline)
+                        if not inlines:
+                            inlines = [TextLineInline(spans=[StyledTextSpan(
+                                text=full_text,
+                                visual_layout=VisualLayout(
+                                    bounding_box=norm_rect,
+                                    page_or_screen_index=page_idx,
+                                    style=style,
+                                ),
+                            )])]
+                        ext_conf = _extraction_confidence(full_text)
+                        # UnknownBlock, not ParagraphBlock: the adapter cannot judge
+                        # whether this run of text is prose, a heading, a caption, or
+                        # a table row without semantic analysis (RFC 0008 §5.2) — that
+                        # judgment belongs to the classification analyzers downstream.
+                        para = UnknownBlock(
+                            id=derive_source_id(
+                                "paragraph", source_uri, page_idx, norm_rect, full_text,
+                                ordinal=_next_ordinal(("paragraph", page_idx, norm_rect, full_text)),
+                            ),
+                            inlines=inlines,
+                            parent_container_id=current_container.id,
+                            provenance_info=provenance,
+                            visual_layout=layout,
+                            extraction_confidence=ext_conf,
+                            classification_confidence=INITIAL_CLASSIFICATION_CONFIDENCE,
+                            confidence_score=min(ext_conf, INITIAL_CLASSIFICATION_CONFIDENCE),
+                        )
+                        current_container.children.append(para)
+
+                if not page_has_text:
+                    placeholder = UnknownBlock(
                         id=derive_source_id(
-                            "paragraph", source_uri, page_idx, norm_rect, full_text,
-                            ordinal=_next_ordinal(("paragraph", page_idx, norm_rect, full_text)),
+                            "ocr-placeholder", source_uri, page_idx, None, ""
                         ),
-                        inlines=inlines,
+                        inlines=[TextLineInline(spans=[StyledTextSpan(text="")])],
                         parent_container_id=current_container.id,
                         provenance_info=provenance,
-                        visual_layout=layout,
-                        extraction_confidence=ext_conf,
-                        classification_confidence=INITIAL_CLASSIFICATION_CONFIDENCE,
-                        confidence_score=min(ext_conf, INITIAL_CLASSIFICATION_CONFIDENCE),
+                        visual_layout=VisualLayout(
+                            bounding_box=NormalizedRect(0.0, 0.0, 1.0, 1.0),
+                            page_or_screen_index=page_idx,
+                        ),
+                        # Nothing was extracted, so nothing is certain. A page we
+                        # could not read must not be reported as confidently empty:
+                        # downstream that reads as fact, and the UI showed 100% on
+                        # eight unreadable scan pages.
+                        extraction_confidence=0.1,
+                        classification_confidence=0.1,
+                        confidence_score=0.1,
                     )
-                    current_container.children.append(para)
-
-            if not page_has_text:
-                placeholder = UnknownBlock(
-                    id=derive_source_id(
-                        "ocr-placeholder", source_uri, page_idx, None, ""
-                    ),
-                    inlines=[TextLineInline(spans=[StyledTextSpan(text="")])],
-                    parent_container_id=current_container.id,
-                    provenance_info=provenance,
-                    visual_layout=VisualLayout(
-                        bounding_box=NormalizedRect(0.0, 0.0, 1.0, 1.0),
-                        page_or_screen_index=page_idx,
-                    ),
-                    # Nothing was extracted, so nothing is certain. A page we
-                    # could not read must not be reported as confidently empty:
-                    # downstream that reads as fact, and the UI showed 100% on
-                    # eight unreadable scan pages.
-                    extraction_confidence=0.1,
-                    classification_confidence=0.1,
-                    confidence_score=0.1,
-                )
-                current_container.children.append(placeholder)
-                if page.get_images():
-                    if not placeholder.metadata:
-                        placeholder.metadata = {}
-                    placeholder.metadata["needs_ocr"] = True
-
-        pdf_doc.close()
+                    current_container.children.append(placeholder)
+                    if page.get_images():
+                        if not placeholder.metadata:
+                            placeholder.metadata = {}
+                        placeholder.metadata["needs_ocr"] = True
+        finally:
+            pdf_doc.close()
 
         if not doc.root_containers[0].children:
             doc.root_containers[0].metadata["empty"] = True

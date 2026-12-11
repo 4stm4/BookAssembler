@@ -13,6 +13,7 @@ Guarantees:
 """
 
 import copy
+import gc
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -38,7 +39,9 @@ from src.graph.reading_graph import (
 )
 from src.krm.models import (
     BaseKRMNode,
+    BlankPageBlock,
     ContainerUnit,
+    EphemeraBlock,
     KnowledgeDocument,
     ProvenanceInfo,
     StructuralUnit,
@@ -89,6 +92,11 @@ class GuardedReadingGraph(ReadingGraph):
         if RGPermission.READ not in self._permissions:
             raise SecurityViolationError("Analyzer lacks RGPermission.READ permission.")
         return self._target.get_sequence(root_id, track)
+
+    def to_json_dict(self) -> Dict[str, Any]:
+        if RGPermission.READ not in self._permissions:
+            raise SecurityViolationError("Analyzer lacks RGPermission.READ permission.")
+        return self._target.to_json_dict()
 
 class GuardedKnowledgeGraph(KnowledgeGraph):
     """
@@ -378,6 +386,14 @@ class PipelineRunner:
 
             if on_progress:
                 on_progress(step, total, manifest.name)
+                step_context = dict(context) if context is not None else {}
+                step_context["on_subprogress"] = (
+                    lambda detail, _s=step, _t=total, _n=manifest.name: on_progress(
+                        _s, _t, f"{_n}: {detail}"
+                    )
+                )
+            else:
+                step_context = context
 
             # RFC 0005 §6.1 Failure Isolation: snapshot doc/rg/kg before the run so
             # a crashing analyzer is rolled back and the pipeline continues from the
@@ -392,11 +408,12 @@ class PipelineRunner:
             guarded_kg = GuardedKnowledgeGraph(kg, manifest.kg_permissions)
 
             try:
-                analyzer.run(guarded_doc, guarded_rg, guarded_kg, context)
+                analyzer.run(guarded_doc, guarded_rg, guarded_kg, step_context)
                 self._verify_krm_permissions(
                     krm_before, self._krm_signatures(doc), manifest
                 )
             except SecurityViolationError:
+                del doc_snap, rg_snap, kg_snap
                 raise
             except Exception as exc:
                 logging.getLogger(__name__).exception(
@@ -407,7 +424,14 @@ class PipelineRunner:
                 self._restore_state(doc, doc_snap)
                 self._restore_state(rg, rg_snap)
                 self._restore_state(kg, kg_snap)
+                del doc_snap, rg_snap, kg_snap
+                if len(krm_before) > 1000:
+                    gc.collect()
                 continue
+
+            del doc_snap, rg_snap, kg_snap
+            if len(krm_before) > 1000:
+                gc.collect()
 
             if manifest.calibration_category:
                 self._calibrate_confidences(doc, manifest.calibration_category)
@@ -452,7 +476,9 @@ class PipelineRunner:
             own = {
                 child.id
                 for child in node.children
-                if isinstance(child, StructuralUnit) and not child.is_tombstoned
+                if isinstance(child, StructuralUnit)
+                and not isinstance(child, (EphemeraBlock, BlankPageBlock))
+                and not child.is_tombstoned
             }
             if own:
                 members[node.id] = own

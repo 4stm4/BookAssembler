@@ -50,7 +50,7 @@ from src.jobs.resource_guard import ResourceGuard
 from src.ai_layer.chunker import SemanticChunker
 from src.ai_layer.exporter import AIKnowledgeExporter
 from src.eval.retrieval import DatasetGenerator, RetrievalEvaluator
-from src.analyzers import PipelineRunner, create_default_pipeline
+from src.analyzers import PipelineRunner, create_configured_pipeline
 from src.audit.logger import AuditLogger
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
@@ -228,6 +228,7 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         _load_persisted_docs()
+        await pyjobkit_bridge.init()
         pyjobkit_bridge.start_worker()
         try:
             yield
@@ -244,11 +245,18 @@ def create_app() -> FastAPI:
     job_manager = JobManager()
     hitl_manager = HITLManager()
     sep_manager = SEPManager()
-    pyjobkit_bridge = PyJobKitBridge()
+    _pjk_backend = os.environ.get("KAE_PYJOBKIT_BACKEND", "sqlite").strip().lower()
+    _pjk_db = (
+        None
+        if _pjk_backend == "memory"
+        else os.path.join(os.environ.get("KAE_DATA_DIR", ".kae"), "pyjobkit.db")
+    )
+    pyjobkit_bridge = PyJobKitBridge(db_path=_pjk_db)
     adapter_registry = create_default_registry()
     audit_logger = AuditLogger(log_dir=os.environ.get("KAE_DATA_DIR", ".kae"))
 
     app.state.pyjobkit_bridge = pyjobkit_bridge
+    translation_task_ids: Dict[str, str] = {}
 
     # Auto-register NVMe SEP provider from environment
     kae_ssd_path = os.environ.get("KAE_SSD_PATH", "/data/kae")
@@ -1088,6 +1096,7 @@ def create_app() -> FastAPI:
         int(os.environ.get("KAE_DOCS_CACHE_SIZE", "48")),
     )
     graphs_store: Any = BoundedLRU(int(os.environ.get("KAE_GRAPHS_CACHE_SIZE", "24")))
+    graph_rebuilding: set[str] = set()
     progress_store: Any = BoundedLRU(int(os.environ.get("KAE_PROGRESS_CACHE_SIZE", "512")))
 
     def _infer_target_lang(job_id: str) -> str:
@@ -1223,10 +1232,16 @@ def create_app() -> FastAPI:
             with open(saved_path, "wb") as f:
                 f.write(raw_bytes)
 
-            file_stream = open(saved_path, "rb")
             job_manager.update_status(job.job_id, JobStatus.RUNNING)
-            progress_store[job.job_id] = {"step": 0, "total": 10, "stage": "Запуск..."}
-            asyncio.create_task(_run_pipeline_background(job, file_stream, ext))
+            progress_store[job.job_id] = {"step": 0, "total": 10, "stage": "В очереди pyjobkit..."}
+            await pyjobkit_bridge.submit_kae_job(
+                job_type="import_upload",
+                payload={"job_id": job.job_id, "file_path": saved_path, "ext": ext},
+                priority=80,
+                max_attempts=1,
+                timeout_s=7200,
+                tags=[f"doc:{job.job_id}", "import"],
+            )
 
             return DocumentUploadResponse(
                 job_id=job.job_id,
@@ -1259,8 +1274,10 @@ def create_app() -> FastAPI:
 
         rg = ReadingGraph()
         kg = KnowledgeGraph()
-        pipeline = PipelineRunner(create_default_pipeline())
-        pipeline.execute(doc, rg, kg)
+        await asyncio.get_running_loop().run_in_executor(
+            None,
+            lambda: PipelineRunner(create_configured_pipeline()).execute(doc, rg, kg),
+        )
         graphs_store[job.job_id] = {"rg": rg, "kg": kg}
         hitl_manager.flag_low_confidence_nodes(doc, threshold=0.80)
         job_manager.update_status(job.job_id, JobStatus.COMPLETED)
@@ -1384,21 +1401,34 @@ def create_app() -> FastAPI:
 
         graphs = graphs_store.get(job_id, {})
         # Lazy rebuild: graphs live only in memory and are lost on restart.
-        # If the document was restored from JSON, regenerate its graphs on demand.
-        if "kg" not in graphs or "rg" not in graphs:
+        # Never race an in-progress import pipeline on the same mutable doc.
+        if (
+            ("kg" not in graphs or "rg" not in graphs)
+            and job.status != JobStatus.RUNNING
+            and job_id not in interrupted_imports
+            and job_id not in graph_rebuilding
+        ):
             doc = docs_store.get(job_id)
             if doc is not None:
+                graph_rebuilding.add(job_id)
                 try:
                     rg = ReadingGraph()
                     kg = KnowledgeGraph()
-                    pipeline = PipelineRunner(create_default_pipeline())
                     await asyncio.get_running_loop().run_in_executor(
-                        None, lambda: pipeline.execute(doc, rg, kg)
+                        None,
+                        lambda: PipelineRunner(create_configured_pipeline()).execute(doc, rg, kg),
                     )
+                    from src.assembler.diagram_reconstructor import sync_diagram_model_to_kg
+                    for diag_node in _collect_diagrams(doc):
+                        diag_model = (getattr(diag_node, "metadata", None) or {}).get("diagram_model")
+                        if isinstance(diag_model, dict):
+                            sync_diagram_model_to_kg(diag_node, diag_model, kg)
                     graphs = {"rg": rg, "kg": kg}
                     graphs_store[job_id] = graphs
                 except Exception:
                     logging.exception("Failed to rebuild graphs for job %s", job_id)
+                finally:
+                    graph_rebuilding.discard(job_id)
 
         kg_data = graphs["kg"].to_json_dict() if "kg" in graphs else {"graph_version": "1.0.0", "entities": [], "edges": []}
         rg_data = graphs["rg"].to_json_dict() if "rg" in graphs else {"graph_version": "1.0.0", "edges": []}
@@ -1508,6 +1538,10 @@ def create_app() -> FastAPI:
         job_id = job.job_id
         adapter = adapter_registry.get_adapter_for_extension(ext)
         if not adapter:
+            try:
+                file_stream.close()
+            except Exception:
+                pass
             doc = KnowledgeDocument(source_uri=job.source_uri)
             container = ContainerUnit(title="Unsupported Format", level=1)
             container.children.append(
@@ -1550,7 +1584,10 @@ def create_app() -> FastAPI:
 
             rg = ReadingGraph()
             kg = KnowledgeGraph()
-            pipeline = PipelineRunner(create_default_pipeline())
+            pipeline_analyzers = await loop.run_in_executor(
+                None, create_configured_pipeline
+            )
+            pipeline = PipelineRunner(pipeline_analyzers)
 
             def on_progress(step: int, total: int, name: str) -> None:
                 current_step = 2 + step
@@ -1583,7 +1620,7 @@ def create_app() -> FastAPI:
             })
             audit_logger.log("PIPELINE_EXECUTED", "system", {
                 "job_id": job_id,
-                "analyzers": [a.manifest.name for a in create_default_pipeline()],
+                "analyzers": [a.manifest.name for a in pipeline_analyzers],
             })
 
             job_manager.update_status(job_id, JobStatus.COMPLETED)
@@ -1610,6 +1647,11 @@ def create_app() -> FastAPI:
                 "job_type": "import", "progress": 0.0, "status": "FAILED",
                 "error": str(parse_err),
             })
+        finally:
+            try:
+                file_stream.close()
+            except Exception:
+                pass
 
     async def _process_import_background(
         job: Any,
@@ -1659,9 +1701,21 @@ def create_app() -> FastAPI:
 
         ext = os.path.splitext(body.file_id)[1].lstrip(".")
         job_manager.update_status(job.job_id, JobStatus.RUNNING)
-        progress_store[job.job_id] = {"step": 0, "total": 10, "stage": "Запуск..."}
+        progress_store[job.job_id] = {"step": 0, "total": 10, "stage": "В очереди pyjobkit..."}
 
-        asyncio.create_task(_process_import_background(job, provider_id, body.file_id, ext))
+        await pyjobkit_bridge.submit_kae_job(
+            job_type="import_sep",
+            payload={
+                "job_id": job.job_id,
+                "provider_id": provider_id,
+                "file_id": body.file_id,
+                "ext": ext,
+            },
+            priority=80,
+            max_attempts=1,
+            timeout_s=7200,
+            tags=[f"doc:{job.job_id}", "import"],
+        )
 
         return SEPImportResponse(
             job_id=job.job_id,
@@ -1873,6 +1927,198 @@ def create_app() -> FastAPI:
         img_bytes = await asyncio.to_thread(_render)
         return Response(content=img_bytes, media_type="image/jpeg")
 
+    class DiagramReconstructRequest(BaseModel):
+        target_lang: str = "Russian"
+        force: bool = False
+        async_mode: bool = False
+
+    def _collect_diagrams(doc_obj: KnowledgeDocument) -> List[DiagramBlock]:
+        found: List[DiagramBlock] = []
+        stack: list = list(doc_obj.root_containers)
+        while stack:
+            n = stack.pop()
+            if getattr(n, "is_tombstoned", False):
+                continue
+            if isinstance(n, DiagramBlock):
+                found.append(n)
+            stack.extend(reversed(getattr(n, "children", []) or []))
+        return found
+
+    async def _render_diagram_crop_png(
+        job_id: str, doc: KnowledgeDocument, node: DiagramBlock
+    ) -> bytes:
+        vl = node.visual_layout
+        if vl is None or vl.bounding_box is None:
+            raise HTTPException(status_code=400, detail="Diagram has no region")
+        import pymupdf as fitz
+        pdf_doc = await _open_source_pdf(job_id, doc)
+        pg = vl.page_or_screen_index
+        if pg < 0 or pg >= len(pdf_doc):
+            pdf_doc.close()
+            raise HTTPException(status_code=400, detail="Page out of range")
+
+        def _render() -> bytes:
+            try:
+                page = pdf_doc[pg]
+                pw, ph = page.rect.width, page.rect.height
+                bb = vl.bounding_box
+                clip = fitz.Rect(bb.x0 * pw, bb.y0 * ph, bb.x1 * pw, bb.y1 * ph)
+                return page.get_pixmap(clip=clip, dpi=150).tobytes("png")
+            finally:
+                pdf_doc.close()
+
+        return await asyncio.to_thread(_render)
+
+    @app.post("/api/v1/jobs/{job_id}/diagram/{block_id}/reconstruct")
+    async def reconstruct_diagram_endpoint(
+        job_id: str,
+        block_id: str,
+        body: DiagramReconstructRequest = DiagramReconstructRequest(),
+    ) -> Dict[str, Any]:
+        """Reconstruct a scanned DiagramBlock into a structured schematic, Mermaid, and vector TikZ."""
+        from src.assembler.diagram_reconstructor import (
+            apply_diagram_reconstruction,
+            reconstruct_diagram,
+        )
+
+        doc = _settled_doc(job_id)
+        node = _find_node(doc, block_id)
+        if node is None or not isinstance(node, DiagramBlock):
+            raise HTTPException(status_code=404, detail="Diagram not found")
+        png = await _render_diagram_crop_png(job_id, doc, node)
+        labels = [
+            str(lbl.get("text") or "").strip()
+            for lbl in (getattr(node, "labels", None) or [])
+            if isinstance(lbl, dict) and str(lbl.get("text") or "").strip()
+        ]
+        caption = getattr(node, "caption_text", "") or getattr(node, "alt_text", "") or ""
+        result = await asyncio.to_thread(
+            reconstruct_diagram,
+            png,
+            labels=labels,
+            caption=caption,
+            target_lang=body.target_lang,
+            force=body.force,
+        )
+        if not result:
+            raise HTTPException(
+                status_code=503,
+                detail="Vision agent unavailable or could not parse diagram",
+            )
+        kg = (graphs_store.get(job_id) or {}).get("kg")
+        apply_diagram_reconstruction(node, result, kg=kg)
+        _persist_doc(job_id, doc)
+        audit_logger.log(
+            "DIAGRAM_RECONSTRUCTED",
+            "agent",
+            {
+                "job_id": job_id,
+                "block_id": block_id,
+                "model": result.get("agent_model", ""),
+                "nodes": len(result["model"].get("nodes") or []),
+                "edges": len(result["model"].get("edges") or []),
+            },
+        )
+        return {"status": "reconstructed", "block_id": block_id, **result}
+
+    async def _do_reconstruct_all(
+        job_id: str,
+        target_lang: str,
+        force: bool,
+        ctx: Any = None,
+    ) -> Dict[str, Any]:
+        from src.assembler.diagram_reconstructor import (
+            apply_diagram_reconstruction,
+            reconstruct_diagram,
+        )
+
+        doc = _settled_doc(job_id)
+        diagrams = _collect_diagrams(doc)
+        if not diagrams:
+            return {"status": "completed", "total": 0, "reconstructed": 0}
+        _diag_keys = (
+            "diagram_model", "diagram_mermaid", "diagram_tikz",
+            "diagram_summary", "diagram_agent_model", "diagram_verified",
+        )
+        kg = (graphs_store.get(job_id) or {}).get("kg")
+        reconstructed = 0
+        changed = False
+        total = len(diagrams)
+        for idx, node in enumerate(diagrams, 1):
+            if ctx is not None:
+                if await ctx.is_cancelled():
+                    break
+                await ctx.set_progress(idx / total, message=f"Реконструкция схем: {idx}/{total}")
+            vl = getattr(node, "visual_layout", None)
+            bb = getattr(vl, "bounding_box", None) if vl else None
+            if bb is not None:
+                bw = float(bb.x1) - float(bb.x0)
+                bh = float(bb.y1) - float(bb.y0)
+                if bw < 0.12 or bh < 0.08 or (bw * bh) < 0.015:
+                    if getattr(node, "metadata", None):
+                        for k in _diag_keys:
+                            if node.metadata.pop(k, None) is not None:
+                                changed = True
+                    continue
+            try:
+                png = await _render_diagram_crop_png(job_id, doc, node)
+                labels = [
+                    str(lbl.get("text") or "").strip()
+                    for lbl in (getattr(node, "labels", None) or [])
+                    if isinstance(lbl, dict) and str(lbl.get("text") or "").strip()
+                ]
+                caption = getattr(node, "caption_text", "") or getattr(node, "alt_text", "") or ""
+                result = await asyncio.to_thread(
+                    reconstruct_diagram,
+                    png,
+                    labels=labels,
+                    caption=caption,
+                    target_lang=target_lang,
+                    force=force,
+                )
+                if result:
+                    apply_diagram_reconstruction(node, result, kg=kg)
+                    reconstructed += 1
+                    changed = True
+                elif getattr(node, "metadata", None):
+                    for k in _diag_keys:
+                        if node.metadata.pop(k, None) is not None:
+                            changed = True
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Failed to reconstruct diagram %s for job %s", node.id, job_id
+                )
+        if changed:
+            _persist_doc(job_id, doc)
+        return {
+            "status": "completed",
+            "total": total,
+            "reconstructed": reconstructed,
+        }
+
+    @app.post("/api/v1/jobs/{job_id}/diagrams/reconstruct-all")
+    async def reconstruct_all_diagrams(
+        job_id: str,
+        body: DiagramReconstructRequest = DiagramReconstructRequest(),
+    ) -> Dict[str, Any]:
+        """Reconstruct every DiagramBlock in a job into structured schematics + Mermaid + TikZ."""
+        if body.async_mode:
+            _settled_doc(job_id)
+            task_id = await pyjobkit_bridge.submit_kae_job(
+                job_type="reconstruct_diagrams",
+                payload={
+                    "job_id": job_id,
+                    "target_lang": body.target_lang,
+                    "force": body.force,
+                },
+                priority=40,
+                max_attempts=2,
+                timeout_s=3600,
+                tags=[f"doc:{job_id}", "reconstruct_diagrams"],
+            )
+            return {"status": "queued", "job_id": job_id, "task_id": task_id}
+        return await _do_reconstruct_all(job_id, body.target_lang, body.force)
+
     async def _render_block_png(job_id: str, doc: KnowledgeDocument, node: Any) -> bytes:
         """Render a block's source page region to PNG bytes (for /infer agents)."""
         vl = getattr(node, "visual_layout", None)
@@ -1924,11 +2170,29 @@ def create_app() -> FastAPI:
         node = _find_node(doc, block_id)
         if node is None or not isinstance(node, TableBlock):
             raise HTTPException(404, "Table not found")
-        host, _model, _kind = _pick_agent_for_role("table")
+        host, model, kind = _pick_agent_for_role("table")
         if not host:
             raise HTTPException(503, "No agent with role 'table' available")
         png = await _render_block_png(job_id, doc, node)
-        latex = await asyncio.to_thread(_call_infer, host, "table", base64.b64encode(png).decode())
+        if kind in ("openai", "ollama"):
+            from src.agents.router import call_infer as router_call_infer
+            table_prompt = (
+                "Transcribe this table image into valid LaTeX tabular code. "
+                "Output ONLY the LaTeX tabular block, nothing else."
+            )
+            latex = await asyncio.to_thread(
+                router_call_infer,
+                host,
+                "table",
+                png,
+                prompt=table_prompt,
+                kind=kind,
+                model=model,
+                timeout=180,
+                attempts=1,
+            )
+        else:
+            latex = await asyncio.to_thread(_call_infer, host, "table", base64.b64encode(png).decode())
         if not latex:
             raise HTTPException(503, "Table agent failed")
         if not node.metadata:
@@ -2045,6 +2309,7 @@ def create_app() -> FastAPI:
     class AssembleRequest(BaseModel):
         target_lang: str = "Russian"
         page_aware: bool = True
+        async_mode: bool = False
 
         @field_validator("target_lang")
         @classmethod
@@ -2089,27 +2354,46 @@ def create_app() -> FastAPI:
         return FileResponse(path, filename=os.path.basename(path),
                             media_type="application/pdf")
 
+    async def _do_assemble_book(job_id: str, target_lang: str, ctx: Any = None) -> Dict[str, Any]:
+        doc = _settled_doc(job_id)
+        if job_id in translation_runs:
+            raise HTTPException(status_code=409, detail="Translation is still running")
+        from src.assembler.translator import assemble_book
+        output_path = os.path.join(_job_dir(job_id), f"translated_{target_lang.lower()}.pdf")
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        if ctx is not None:
+            await ctx.set_progress(0.2, message="Сборка PDF (XeLaTeX)...")
+        counts = await asyncio.to_thread(assemble_book, doc, target_lang, output_path, job_id)
+        desynced = hitl_manager.flag_desynchronized_nodes(doc)
+        if ctx is not None:
+            await ctx.set_progress(1.0, message="PDF собран")
+        audit_logger.log("BOOK_ASSEMBLED", "api", {
+            "job_id": job_id, "target_lang": target_lang, "output": output_path,
+            "desynced_segments": len(desynced), **counts,
+        })
+        return {"status": "completed", "download_url": f"/api/v1/jobs/{job_id}/download/translated",
+                **counts}
+
     @app.post("/api/v1/jobs/{job_id}/assemble")
     async def assemble_translated_book(job_id: str, body: AssembleRequest) -> Dict[str, Any]:
         """Render the translated book from the segments the translation job
         recorded (POST .../translate/start). Nothing is translated here: this
         used to translate the whole book again inside the request, under a
         one-hour budget, and whatever did not fit went out in English."""
-        doc = _settled_doc(job_id)
-        if job_id in translation_runs:
-            raise HTTPException(status_code=409, detail="Translation is still running")
-        from src.assembler.translator import assemble_book
-        output_path = os.path.join(_job_dir(job_id), f"translated_{body.target_lang.lower()}.pdf")
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
-
-        counts = await asyncio.to_thread(assemble_book, doc, body.target_lang, output_path, job_id)
-        desynced = hitl_manager.flag_desynchronized_nodes(doc)
-        audit_logger.log("BOOK_ASSEMBLED", "api", {
-            "job_id": job_id, "target_lang": body.target_lang, "output": output_path,
-            "desynced_segments": len(desynced), **counts,
-        })
-        return {"status": "completed", "download_url": f"/api/v1/jobs/{job_id}/download/translated",
-                **counts}
+        if body.async_mode:
+            _settled_doc(job_id)
+            if job_id in translation_runs:
+                raise HTTPException(status_code=409, detail="Translation is still running")
+            task_id = await pyjobkit_bridge.submit_kae_job(
+                job_type="assemble",
+                payload={"job_id": job_id, "target_lang": body.target_lang},
+                priority=30,
+                max_attempts=1,
+                timeout_s=3600,
+                tags=[f"doc:{job_id}", "assemble"],
+            )
+            return {"status": "queued", "job_id": job_id, "task_id": task_id}
+        return await _do_assemble_book(job_id, body.target_lang)
 
     def _pick_agent() -> tuple:
         """First reachable agent + its active model, from the agent manager config."""
@@ -2152,79 +2436,22 @@ def create_app() -> FastAPI:
 
         stop = threading.Event()
         translation_runs[job_id] = stop
-        doc_lock = threading.Lock()
-        loop = asyncio.get_running_loop()
-        saved_at = [time.monotonic()]
-
-        def _publish(event: Dict[str, Any]) -> None:
-            coro = pyjobkit_bridge.publish_event(event)
-            try:
-                asyncio.run_coroutine_threadsafe(coro, loop)
-            except RuntimeError:  # the loop is gone (shutdown): nobody left to tell
-                coro.close()
-
-        def _save() -> None:
-            with doc_lock:
-                _persist_doc(job_id, doc)
-            saved_at[0] = time.monotonic()
-
-        def _on_progress(stats: Any) -> None:
-            stage = f"Перевод: {stats.processed}/{stats.total}"
-            progress_store[job_id] = {"step": stats.processed, "total": stats.total, "stage": stage}
-            _publish({
-                "event": "job_progress", "job_id": job_id, "job_type": "translate",
-                "stage": stage, "status": "RUNNING",
-                "progress": stats.processed / stats.total if stats.total else 1.0,
-            })
-            if time.monotonic() - saved_at[0] >= TRANSLATION_SAVE_EVERY:
-                _save()
-
-        def _run() -> None:
-            try:
-                current = targets
-                stats = translate_document(doc, body.target_lang, current, lock=doc_lock,
-                                           on_progress=_on_progress, stop=stop)
-                # A GPU session can end mid-book (Kaggle's time limit, idle
-                # shutdown): its workers leave the job, and whoever is
-                # reachable now — the edge cluster — carries on. Another pass
-                # takes every unit still untranslated, the ones a dead agent
-                # gave up on included; it is worth it when the agents changed
-                # or the last pass got something done, and two idle passes in
-                # a row end the job.
-                idle = 0 if stats.done else 1
-                while (stats.left or stats.failed) and not stop.is_set() and idle < 2:
-                    fresh = translation_targets()
-                    if not fresh or (fresh == current and not stats.done):
-                        break
-                    current = fresh
-                    stats = translate_document(doc, body.target_lang, current, lock=doc_lock,
-                                               on_progress=_on_progress, stop=stop)
-                    idle = 0 if stats.done else idle + 1
-                _save()
-                finished = not stats.left
-                progress_store[job_id] = {"step": stats.processed, "total": stats.total,
-                                          "stage": "done" if finished else "stopped"}
-                _publish({
-                    "event": "job_completed" if finished else "job_progress",
-                    "job_id": job_id, "job_type": "translate",
-                    "status": "COMPLETED" if finished else "STOPPED",
-                    "progress": stats.processed / stats.total if stats.total else 1.0,
-                    "stats": stats.as_dict(),
-                })
-                audit_logger.log("TRANSLATION_REQUESTED", "api", {
-                    "job_id": job_id, "target_lang": body.target_lang, **stats.as_dict(),
-                })
-            except Exception as e:
-                logging.getLogger(__name__).exception("Translation job failed for %s", job_id)
-                _save()  # keep what was done
-                progress_store[job_id] = {"step": 0, "total": len(units), "stage": "error",
-                                          "error": str(e)}
-            finally:
-                translation_runs.pop(job_id, None)
-
-        threading.Thread(target=_run, name=f"translate-{job_id}", daemon=True).start()
+        progress_store[job_id] = {
+            "step": cached,
+            "total": len(units),
+            "stage": f"Перевод: {cached}/{len(units)}",
+        }
+        task_id = await pyjobkit_bridge.submit_kae_job(
+            job_type="translate",
+            payload={"job_id": job_id, "target_lang": body.target_lang},
+            priority=50,
+            max_attempts=1,
+            timeout_s=28800,
+            tags=[f"doc:{job_id}", "translate"],
+        )
+        translation_task_ids[job_id] = task_id
         return {
-            "status": "started", "total_units": len(units), "cached": cached,
+            "status": "started", "task_id": task_id, "total_units": len(units), "cached": cached,
             "total_pages": (doc.metadata or {}).get("page_count", 0),
             "agents": sorted({t.name for t in targets}),
             "agent": targets[0].host, "model": targets[0].model,
@@ -2238,7 +2465,17 @@ def create_app() -> FastAPI:
         if stop is None:
             raise HTTPException(status_code=404, detail="No translation running")
         stop.set()
-        return {"status": "stopping"}
+        task_id = translation_task_ids.get(job_id)
+        if task_id:
+            await pyjobkit_bridge.cancel_job(task_id)
+        return {"status": "stopping", "task_id": task_id}
+
+    @app.get("/api/v1/jobs/{job_id}/translate/audit")
+    async def translate_audit(job_id: str, target_lang: str = "Russian") -> Dict[str, Any]:
+        """Return translation completeness audit and any missed pages for `job_id`."""
+        doc = _settled_doc(job_id)
+        from src.assembler.translator import translation_completeness
+        return translation_completeness(doc, target_lang)
 
     @app.get("/api/v1/jobs/{job_id}/download/translated")
     async def download_translated(job_id: str):
@@ -2283,15 +2520,19 @@ def create_app() -> FastAPI:
         except Exception:
             return False, []
 
-    def _probe_agent(host: str, kind: str) -> tuple:
+    def _probe_agent(host: str, kind: str, token: Optional[str] = None) -> tuple:
         """Health-check an agent.
         Returns (available, models, extra) where extra is any additional health
         payload (for kind=managed: {runner, runner_url, queue_depth}).
         """
+        if kind == "openai":
+            from src.agents.router import _probe_openai
+            ok, models = _probe_openai(host, token)
+            return ok, models, {}
         if kind in ("got-ocr", "multimodel", "managed"):
             import urllib.request
             try:
-                req = urllib.request.Request(f"{host}/health")
+                req = urllib.request.Request(f"{host.rstrip('/')}/health")
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     data = json.loads(resp.read())
                     tasks = data.get("tasks") or [data.get("model", kind)]
@@ -2362,19 +2603,22 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/agents/config")
     async def get_agents_config() -> Dict[str, Any]:
+        from src.agents.router import _token_for_agent
+
         saved = _load_agents_config()
         result = []
         for h in saved:
             kind = h.get("kind", "ollama")
-            available, models, extra = _probe_agent(h["host"], kind)
+            available, models, extra = _probe_agent(h["host"], kind, _token_for_agent(h))
             active = h.get("active_model", "")
-            if available and active and active not in models:
+            if available and active and models and active not in models:
                 active = models[0] if models else ""
             entry = {
                 "name": h["name"],
                 "host": h["host"],
                 "kind": kind,
                 "roles": h.get("roles", []),
+                "api_key_env": h.get("api_key_env", ""),
                 "models": models,
                 "active_model": active,
                 "available": available,
@@ -2389,15 +2633,23 @@ def create_app() -> FastAPI:
         active_model: str = ""
         kind: str = "ollama"
         roles: List[str] = Field(default_factory=list)
+        api_key_env: Optional[str] = None
 
     @app.post("/api/v1/agents/config")
     async def add_agent(body: AgentCreateRequest) -> Dict[str, Any]:
         agents = _load_agents_config()
         if any(a["host"] == body.host for a in agents):
             raise HTTPException(400, "Agent with this host already exists")
-        agents.append({"name": body.name, "host": body.host,
-                       "active_model": body.active_model, "kind": body.kind,
-                       "roles": body.roles})
+        entry: Dict[str, Any] = {
+            "name": body.name,
+            "host": body.host,
+            "active_model": body.active_model,
+            "kind": body.kind,
+            "roles": body.roles,
+        }
+        if body.api_key_env:
+            entry["api_key_env"] = body.api_key_env
+        agents.append(entry)
         _save_agents_config(agents)
         return {"status": "added", "name": body.name}
 
@@ -2408,23 +2660,33 @@ def create_app() -> FastAPI:
             if a["host"] == body.host:
                 a["name"] = body.name
                 a["active_model"] = body.active_model
+                a["kind"] = body.kind
                 a["roles"] = body.roles
+                if body.api_key_env is not None:
+                    if body.api_key_env:
+                        a["api_key_env"] = body.api_key_env
+                    else:
+                        a.pop("api_key_env", None)
                 _save_agents_config(agents)
                 return {"status": "updated", "name": body.name}
         raise HTTPException(404, "Agent not found")
 
     def _pick_agent_for_role(role: str) -> tuple:
-        """First reachable agent that declares `role`, else any reachable ollama.
+        """First reachable agent that declares `role`, else any reachable ollama for text roles.
         Returns (host, model, kind)."""
+        from src.agents.router import _VISION_ROLES, _token_for_agent
+
         cfg = _load_agents_config()
         for a in cfg:
             if role in (a.get("roles") or []):
                 kind = a.get("kind", "ollama")
-                available, models, extra = _probe_agent(a["host"], kind)
+                available, models, extra = _probe_agent(a["host"], kind, _token_for_agent(a))
                 # For managed: only route when the underlying Runner is UP.
                 if available and (kind != "managed" or extra.get("runner") == "up"):
                     model = a.get("active_model") or (models[0] if models else None)
                     return a["host"], model, kind
+        if role in _VISION_ROLES:
+            return None, None, ""
         # Fallback: any reachable ollama agent (keeps old behaviour working).
         for a in cfg:
             if a.get("kind", "ollama") == "ollama":
@@ -2800,6 +3062,215 @@ def create_app() -> FastAPI:
                 b.metadata = {}
             b.metadata["tombstone_reason"] = f"page_agent_rebuilt:{role}:{new.id}"
         return f"{role}:{new.id}"
+
+    # --- PyJobKit Executor Handlers & Queue Observability Endpoints ---
+
+    async def _pjk_handle_import_upload(
+        _task_id: str, payload: Dict[str, Any], ctx: Any,
+    ) -> Dict[str, Any]:
+        job_id = str(payload["job_id"])
+        file_path = str(payload["file_path"])
+        ext = str(payload.get("ext") or "")
+        job = job_manager.get_job(job_id)
+        if job is None:
+            return {"status": "skipped", "reason": "job_not_found", "job_id": job_id}
+        await ctx.set_progress(0.05, message="Открытие файла...")
+        file_stream = open(file_path, "rb")
+        await _run_pipeline_background(job, file_stream, ext)
+        await ctx.set_progress(1.0, message="done")
+        return {"status": job.status.value, "job_id": job_id}
+
+    async def _pjk_handle_import_sep(
+        _task_id: str, payload: Dict[str, Any], ctx: Any,
+    ) -> Dict[str, Any]:
+        job_id = str(payload["job_id"])
+        provider_id = str(payload["provider_id"])
+        file_id = str(payload["file_id"])
+        ext = str(payload.get("ext") or "")
+        job = job_manager.get_job(job_id)
+        if job is None:
+            return {"status": "skipped", "reason": "job_not_found", "job_id": job_id}
+        await ctx.set_progress(0.05, message="Загрузка из SEP...")
+        await _process_import_background(job, provider_id, file_id, ext)
+        await ctx.set_progress(1.0, message="done")
+        return {"status": job.status.value, "job_id": job_id}
+
+    async def _pjk_handle_translate(
+        _task_id: str, payload: Dict[str, Any], ctx: Any,
+    ) -> Dict[str, Any]:
+        from src.assembler.translator import (
+            translate_document, translation_completeness, translation_targets,
+        )
+
+        job_id = str(payload["job_id"])
+        target_lang = str(payload.get("target_lang") or "Russian")
+        doc = _settled_doc(job_id)
+        stop = translation_runs.setdefault(job_id, threading.Event())
+        doc_lock = threading.Lock()
+        loop = asyncio.get_running_loop()
+        saved_at = [time.monotonic()]
+
+        def _publish(event: Dict[str, Any]) -> None:
+            coro = pyjobkit_bridge.publish_event(event)
+            try:
+                asyncio.run_coroutine_threadsafe(coro, loop)
+            except RuntimeError:
+                coro.close()
+
+        def _save() -> None:
+            with doc_lock:
+                _persist_doc(job_id, doc)
+            saved_at[0] = time.monotonic()
+
+        def _on_progress(stats: Any) -> None:
+            stage = f"Перевод: {stats.processed}/{stats.total}"
+            ratio = stats.processed / stats.total if stats.total else 1.0
+            progress_store[job_id] = {"step": stats.processed, "total": stats.total, "stage": stage}
+            coro = ctx.set_progress(ratio, message=stage)
+            try:
+                asyncio.run_coroutine_threadsafe(coro, loop)
+            except RuntimeError:
+                coro.close()
+            if time.monotonic() - saved_at[0] >= TRANSLATION_SAVE_EVERY:
+                _save()
+
+        async def _watch_cancel() -> None:
+            while not stop.is_set():
+                try:
+                    if await ctx.is_cancelled():
+                        stop.set()
+                        return
+                except Exception:
+                    return
+                await asyncio.sleep(1.0)
+
+        def _run_sync() -> Dict[str, Any]:
+            current = translation_targets()
+            if not current:
+                current = translation_targets(include_fallback=True)
+            if not current:
+                raise RuntimeError("No reachable translation agent")
+            stats = translate_document(
+                doc, target_lang, current, lock=doc_lock,
+                on_progress=_on_progress, stop=stop,
+            )
+            idle = 0 if stats.done else 1
+            while (stats.left or stats.failed) and not stop.is_set() and idle < 2:
+                fresh = translation_targets()
+                if not fresh or (fresh == current and not stats.done):
+                    break
+                current = fresh
+                stats = translate_document(
+                    doc, target_lang, current, lock=doc_lock,
+                    on_progress=_on_progress, stop=stop,
+                )
+                idle = 0 if stats.done else idle + 1
+            # Zero-loss rescue pass: include local Ollama fallback for any missed units.
+            if (stats.left or stats.failed) and not stop.is_set():
+                rescue = translation_targets(include_fallback=True)
+                if rescue:
+                    stats = translate_document(
+                        doc, target_lang, rescue, lock=doc_lock,
+                        on_progress=_on_progress, stop=stop,
+                    )
+            _save()
+            completeness = translation_completeness(doc, target_lang)
+            finished = not stats.left and not stop.is_set()
+            if finished and completeness["missing"] > 0:
+                pages_preview = ", ".join(map(str, completeness["missing_pages"][:5]))
+                stage = (
+                    f"Перевод завершён не полностью: {completeness['translated']}/{completeness['total']}"
+                    + (f" (пропущено стр.: {pages_preview})" if pages_preview else "")
+                )
+            else:
+                stage = "done" if finished else "stopped"
+            progress_store[job_id] = {
+                "step": stats.processed,
+                "total": stats.total,
+                "stage": stage,
+                "completeness": completeness,
+            }
+            _publish({
+                "event": "job_completed" if finished else "job_progress",
+                "job_id": job_id, "job_type": "translate",
+                "status": "COMPLETED" if finished else "STOPPED",
+                "progress": stats.processed / stats.total if stats.total else 1.0,
+                "stats": stats.as_dict(),
+                "completeness": completeness,
+            })
+            audit_logger.log("TRANSLATION_REQUESTED", "api", {
+                "job_id": job_id, "target_lang": target_lang, **stats.as_dict(),
+                "coverage_pct": completeness["coverage_pct"],
+            })
+            return {
+                "status": "completed" if finished else "stopped",
+                **stats.as_dict(),
+                "completeness": completeness,
+            }
+
+        cancel_watcher = asyncio.create_task(_watch_cancel())
+        try:
+            return await asyncio.to_thread(_run_sync)
+        except Exception as e:
+            logging.getLogger(__name__).exception("Translation job failed for %s", job_id)
+            _save()
+            progress_store[job_id] = {"step": 0, "total": 1, "stage": "error", "error": str(e)}
+            raise
+        finally:
+            cancel_watcher.cancel()
+            try:
+                await cancel_watcher
+            except BaseException:
+                pass
+            translation_runs.pop(job_id, None)
+            translation_task_ids.pop(job_id, None)
+
+    async def _pjk_handle_reconstruct_diagrams(
+        _task_id: str, payload: Dict[str, Any], ctx: Any,
+    ) -> Dict[str, Any]:
+        return await _do_reconstruct_all(
+            str(payload["job_id"]),
+            str(payload.get("target_lang") or "Russian"),
+            bool(payload.get("force", False)),
+            ctx=ctx,
+        )
+
+    async def _pjk_handle_assemble(
+        _task_id: str, payload: Dict[str, Any], ctx: Any,
+    ) -> Dict[str, Any]:
+        return await _do_assemble_book(
+            str(payload["job_id"]),
+            str(payload.get("target_lang") or "Russian"),
+            ctx=ctx,
+        )
+
+    pyjobkit_bridge.register_handler("import_upload", _pjk_handle_import_upload)
+    pyjobkit_bridge.register_handler("import_sep", _pjk_handle_import_sep)
+    pyjobkit_bridge.register_handler("translate", _pjk_handle_translate)
+    pyjobkit_bridge.register_handler("reconstruct_diagrams", _pjk_handle_reconstruct_diagrams)
+    pyjobkit_bridge.register_handler("assemble", _pjk_handle_assemble)
+
+    @app.get("/api/v1/pyjobkit/status")
+    async def get_pyjobkit_status() -> Dict[str, Any]:
+        """Return live PyJobKit backend, worker, concurrency, and queue metrics."""
+        return await pyjobkit_bridge.queue_stats()
+
+    @app.get("/api/v1/pyjobkit/jobs/{task_id}")
+    async def get_pyjobkit_job(task_id: str) -> Dict[str, Any]:
+        """Inspect a persisted PyJobKit job record by its task UUID."""
+        info = await pyjobkit_bridge.get_job_info(task_id)
+        if info is None:
+            raise HTTPException(status_code=404, detail="PyJobKit task not found")
+        return info
+
+    @app.post("/api/v1/pyjobkit/jobs/{task_id}/cancel")
+    async def cancel_pyjobkit_job(task_id: str) -> Dict[str, Any]:
+        """Cancel a queued or running PyJobKit task."""
+        ok = await pyjobkit_bridge.cancel_job(task_id)
+        for doc_id, tid in list(translation_task_ids.items()):
+            if tid == task_id and doc_id in translation_runs:
+                translation_runs[doc_id].set()
+        return {"status": "cancel_requested" if ok else "not_found", "task_id": task_id}
 
     # --- PyJobKit Reactive SSE and WebSocket Endpoints ---
 

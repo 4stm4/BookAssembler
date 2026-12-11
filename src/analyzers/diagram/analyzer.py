@@ -10,6 +10,7 @@ caption and the short labels by it (_detect_on_page).
 """
 
 from dataclasses import dataclass
+import time
 from src.analyzers.access import page_of
 from typing import Any, Dict, List, Optional, Tuple
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
@@ -116,10 +117,20 @@ class DiagramDetectorAnalyzer(BaseAnalyzer):
             except Exception:
                 self._source = None
         count = 0
+        subprogress = (context or {}).get("on_subprogress")
+        last_report = 0.0
+        pages = sorted(self._blocks)
+        total_pages = len(pages)
+        step_mod = max(1, total_pages // 100)
         try:
-            for pg in sorted(self._blocks):
+            for idx, pg in enumerate(pages, start=1):
                 found = self._by_ink(pg)
                 count += self._detect_on_page(pg, by_page.get(pg, [])) if found is None else found
+                if subprogress:
+                    now = time.monotonic()
+                    if idx == 1 or idx == total_pages or idx % step_mod == 0 or (now - last_report) >= 1.0:
+                        last_report = now
+                        subprogress(f"стр. {idx}/{total_pages}")
         finally:
             if self._source is not None:
                 self._source.close()

@@ -61,7 +61,11 @@ def _token_for_host(host: str) -> Optional[str]:
             with open(agents_path) as f:
                 for a in json.load(f):
                     if a.get("host", "").rstrip("/") == host.rstrip("/"):
-                        return a.get("token")
+                        if a.get("token"):
+                            return a.get("token")
+                        env_name = str(a.get("api_key_env") or "").strip()
+                        if env_name:
+                            return os.environ.get(env_name) or None
         except Exception:
             pass
     return None
@@ -75,7 +79,20 @@ def vision_generate(
     timeout: int = 120,
     kind: str = "ollama",
 ) -> Optional[str]:
-    """Call a vision backend (ollama or multimodel runner) with an image."""
+    """Call a vision backend (ollama, openai-compatible, or multimodel runner) with an image."""
+    if kind == "openai":
+        from src.agents.router import call_infer
+
+        return call_infer(
+            host,
+            "vision",
+            image_png=base64.b64decode(image_b64),
+            prompt=prompt,
+            kind="openai",
+            model=model,
+            timeout=timeout,
+            attempts=1,
+        )
     if kind == "multimodel":
         url = f"{host}/infer"
         payload = json.dumps({
@@ -143,17 +160,30 @@ class AgentRouter:
         self._kind: str = "ollama"
 
     def discover_vision(self) -> bool:
-        # 1. Check agents.json for a multimodel runner with "vision" role
+        # 1. Check agents.json for an openai or multimodel runner with "vision" role
         agents_path = os.path.join(
             os.environ.get("KAE_SSD_PATH", "/data/kae"), "agents.json"
         )
         if os.path.exists(agents_path):
             try:
+                from src.agents.router import _probe_openai, _token_for_agent
+
                 with open(agents_path) as f:
                     agents = json.load(f)
                 for a in agents:
-                    if "vision" in (a.get("roles") or []) and a.get("kind") == "multimodel":
-                        host = a["host"].rstrip("/")
+                    if "vision" not in (a.get("roles") or []):
+                        continue
+                    kind = a.get("kind", "ollama")
+                    host = a["host"].rstrip("/")
+                    if kind == "openai":
+                        ok, models = _probe_openai(host, _token_for_agent(a))
+                        if ok:
+                            self._vision_host = host
+                            self._vision_model = a.get("active_model") or (models[0] if models else "auto")
+                            self._kind = "openai"
+                            log.info("OpenAI vision agent discovered: %s on %s", self._vision_model, host)
+                            return True
+                    elif kind == "multimodel":
                         try:
                             req = urllib.request.Request(f"{host}/health", method="GET")
                             with urllib.request.urlopen(req, timeout=10) as resp:
