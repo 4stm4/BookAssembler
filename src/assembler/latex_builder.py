@@ -767,8 +767,10 @@ def _render_translated_table(table: TableBlock, target_lang: str) -> str:
     if recognized:
         rec_rows = recognized.count("\\\\")
         if not grid or (len(grid) <= 2 and rec_rows >= len(grid) + 2):
+            from src.assembler.translator import table_translation_preserves_structure
+
             llm_translated = _translated(table, recognized, target_lang)
-            if llm_translated and llm_translated.strip() != recognized and "\\begin{tabular}" in llm_translated:
+            if llm_translated != recognized and table_translation_preserves_structure(recognized, llm_translated):
                 safe = _sanitize_latex_fragment(llm_translated.strip())
                 return "\\par\\smallskip\\begin{center}\n\\footnotesize\n" + safe + "\n\\end{center}\\par\\smallskip\n"
             safe = _sanitize_latex_fragment(recognized)

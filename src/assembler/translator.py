@@ -47,6 +47,7 @@ from src.krm.models import (
     TitlePageBlock,
     TocEntryBlock,
 )
+from src.krm.traversal import walk
 
 log = logging.getLogger(__name__)
 
@@ -567,6 +568,10 @@ def is_translated(
     seg = _segment(unit.head, target_lang)
     if not seg.get("target_text"):
         return False
+    if unit.kind == "table_latex" and not table_translation_preserves_structure(
+        unit.text, seg["target_text"]
+    ):
+        return False
     if (seg.get("lineage") or {}).get("input_hash") != _sha(unit.text):
         return False
     prompt = _build_unit_prompt(
@@ -619,6 +624,44 @@ def _cleaned(reply: str, original: str) -> str:
     return text
 
 
+_TABLE_HEADER = re.compile(
+    r"^\\begin\{tabular\}\s*(?:\[[^\]]*\]\s*)?\{(?:[^{}]|\{[^{}]*\})*\}"
+)
+_TABLE_END = r"\end{tabular}"
+_TABLE_MARKUP = r"\\(?:[A-Za-z@]+|[^\n])|[&{}$%^_]"
+_TABLE_FIXED_TOKENS = re.compile(
+    _TABLE_MARKUP + r"|[+−-]?\d+(?:[.,]\d+)*(?:[eE][+−-]?\d+)?"
+)
+_TABLE_MARKUP_RE = re.compile(_TABLE_MARKUP)
+
+
+def _table_signature(body: str) -> tuple[list[str], list[bool]]:
+    tokens = []
+    filled_cells = []
+    cell_start = 0
+    for match in _TABLE_FIXED_TOKENS.finditer(body):
+        token = match.group()
+        tokens.append(token)
+        if token in {r"\\", r"\tabularnewline", "&"}:
+            filled_cells.append(bool(_TABLE_MARKUP_RE.sub("", body[cell_start:match.start()]).strip()))
+            cell_start = match.end()
+    filled_cells.append(bool(_TABLE_MARKUP_RE.sub("", body[cell_start:]).strip()))
+    return tokens, filled_cells
+
+
+def table_translation_preserves_structure(original: str, translated: str) -> bool:
+    """Require the same layout and numeric tokens in the same cells."""
+    original, translated = original.strip(), translated.strip()
+    before, after = _TABLE_HEADER.match(original), _TABLE_HEADER.match(translated)
+    if not before or not after or before.group() != after.group():
+        return False
+    if not original.endswith(_TABLE_END) or not translated.endswith(_TABLE_END):
+        return False
+    return _table_signature(original[before.end():-len(_TABLE_END)]) == (
+        _table_signature(translated[after.end():-len(_TABLE_END)])
+    )
+
+
 def _rejection(
     original: str, translated: str, target_lang: str, kind: str = "paragraph"
 ) -> Optional[str]:
@@ -628,10 +671,8 @@ def _rejection(
     if _CJK.search(translated) and not _CJK.search(original):
         return "reply in another script"
     if kind == "table_latex":
-        if "\\begin{tabular}" in original and "\\begin{tabular}" not in translated:
-            return "missing LaTeX tabular"
-        if "\\end{tabular}" in original and "\\end{tabular}" not in translated:
-            return "missing LaTeX tabular end"
+        if not table_translation_preserves_structure(original, translated):
+            return "table structure or numeric values changed"
         if target_lang.strip().lower() in _CYRILLIC_TARGETS:
             stripped = re.sub(r"\\[A-Za-z]+(?:\{[^}]*\})?", " ", original)
             if len(_PROSE_WORD.findall(stripped)) >= 3 and not _CYRILLIC.search(translated):
@@ -930,15 +971,22 @@ def translation_completeness(doc: KnowledgeDocument, target_lang: str) -> Dict[s
     missing = total - translated_units
     pct = round(100.0 * translated_units / total, 2) if total else 100.0
     md = getattr(doc, "metadata", None) or {}
+    ocr_pages = set(md.get("ocr_missing_pages") or [])
+    for node in walk(doc):
+        if not getattr(node, "is_tombstoned", False) and (getattr(node, "metadata", None) or {}).get("needs_ocr"):
+            pg = _page(node)
+            if pg is not None:
+                ocr_pages.add(pg + 1)
     return {
         "total": total,
         "translated": translated_units,
         "missing": missing,
-        "coverage_pct": pct,
-        "complete": missing == 0,
-        "missing_pages": sorted(p for p in missing_by_page if p > 0),
+        "coverage_pct": pct if not ocr_pages else None,
+        "unit_coverage_pct": pct,
+        "complete": missing == 0 and not ocr_pages,
+        "missing_pages": sorted({p for p in missing_by_page if p > 0} | ocr_pages),
         "missing_by_page": {str(k): missing_by_page[k] for k in sorted(missing_by_page)},
-        "ocr_missing_pages": list(md.get("ocr_missing_pages") or []),
+        "ocr_missing_pages": sorted(ocr_pages),
         "models_used": sorted(models),
     }
 
@@ -956,7 +1004,10 @@ def assemble_book(doc: KnowledgeDocument, target_lang: str, output_path: str,
         "translated": audit["translated"],
         "missing": audit["missing"],
         "coverage_pct": audit["coverage_pct"],
+        "unit_coverage_pct": audit["unit_coverage_pct"],
+        "complete": audit["complete"],
         "missing_pages": audit["missing_pages"],
+        "ocr_missing_pages": audit["ocr_missing_pages"],
         "models_used": audit["models_used"],
     }
 

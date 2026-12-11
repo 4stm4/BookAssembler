@@ -533,7 +533,7 @@ def reconstruct_diagram(
     target_lang: str = "Russian",
     force: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Reconstruct a scanned diagram crop into structured JSON + Mermaid + TikZ."""
+    """Return a reconstruction, an explicit non-diagram result, or None on failure."""
     from src.agents.router import call_infer, pick
 
     host, model, kind = pick("vision")
@@ -575,9 +575,9 @@ def reconstruct_diagram(
     if not parsed:
         log.warning("Diagram reconstruction returned non-JSON reply: %r", reply[:200])
         return None
-    if parsed.get("not_a_diagram"):
+    if parsed.get("not_a_diagram") is True:
         log.info("Skipping non-diagram crop flagged by vision model")
-        return None
+        return {"not_a_diagram": True}
 
     normalized = normalize_diagram_model(parsed, caption=caption)
     if len(normalized["nodes"]) < 2 or len(normalized["edges"]) == 0:

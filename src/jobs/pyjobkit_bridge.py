@@ -64,19 +64,21 @@ class KAEGenericExecutor(Executor):
         str_id = str(job_id)
         doc_job_id = str(payload.get("job_id") or str_id)
         self.bridge._mark_active(str_id, self.kind, doc_job_id)
-
-        await self.bridge.publish_event({
-            "event": "job_started",
-            "job_id": doc_job_id,
-            "task_id": str_id,
-            "job_type": self.kind,
-            "payload": payload,
-            "progress": 0.0,
-            "status": "RUNNING",
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        })
+        self.bridge._subscribe_progress(str_id, self.kind, doc_job_id, payload)
 
         try:
+            if await ctx.is_cancelled():
+                return {"status": "cancelled"}
+            await self.bridge.publish_event({
+                "event": "job_started",
+                "job_id": doc_job_id,
+                "task_id": str_id,
+                "job_type": self.kind,
+                "payload": payload,
+                "progress": 0.0,
+                "status": "RUNNING",
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            })
             handler = self.bridge.get_handler(self.kind)
             if handler is not None:
                 result = await handler(str_id, payload, ctx)
@@ -86,6 +88,8 @@ class KAEGenericExecutor(Executor):
                 await ctx.set_progress(1.0, message="Job execution finished")
                 result = {"status": "SUCCESS", "job_id": str_id, "kind": self.kind, "payload": payload}
 
+            if await ctx.is_cancelled():
+                return result
             await self.bridge.publish_event({
                 "event": "job_completed",
                 "job_id": doc_job_id,
@@ -305,16 +309,18 @@ class PyJobKitBridge:
             retry_policy=retry_policy,
             tags=list(tags) if tags is not None else None,
         )
-        str_id = str(job_uuid)
-        doc_job_id = str(payload.get("job_id") or str_id)
+        return str(job_uuid)
 
+    def _subscribe_progress(
+        self, task_id: str, job_type: str, doc_job_id: str, payload: Dict[str, Any],
+    ) -> None:
         async def on_progress(event_payload: Dict[str, Any]) -> None:
             val = float(event_payload.get("value", 0.0))
             msg = str(event_payload.get("message") or "")
             await self.publish_event({
                 "event": "job_progress",
                 "job_id": doc_job_id,
-                "task_id": str_id,
+                "task_id": task_id,
                 "job_type": job_type,
                 "stage": msg or job_type,
                 "payload": payload,
@@ -324,18 +330,14 @@ class PyJobKitBridge:
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             })
 
-        self.event_bus.subscribe(f"job.{str_id}.progress", on_progress)
-        return str_id
+        self.event_bus.subscribe(f"job.{task_id}.progress", on_progress)
 
     async def cancel_job(self, task_id: str) -> bool:
         """Request cancellation of a queued or running PyJobKit job."""
-        await self.init()
-        try:
-            uid = UUID(task_id)
-        except ValueError:
+        if await self.get_job_info(task_id) is None:
             return False
-        res = await self.engine.cancel(uid)
-        return bool(res) if res is not None else True
+        await self.engine.cancel(UUID(task_id))
+        return True
 
     async def get_job_info(self, task_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve a JSON-safe snapshot of a PyJobKit job record."""
@@ -344,7 +346,10 @@ class PyJobKitBridge:
             uid = UUID(task_id)
         except ValueError:
             return None
-        rec = await self.engine.get(uid)
+        try:
+            rec = await self.engine.get(uid)
+        except KeyError:
+            return None
         if rec is None:
             return None
         if isinstance(rec, dict):
@@ -359,6 +364,25 @@ class PyJobKitBridge:
             if hasattr(rec, attr):
                 out[attr] = _json_safe(getattr(rec, attr))
         return out
+
+    async def pending_jobs(self, *kinds: str) -> List[Dict[str, Any]]:
+        """Read resumable SQLite jobs before the worker starts claiming them."""
+        if self._sql_engine is None:
+            return []
+        from pyjobkit.backends.sql.schema import JobTasks
+        from sqlalchemy import select
+
+        await self.init()
+        query = (
+            select(
+                JobTasks.c.id, JobTasks.c.kind, JobTasks.c.status,
+                JobTasks.c.payload, JobTasks.c.created_at,
+            )
+            .where(JobTasks.c.kind.in_(kinds), JobTasks.c.status.in_(("queued", "running")))
+            .order_by(JobTasks.c.created_at)
+        )
+        async with self._sql_engine.connect() as conn:
+            return [_json_safe(dict(row)) for row in (await conn.execute(query)).mappings()]
 
     async def queue_stats(self) -> Dict[str, Any]:
         """Return live PyJobKit engine, backend, worker, and queue metrics."""

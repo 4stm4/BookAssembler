@@ -85,14 +85,15 @@ def _parse_ocr(
         if body.lower().startswith("json"):
             body = body[4:]
 
-    rows: List[Any] = []
+    rows: Optional[List[Any]] = None
     if body.lstrip().startswith("["):
         try:
             parsed = json.loads(body)
-            rows = parsed if isinstance(parsed, list) else []
+            rows = parsed if isinstance(parsed, list) else None
         except ValueError:
-            rows = []
-    if not rows:
+            pass
+    if rows is None:
+        rows = []
         for raw in body.splitlines():
             raw = raw.strip().rstrip(",")
             if not raw:

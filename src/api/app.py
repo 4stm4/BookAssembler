@@ -23,10 +23,11 @@ import io
 import json
 import logging
 import os
+from tempfile import NamedTemporaryFile
 import threading
 import time
 from typing import Any, AsyncGenerator, BinaryIO, Dict, List, Optional, Union
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
 
@@ -229,6 +230,7 @@ def create_app() -> FastAPI:
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         _load_persisted_docs()
         await pyjobkit_bridge.init()
+        await _restore_pending_jobs()
         pyjobkit_bridge.start_worker()
         try:
             yield
@@ -1118,6 +1120,13 @@ def create_app() -> FastAPI:
     INTERRUPTED = "Обработка прервана перезапуском сервера; загрузите документ заново"
     interrupted_imports: set = set()
 
+    def _mark_import_interrupted(job_id: str) -> None:
+        job_manager.update_status(job_id, JobStatus.FAILED, error=INTERRUPTED)
+        interrupted_imports.add(job_id)
+        progress_store[job_id] = {
+            "step": 0, "total": 1, "stage": INTERRUPTED, "error": INTERRUPTED,
+        }
+
     def _settled_doc(job_id: str) -> KnowledgeDocument:
         """The job's document once its import is over; 409 while it is not.
 
@@ -1152,8 +1161,15 @@ def create_app() -> FastAPI:
         job = job_manager.get_job(job_id)
         if job:
             data["_created_at"] = job.created_at
-        with open(path, "w") as f:
-            json.dump(data, f)
+        with NamedTemporaryFile(mode="w", dir=_docs_dir, delete=False) as f:
+            tmp_path = f.name
+            try:
+                json.dump(data, f)
+                f.close()
+                os.replace(tmp_path, path)
+            finally:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
 
     def _load_persisted_docs() -> None:
         """Restore job *records* for every persisted document so /jobs listings
@@ -1176,15 +1192,68 @@ def create_app() -> FastAPI:
                     created_at=data.get("_created_at", ""),
                 )
                 if not analyzed:
-                    job_manager.update_status(job_id, JobStatus.FAILED, error=INTERRUPTED)
-                    interrupted_imports.add(job_id)
-                    progress_store[job_id] = {
-                        "step": 0, "total": 1, "stage": INTERRUPTED, "error": INTERRUPTED,
-                    }
+                    _mark_import_interrupted(job_id)
             except Exception:
                 logging.getLogger(__name__).exception(
                     "Failed to restore job record for '%s'; skipping", job_id
                 )
+
+    def _restore_import_job(payload: Dict[str, Any], created_at: str = "") -> JobRecord:
+        job_id = payload["job_id"]
+        job = job_manager.get_job(job_id)
+        if job is not None and job_id not in interrupted_imports:
+            return job
+        source_uri = payload.get("source_uri")
+        if not source_uri:  # Jobs queued before the source URI was included.
+            if "file_path" in payload:
+                source_uri = "upload://" + os.path.basename(payload["file_path"])
+            else:
+                source_uri = f"sep://{payload['provider_id']}/{payload['file_id'].lstrip('/')}"
+        interrupted_imports.discard(job_id)
+        progress_store[job_id] = {"step": 0, "total": 10, "stage": "В очереди pyjobkit..."}
+        return job_manager.restore_job(
+            job_id, source_uri, "RUNNING", created_at=payload.get("created_at") or created_at,
+        )
+
+    async def _restore_pending_jobs() -> None:
+        for task in await pyjobkit_bridge.pending_jobs("import_upload", "import_sep", "translate"):
+            payload = task["payload"]
+            if task["kind"] == "translate":
+                job_id = payload["job_id"]
+                if (
+                    task["status"] == "queued"
+                    and job_id not in translation_runs
+                    and job_manager.get_job(job_id) is not None
+                ):
+                    translation_runs[job_id] = threading.Event()
+                    translation_task_ids[job_id] = task["id"]
+            else:
+                job = _restore_import_job(payload, task["created_at"])
+                # Running imports have spent their one attempt. The previous
+                # process lost its work, even if its SQLite lease is still valid.
+                if task["status"] == "running" and job.status != JobStatus.COMPLETED:
+                    _mark_import_interrupted(job.job_id)
+
+    async def _queue_import(job: JobRecord, kind: str, **inputs: Any) -> None:
+        job_manager.update_status(job.job_id, JobStatus.RUNNING)
+        progress_store[job.job_id] = {"step": 0, "total": 10, "stage": "В очереди pyjobkit..."}
+        try:
+            await pyjobkit_bridge.submit_kae_job(
+                job_type=kind,
+                payload={
+                    "job_id": job.job_id,
+                    "source_uri": job.source_uri,
+                    "created_at": job.created_at,
+                    **inputs,
+                },
+                priority=80,
+                max_attempts=1,
+                timeout_s=7200,
+                tags=[f"doc:{job.job_id}", "import"],
+            )
+        except Exception as exc:
+            _fail_import(job.job_id, exc)
+            raise
 
     @app.post(
         "/api/v1/documents/upload",
@@ -1232,16 +1301,7 @@ def create_app() -> FastAPI:
             with open(saved_path, "wb") as f:
                 f.write(raw_bytes)
 
-            job_manager.update_status(job.job_id, JobStatus.RUNNING)
-            progress_store[job.job_id] = {"step": 0, "total": 10, "stage": "В очереди pyjobkit..."}
-            await pyjobkit_bridge.submit_kae_job(
-                job_type="import_upload",
-                payload={"job_id": job.job_id, "file_path": saved_path, "ext": ext},
-                priority=80,
-                max_attempts=1,
-                timeout_s=7200,
-                tags=[f"doc:{job.job_id}", "import"],
-            )
+            await _queue_import(job, "import_upload", file_path=saved_path, ext=ext)
 
             return DocumentUploadResponse(
                 job_id=job.job_id,
@@ -1529,6 +1589,10 @@ def create_app() -> FastAPI:
             for item in items
         ]
 
+    def _fail_import(job_id: str, error: Exception) -> None:
+        job_manager.update_status(job_id, JobStatus.FAILED, error=str(error))
+        progress_store[job_id] = {"step": 0, "total": 1, "stage": "error", "error": str(error)}
+
     async def _run_pipeline_background(
         job: Any,
         file_stream: BinaryIO,
@@ -1536,26 +1600,10 @@ def create_app() -> FastAPI:
     ) -> None:
         """Background task: parse file via adapter and run analyzer pipeline."""
         job_id = job.job_id
-        adapter = adapter_registry.get_adapter_for_extension(ext)
-        if not adapter:
-            try:
-                file_stream.close()
-            except Exception:
-                pass
-            doc = KnowledgeDocument(source_uri=job.source_uri)
-            container = ContainerUnit(title="Unsupported Format", level=1)
-            container.children.append(
-                ParagraphBlock(
-                    inlines=[TextLineInline(spans=[StyledTextSpan(text=f"No adapter for .{ext}")])],
-                )
-            )
-            doc.root_containers.append(container)
-            docs_store[job_id] = doc
-            progress_store[job_id] = {"step": 1, "total": 1, "stage": "done", "error": f"No adapter for .{ext}"}
-            job_manager.update_status(job_id, JobStatus.FAILED, error=f"No adapter for .{ext}")
-            return
-
         try:
+            adapter = adapter_registry.get_adapter_for_extension(ext)
+            if not adapter:
+                raise ValueError(f"No adapter for .{ext}")
             # RFC 0019 §3: hold new heavy work when the host is over 85% RAM
             # (parsing + pipeline + LLM can OOM a 3 GB box). Bounded wait, then
             # proceed rather than fail the job.
@@ -1564,13 +1612,6 @@ def create_app() -> FastAPI:
                     "step": 0, "total": 10, "stage": "Ожидание памяти...",
                 }
                 await ResourceGuard.wait_for_memory()
-
-            progress_store[job_id] = {"step": 0, "total": 10, "stage": "Чтение файла..."}
-            await pyjobkit_bridge.publish_event({
-                "event": "job_started", "job_id": job_id,
-                "job_type": "import", "progress": 0.0, "status": "RUNNING",
-                "stage": "Чтение файла...",
-            })
 
             progress_store[job_id] = {"step": 1, "total": 10, "stage": "Парсинг PDF..."}
             loop = asyncio.get_running_loop()
@@ -1625,10 +1666,6 @@ def create_app() -> FastAPI:
 
             job_manager.update_status(job_id, JobStatus.COMPLETED)
             progress_store[job_id] = {"step": 10, "total": 10, "stage": "done"}
-            await pyjobkit_bridge.publish_event({
-                "event": "job_completed", "job_id": job_id,
-                "job_type": "import", "progress": 1.0, "status": "COMPLETED",
-            })
         except Exception as parse_err:
             logging.getLogger(__name__).exception("Import failed for %s", job_id)
             doc = KnowledgeDocument(source_uri=job.source_uri)
@@ -1640,34 +1677,12 @@ def create_app() -> FastAPI:
             )
             doc.root_containers.append(container)
             docs_store[job_id] = doc
-            job_manager.update_status(job_id, JobStatus.FAILED, error=str(parse_err))
-            progress_store[job_id] = {"step": 0, "total": 1, "stage": "error", "error": str(parse_err)}
-            await pyjobkit_bridge.publish_event({
-                "event": "job_failed", "job_id": job_id,
-                "job_type": "import", "progress": 0.0, "status": "FAILED",
-                "error": str(parse_err),
-            })
+            raise
         finally:
             try:
                 file_stream.close()
             except Exception:
                 pass
-
-    async def _process_import_background(
-        job: Any,
-        provider_id: str,
-        file_id: str,
-        ext: str,
-    ) -> None:
-        """Background task: fetch file from SEP provider and process."""
-        job_id = job.job_id
-        try:
-            sep_provider = _resolve_sep_provider(provider_id)
-            file_stream = await sep_provider.get_file_stream(file_id)
-        except Exception as e:
-            job_manager.update_status(job_id, JobStatus.FAILED, error=str(e))
-            return
-        await _run_pipeline_background(job, file_stream, ext)
 
     @app.post(
         "/api/v1/sep/providers/{provider_id}/import",
@@ -1700,21 +1715,8 @@ def create_app() -> FastAPI:
             )
 
         ext = os.path.splitext(body.file_id)[1].lstrip(".")
-        job_manager.update_status(job.job_id, JobStatus.RUNNING)
-        progress_store[job.job_id] = {"step": 0, "total": 10, "stage": "В очереди pyjobkit..."}
-
-        await pyjobkit_bridge.submit_kae_job(
-            job_type="import_sep",
-            payload={
-                "job_id": job.job_id,
-                "provider_id": provider_id,
-                "file_id": body.file_id,
-                "ext": ext,
-            },
-            priority=80,
-            max_attempts=1,
-            timeout_s=7200,
-            tags=[f"doc:{job.job_id}", "import"],
+        await _queue_import(
+            job, "import_sep", provider_id=provider_id, file_id=body.file_id, ext=ext,
         )
 
         return SEPImportResponse(
@@ -2005,6 +2007,8 @@ def create_app() -> FastAPI:
                 status_code=503,
                 detail="Vision agent unavailable or could not parse diagram",
             )
+        if result.get("not_a_diagram"):
+            raise HTTPException(status_code=422, detail="The agent found no diagram in this region")
         kg = (graphs_store.get(job_id) or {}).get("kg")
         apply_diagram_reconstruction(node, result, kg=kg)
         _persist_doc(job_id, doc)
@@ -2034,15 +2038,8 @@ def create_app() -> FastAPI:
 
         doc = _settled_doc(job_id)
         diagrams = _collect_diagrams(doc)
-        if not diagrams:
-            return {"status": "completed", "total": 0, "reconstructed": 0}
-        _diag_keys = (
-            "diagram_model", "diagram_mermaid", "diagram_tikz",
-            "diagram_summary", "diagram_agent_model", "diagram_verified",
-        )
         kg = (graphs_store.get(job_id) or {}).get("kg")
-        reconstructed = 0
-        changed = False
+        reconstructed = failed = skipped = not_diagrams = 0
         total = len(diagrams)
         for idx, node in enumerate(diagrams, 1):
             if ctx is not None:
@@ -2055,10 +2052,7 @@ def create_app() -> FastAPI:
                 bw = float(bb.x1) - float(bb.x0)
                 bh = float(bb.y1) - float(bb.y0)
                 if bw < 0.12 or bh < 0.08 or (bw * bh) < 0.015:
-                    if getattr(node, "metadata", None):
-                        for k in _diag_keys:
-                            if node.metadata.pop(k, None) is not None:
-                                changed = True
+                    skipped += 1
                     continue
             try:
                 png = await _render_diagram_crop_png(job_id, doc, node)
@@ -2076,24 +2070,27 @@ def create_app() -> FastAPI:
                     target_lang=target_lang,
                     force=force,
                 )
-                if result:
+                if result is None:
+                    failed += 1
+                elif result.get("not_a_diagram"):
+                    not_diagrams += 1
+                else:
                     apply_diagram_reconstruction(node, result, kg=kg)
                     reconstructed += 1
-                    changed = True
-                elif getattr(node, "metadata", None):
-                    for k in _diag_keys:
-                        if node.metadata.pop(k, None) is not None:
-                            changed = True
             except Exception:
+                failed += 1
                 logging.getLogger(__name__).exception(
                     "Failed to reconstruct diagram %s for job %s", node.id, job_id
                 )
-        if changed:
+        if reconstructed:
             _persist_doc(job_id, doc)
         return {
             "status": "completed",
             "total": total,
             "reconstructed": reconstructed,
+            "failed": failed,
+            "skipped": skipped,
+            "not_diagrams": not_diagrams,
         }
 
     @app.post("/api/v1/jobs/{job_id}/diagrams/reconstruct-all")
@@ -2279,6 +2276,7 @@ def create_app() -> FastAPI:
 
     # Running whole-document translations: job id → the event that stops one.
     translation_runs: Dict[str, threading.Event] = {}
+    translation_workers: set[str] = set()
 
     class TranslateRequest(BaseModel):
         source_text: str
@@ -2424,38 +2422,59 @@ def create_app() -> FastAPI:
         if job_id in translation_runs:
             raise HTTPException(status_code=409, detail="Translation is already running")
 
-        from src.assembler.translator import (
-            collect_units, is_translated, translate_document, translation_targets,
-        )
-
-        targets = await asyncio.to_thread(translation_targets)
-        if not targets:
-            raise HTTPException(status_code=503, detail="No reachable translation agent")
-        units = collect_units(doc)
-        cached = sum(1 for u in units if is_translated(u, body.target_lang))
+        from src.assembler.translator import translation_completeness, translation_targets
 
         stop = threading.Event()
         translation_runs[job_id] = stop
-        progress_store[job_id] = {
-            "step": cached,
-            "total": len(units),
-            "stage": f"Перевод: {cached}/{len(units)}",
-        }
-        task_id = await pyjobkit_bridge.submit_kae_job(
-            job_type="translate",
-            payload={"job_id": job_id, "target_lang": body.target_lang},
-            priority=50,
-            max_attempts=1,
-            timeout_s=28800,
-            tags=[f"doc:{job_id}", "translate"],
-        )
-        translation_task_ids[job_id] = task_id
+        try:
+            targets = await asyncio.to_thread(translation_targets)
+            if stop.is_set():
+                raise HTTPException(status_code=409, detail="Translation start cancelled")
+            if not targets:
+                raise HTTPException(status_code=503, detail="No reachable translation agent")
+            audit = translation_completeness(doc, body.target_lang)
+            cached, total = audit["translated"], audit["total"]
+            progress_store[job_id] = {
+                "step": cached,
+                "total": total,
+                "stage": f"Перевод: {cached}/{total}",
+            }
+            task_id = await pyjobkit_bridge.submit_kae_job(
+                job_type="translate",
+                payload={"job_id": job_id, "target_lang": body.target_lang},
+                priority=50,
+                max_attempts=1,
+                timeout_s=28800,
+                tags=[f"doc:{job_id}", "translate"],
+            )
+        except (Exception, asyncio.CancelledError):
+            _clear_translation(job_id, stop)
+            raise
+        if translation_runs.get(job_id) is stop:
+            translation_task_ids[job_id] = task_id
+            if stop.is_set():
+                await _cancel_translation(job_id, stop, task_id)
         return {
-            "status": "started", "task_id": task_id, "total_units": len(units), "cached": cached,
+            "status": "started", "task_id": task_id, "total_units": total, "cached": cached,
             "total_pages": (doc.metadata or {}).get("page_count", 0),
             "agents": sorted({t.name for t in targets}),
             "agent": targets[0].host, "model": targets[0].model,
         }
+
+    def _clear_translation(job_id: str, stop: threading.Event) -> None:
+        if translation_runs.get(job_id) is stop:
+            translation_runs.pop(job_id)
+            translation_task_ids.pop(job_id, None)
+
+    async def _cancel_translation(job_id: str, stop: threading.Event, task_id: Optional[str]) -> bool:
+        stop.set()
+        if task_id is None:
+            return True  # The start request will observe stop before or after enqueue.
+        cancelled = await pyjobkit_bridge.cancel_job(task_id)
+        if task_id not in translation_workers and translation_runs.get(job_id) is stop:
+            _clear_translation(job_id, stop)
+            progress_store[job_id] = {**(progress_store.get(job_id) or {}), "stage": "stopped"}
+        return cancelled
 
     @app.post("/api/v1/jobs/{job_id}/translate/stop")
     async def translate_all_stop(job_id: str) -> Dict[str, Any]:
@@ -2464,10 +2483,8 @@ def create_app() -> FastAPI:
         stop = translation_runs.get(job_id)
         if stop is None:
             raise HTTPException(status_code=404, detail="No translation running")
-        stop.set()
         task_id = translation_task_ids.get(job_id)
-        if task_id:
-            await pyjobkit_bridge.cancel_job(task_id)
+        await _cancel_translation(job_id, stop, task_id)
         return {"status": "stopping", "task_id": task_id}
 
     @app.get("/api/v1/jobs/{job_id}/translate/audit")
@@ -2603,9 +2620,10 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/agents/config")
     async def get_agents_config() -> Dict[str, Any]:
-        from src.agents.router import _token_for_agent
+        from src.agents.router import _token_for_agent, agent_credential_bindings, agent_credential_id
 
         saved = _load_agents_config()
+        bindings = agent_credential_bindings()
         result = []
         for h in saved:
             kind = h.get("kind", "ollama")
@@ -2618,7 +2636,7 @@ def create_app() -> FastAPI:
                 "host": h["host"],
                 "kind": kind,
                 "roles": h.get("roles", []),
-                "api_key_env": h.get("api_key_env", ""),
+                "credential_id": agent_credential_id(h, bindings),
                 "models": models,
                 "active_model": active,
                 "available": available,
@@ -2633,10 +2651,24 @@ def create_app() -> FastAPI:
         active_model: str = ""
         kind: str = "ollama"
         roles: List[str] = Field(default_factory=list)
+        credential_id: Optional[str] = None
+        # Reject obsolete client input explicitly. Environment names belong to
+        # operator configuration, where they can be bound to a specific host.
         api_key_env: Optional[str] = None
+
+    def _validate_agent_credential(body: AgentCreateRequest) -> None:
+        from src.agents.router import agent_credential_bindings, agent_credential_id
+
+        if body.api_key_env is not None:
+            raise HTTPException(422, "Use a server-configured credential_id")
+        if body.credential_id and not agent_credential_id(
+            body.model_dump(), agent_credential_bindings()
+        ):
+            raise HTTPException(422, "Credential is not configured for this agent endpoint")
 
     @app.post("/api/v1/agents/config")
     async def add_agent(body: AgentCreateRequest) -> Dict[str, Any]:
+        _validate_agent_credential(body)
         agents = _load_agents_config()
         if any(a["host"] == body.host for a in agents):
             raise HTTPException(400, "Agent with this host already exists")
@@ -2647,14 +2679,15 @@ def create_app() -> FastAPI:
             "kind": body.kind,
             "roles": body.roles,
         }
-        if body.api_key_env:
-            entry["api_key_env"] = body.api_key_env
+        if body.credential_id:
+            entry["credential_id"] = body.credential_id
         agents.append(entry)
         _save_agents_config(agents)
         return {"status": "added", "name": body.name}
 
     @app.put("/api/v1/agents/config")
     async def update_agent(body: AgentCreateRequest) -> Dict[str, Any]:
+        _validate_agent_credential(body)
         agents = _load_agents_config()
         for a in agents:
             if a["host"] == body.host:
@@ -2662,11 +2695,9 @@ def create_app() -> FastAPI:
                 a["active_model"] = body.active_model
                 a["kind"] = body.kind
                 a["roles"] = body.roles
-                if body.api_key_env is not None:
-                    if body.api_key_env:
-                        a["api_key_env"] = body.api_key_env
-                    else:
-                        a.pop("api_key_env", None)
+                if body.credential_id is not None:
+                    a["credential_id"] = body.credential_id
+                    a.pop("api_key_env", None)
                 _save_agents_config(agents)
                 return {"status": "updated", "name": body.name}
         raise HTTPException(404, "Agent not found")
@@ -3065,38 +3096,28 @@ def create_app() -> FastAPI:
 
     # --- PyJobKit Executor Handlers & Queue Observability Endpoints ---
 
-    async def _pjk_handle_import_upload(
+    async def _pjk_handle_import(
         _task_id: str, payload: Dict[str, Any], ctx: Any,
     ) -> Dict[str, Any]:
-        job_id = str(payload["job_id"])
-        file_path = str(payload["file_path"])
-        ext = str(payload.get("ext") or "")
-        job = job_manager.get_job(job_id)
-        if job is None:
-            return {"status": "skipped", "reason": "job_not_found", "job_id": job_id}
-        await ctx.set_progress(0.05, message="Открытие файла...")
-        file_stream = open(file_path, "rb")
-        await _run_pipeline_background(job, file_stream, ext)
+        job = _restore_import_job(payload)
+        if job.status != JobStatus.COMPLETED:
+            try:
+                if "file_path" in payload:
+                    await ctx.set_progress(0.05, message="Открытие файла...")
+                    file_stream = open(payload["file_path"], "rb")
+                else:
+                    await ctx.set_progress(0.05, message="Загрузка из SEP...")
+                    provider = _resolve_sep_provider(payload["provider_id"])
+                    file_stream = await provider.get_file_stream(payload["file_id"])
+                await _run_pipeline_background(job, file_stream, str(payload.get("ext") or ""))
+            except Exception as exc:
+                _fail_import(job.job_id, exc)
+                raise
         await ctx.set_progress(1.0, message="done")
-        return {"status": job.status.value, "job_id": job_id}
-
-    async def _pjk_handle_import_sep(
-        _task_id: str, payload: Dict[str, Any], ctx: Any,
-    ) -> Dict[str, Any]:
-        job_id = str(payload["job_id"])
-        provider_id = str(payload["provider_id"])
-        file_id = str(payload["file_id"])
-        ext = str(payload.get("ext") or "")
-        job = job_manager.get_job(job_id)
-        if job is None:
-            return {"status": "skipped", "reason": "job_not_found", "job_id": job_id}
-        await ctx.set_progress(0.05, message="Загрузка из SEP...")
-        await _process_import_background(job, provider_id, file_id, ext)
-        await ctx.set_progress(1.0, message="done")
-        return {"status": job.status.value, "job_id": job_id}
+        return {"status": job.status.value, "job_id": job.job_id}
 
     async def _pjk_handle_translate(
-        _task_id: str, payload: Dict[str, Any], ctx: Any,
+        task_id: str, payload: Dict[str, Any], ctx: Any,
     ) -> Dict[str, Any]:
         from src.assembler.translator import (
             translate_document, translation_completeness, translation_targets,
@@ -3104,18 +3125,18 @@ def create_app() -> FastAPI:
 
         job_id = str(payload["job_id"])
         target_lang = str(payload.get("target_lang") or "Russian")
-        doc = _settled_doc(job_id)
+        if translation_task_ids.get(job_id, task_id) != task_id:
+            raise RuntimeError("Translation is already running for this document")
         stop = translation_runs.setdefault(job_id, threading.Event())
+        translation_task_ids[job_id] = task_id
+        try:
+            doc = _settled_doc(job_id)
+        except HTTPException:
+            _clear_translation(job_id, stop)
+            raise
         doc_lock = threading.Lock()
         loop = asyncio.get_running_loop()
         saved_at = [time.monotonic()]
-
-        def _publish(event: Dict[str, Any]) -> None:
-            coro = pyjobkit_bridge.publish_event(event)
-            try:
-                asyncio.run_coroutine_threadsafe(coro, loop)
-            except RuntimeError:
-                coro.close()
 
         def _save() -> None:
             with doc_lock:
@@ -3144,7 +3165,7 @@ def create_app() -> FastAPI:
                     return
                 await asyncio.sleep(1.0)
 
-        def _run_sync() -> Dict[str, Any]:
+        def _run_sync() -> tuple[Dict[str, Any], Dict[str, Any]]:
             current = translation_targets()
             if not current:
                 current = translation_targets(include_fallback=True)
@@ -3175,8 +3196,8 @@ def create_app() -> FastAPI:
                     )
             _save()
             completeness = translation_completeness(doc, target_lang)
-            finished = not stats.left and not stop.is_set()
-            if finished and completeness["missing"] > 0:
+            finished = not stop.is_set()
+            if finished and not completeness["complete"]:
                 pages_preview = ", ".join(map(str, completeness["missing_pages"][:5]))
                 stage = (
                     f"Перевод завершён не полностью: {completeness['translated']}/{completeness['total']}"
@@ -3184,20 +3205,12 @@ def create_app() -> FastAPI:
                 )
             else:
                 stage = "done" if finished else "stopped"
-            progress_store[job_id] = {
+            progress = {
                 "step": stats.processed,
                 "total": stats.total,
                 "stage": stage,
                 "completeness": completeness,
             }
-            _publish({
-                "event": "job_completed" if finished else "job_progress",
-                "job_id": job_id, "job_type": "translate",
-                "status": "COMPLETED" if finished else "STOPPED",
-                "progress": stats.processed / stats.total if stats.total else 1.0,
-                "stats": stats.as_dict(),
-                "completeness": completeness,
-            })
             audit_logger.log("TRANSLATION_REQUESTED", "api", {
                 "job_id": job_id, "target_lang": target_lang, **stats.as_dict(),
                 "coverage_pct": completeness["coverage_pct"],
@@ -3206,15 +3219,40 @@ def create_app() -> FastAPI:
                 "status": "completed" if finished else "stopped",
                 **stats.as_dict(),
                 "completeness": completeness,
-            }
+            }, progress
 
+        def release() -> None:
+            translation_workers.discard(task_id)
+            _clear_translation(job_id, stop)
+
+        def release_after_cancellation(finished: asyncio.Task) -> None:
+            release()
+            if not finished.cancelled():
+                if (error := finished.exception()) is not None:
+                    logging.getLogger(__name__).error("Stopping translation failed: %s", error)
+                else:
+                    _, progress = finished.result()
+                    progress_store[job_id] = {**progress, "stage": "stopped"}
+
+        translation_workers.add(task_id)
         cancel_watcher = asyncio.create_task(_watch_cancel())
+        worker = asyncio.create_task(asyncio.to_thread(_run_sync))
         try:
-            return await asyncio.to_thread(_run_sync)
+            result, progress = await asyncio.shield(worker)
+            release()
+            progress_store[job_id] = progress
+            return result
+        except asyncio.CancelledError:
+            stop.set()
+            # The worker thread still owns the document until it has saved the
+            # units in flight. Its completion callback releases the reservation.
+            worker.add_done_callback(release_after_cancellation)
+            raise
         except Exception as e:
             logging.getLogger(__name__).exception("Translation job failed for %s", job_id)
-            _save()
+            release()
             progress_store[job_id] = {"step": 0, "total": 1, "stage": "error", "error": str(e)}
+            _save()
             raise
         finally:
             cancel_watcher.cancel()
@@ -3222,8 +3260,6 @@ def create_app() -> FastAPI:
                 await cancel_watcher
             except BaseException:
                 pass
-            translation_runs.pop(job_id, None)
-            translation_task_ids.pop(job_id, None)
 
     async def _pjk_handle_reconstruct_diagrams(
         _task_id: str, payload: Dict[str, Any], ctx: Any,
@@ -3244,8 +3280,8 @@ def create_app() -> FastAPI:
             ctx=ctx,
         )
 
-    pyjobkit_bridge.register_handler("import_upload", _pjk_handle_import_upload)
-    pyjobkit_bridge.register_handler("import_sep", _pjk_handle_import_sep)
+    pyjobkit_bridge.register_handler("import_upload", _pjk_handle_import)
+    pyjobkit_bridge.register_handler("import_sep", _pjk_handle_import)
     pyjobkit_bridge.register_handler("translate", _pjk_handle_translate)
     pyjobkit_bridge.register_handler("reconstruct_diagrams", _pjk_handle_reconstruct_diagrams)
     pyjobkit_bridge.register_handler("assemble", _pjk_handle_assemble)
@@ -3266,11 +3302,18 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/pyjobkit/jobs/{task_id}/cancel")
     async def cancel_pyjobkit_job(task_id: str) -> Dict[str, Any]:
         """Cancel a queued or running PyJobKit task."""
-        ok = await pyjobkit_bridge.cancel_job(task_id)
+        try:
+            task_id = str(UUID(task_id))
+        except ValueError:
+            raise HTTPException(status_code=404, detail="PyJobKit task not found") from None
         for doc_id, tid in list(translation_task_ids.items()):
             if tid == task_id and doc_id in translation_runs:
-                translation_runs[doc_id].set()
-        return {"status": "cancel_requested" if ok else "not_found", "task_id": task_id}
+                await _cancel_translation(doc_id, translation_runs[doc_id], task_id)
+                break
+        else:
+            if not await pyjobkit_bridge.cancel_job(task_id):
+                raise HTTPException(status_code=404, detail="PyJobKit task not found")
+        return {"status": "cancel_requested", "task_id": task_id}
 
     # --- PyJobKit Reactive SSE and WebSocket Endpoints ---
 

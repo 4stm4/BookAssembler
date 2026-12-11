@@ -117,6 +117,15 @@ class TestDegradation:
         wired.OCRAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())
         assert c.children[0].metadata["needs_ocr"] is True
         assert not c.children[0].is_tombstoned
+        assert doc.metadata["ocr_missing_pages"] == [1]
+
+    def test_empty_structured_reply_is_not_reported_as_recovered(self, wired, monkeypatch):
+        monkeypatch.setattr(wired.OCRAnalyzer, "_ocr_page", lambda *_: "[]")
+        doc, c = _doc([_placeholder(3)])
+        wired.OCRAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())
+        assert len(c.children) == 1
+        assert not c.children[0].is_tombstoned
+        assert doc.metadata["ocr_missing_pages"] == [4]
 
     def test_empty_reply_leaves_the_page_alone(self, wired, monkeypatch):
         monkeypatch.setattr(wired.OCRAnalyzer, "_ocr_page",

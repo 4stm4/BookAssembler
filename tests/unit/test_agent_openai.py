@@ -35,6 +35,47 @@ def _write_agents(tmp_path: Path, entries: list[dict]) -> str:
     return str(p)
 
 
+@pytest.fixture
+def gateway_binding(monkeypatch):
+    monkeypatch.setenv("KAE_AGENT_CREDENTIALS", json.dumps({
+        "test-gateway": {
+            "host": "https://gateway.example",
+            "api_key_env": "TEST_AGENT_API_KEY",
+        },
+    }))
+
+
+def test_agent_credential_is_limited_to_the_bound_endpoint(gateway_binding, monkeypatch):
+    monkeypatch.setenv("TEST_AGENT_API_KEY", "test-key")
+    agent = {
+        "kind": "openai", "host": "https://gateway.example/", "credential_id": "test-gateway",
+    }
+    assert router._token_for_agent(agent) == "test-key"
+    assert router._token_for_agent({**agent, "host": "https://other.example"}) is None
+    assert router._token_for_agent({**agent, "credential_id": "unknown"}) is None
+
+
+def test_agent_config_requires_an_operator_binding(gateway_binding, monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from src.api.app import create_app
+
+    monkeypatch.setenv("KAE_DATA_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("KAE_SSD_PATH", str(tmp_path))
+    monkeypatch.setenv("KAE_PYJOBKIT_BACKEND", "memory")
+    monkeypatch.setattr(router, "_probe_openai", lambda *_: (True, ["mock"]))
+    _write_agents(tmp_path, [])
+    with TestClient(create_app()) as client:
+        endpoint = "/api/v1/agents/config"
+        agent = {"name": "Test", "kind": "openai", "host": "https://gateway.example"}
+        assert client.post(endpoint, json={**agent, "api_key_env": "TEST_AGENT_API_KEY"}).status_code == 422
+        binding = {**agent, "credential_id": "test-gateway"}
+        assert client.post(endpoint, json={**binding, "host": "https://other.example"}).status_code == 422
+        assert client.post(endpoint, json=binding).status_code == 200
+        [saved] = client.get(endpoint).json()["agents"]
+        assert saved["credential_id"] == "test-gateway"
+        assert "api_key_env" not in saved
+
+
 def test_probe_openai_sends_bearer_and_lists_models(monkeypatch):
     seen = {}
 
@@ -52,7 +93,7 @@ def test_probe_openai_sends_bearer_and_lists_models(monkeypatch):
 
 
 @pytest.mark.parametrize("role", ["ocr", "vision", "table", "formula", "translate", "refine"])
-def test_pick_routes_openai_agent_for_all_roles(monkeypatch, tmp_path, role):
+def test_pick_routes_openai_agent_for_all_roles(monkeypatch, tmp_path, role, gateway_binding):
     entries = [{
         "name": "Test gateway",
         "host": "https://gateway.example",
@@ -76,7 +117,7 @@ def test_pick_routes_openai_agent_for_all_roles(monkeypatch, tmp_path, role):
     assert seen["token"] == "test-key"
 
 
-def test_call_infer_openai_multimodal_ocr_and_jpeg_mime(monkeypatch, tmp_path):
+def test_call_infer_openai_multimodal_ocr_and_jpeg_mime(monkeypatch, tmp_path, gateway_binding):
     entries = [{
         "name": "Test gateway",
         "host": "https://gateway.example",

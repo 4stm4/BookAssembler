@@ -48,24 +48,65 @@ def _probe_ollama(host: str) -> Tuple[bool, List[str]]:
         return False, []
 
 
+def agent_credential_bindings() -> Dict[str, Dict[str, str]]:
+    """Load the operator's OpenAI credential IDs, endpoints and environment names."""
+    try:
+        bindings = json.loads(os.environ.get("KAE_AGENT_CREDENTIALS", "{}"))
+    except ValueError:
+        log.error("KAE_AGENT_CREDENTIALS must contain a JSON object")
+        return {}
+    if not isinstance(bindings, dict):
+        return {}
+    return {
+        name: {"host": entry["host"].rstrip("/"), "api_key_env": entry["api_key_env"]}
+        for name, entry in bindings.items()
+        if isinstance(entry, dict)
+        and isinstance(entry.get("host"), str)
+        and entry["host"]
+        and isinstance(entry.get("api_key_env"), str)
+        and entry["api_key_env"]
+    }
+
+
+def agent_credential_id(agent: dict, bindings: Dict[str, Dict[str, str]]) -> str:
+    if agent.get("kind") != "openai":
+        return ""
+    host = agent.get("host", "").rstrip("/")
+    credential_id = agent.get("credential_id")
+    if credential_id is not None:
+        return credential_id if bindings.get(credential_id, {}).get("host") == host else ""
+    # Older configs can keep their environment name when an operator has bound
+    # that same name to the same endpoint through the server configuration.
+    legacy = agent.get("api_key_env")
+    return next(
+        (
+            name for name, binding in bindings.items()
+            if binding["host"] == host and binding["api_key_env"] == legacy
+        ),
+        "",
+    )
+
+
 def _token_for_agent(agent: dict) -> Optional[str]:
-    """Resolve Bearer token from inline `token` or `api_key_env` env var."""
+    """Resolve a configured token or an operator-approved endpoint binding."""
     token = agent.get("token")
     if token:
         return str(token)
-    api_key_env = str(agent.get("api_key_env") or "").strip()
-    if api_key_env:
-        return os.environ.get(api_key_env) or None
+    bindings = agent_credential_bindings()
+    credential_id = agent_credential_id(agent, bindings)
+    if credential_id:
+        return os.environ.get(bindings[credential_id]["api_key_env"]) or None
     return None
 
 
 def _probe_openai(host: str, token: Optional[str] = None) -> Tuple[bool, List[str]]:
     """Probe an OpenAI-compatible endpoint via GET /v1/models."""
     try:
-        headers = {"Accept": "application/json"}
+        req = urllib.request.Request(
+            f"{host.rstrip('/')}/v1/models", headers={"Accept": "application/json"}
+        )
         if token:
-            headers["Authorization"] = f"Bearer {token}"
-        req = urllib.request.Request(f"{host.rstrip('/')}/v1/models", headers=headers)
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
         with urllib.request.urlopen(req, timeout=5) as r:
             data = json.loads(r.read())
         values = data.get("data", data.get("models", []))
@@ -252,7 +293,7 @@ def pick(role: str) -> Tuple[Optional[str], Optional[str], str]:
 
 
 def _token_for_host(host: Optional[str]) -> Optional[str]:
-    """Look up Bearer token for a host from agents.json (token or api_key_env)."""
+    """Look up the configured Bearer token for this endpoint."""
     if not host:
         return None
     target = host.rstrip("/")
@@ -330,8 +371,6 @@ def _call_openai(
         bodies.append({k: v for k, v in payload.items() if k != "reasoning_effort"})
     headers: dict = {"Content-Type": "application/json"}
     token = _token_for_host(host)
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     url = f"{host.rstrip('/')}/v1/chat/completions"
     req_timeout = timeout or INFER_TIMEOUT
     req_attempts = attempts or INFER_ATTEMPTS
@@ -341,6 +380,8 @@ def _call_openai(
         for attempt in range(req_attempts):
             try:
                 req = urllib.request.Request(url, data=encoded, headers=headers)
+                if token:
+                    req.add_unredirected_header("Authorization", f"Bearer {token}")
                 with urllib.request.urlopen(req, timeout=req_timeout) as r:
                     return _extract_openai_text(json.loads(r.read()))
             except urllib.error.HTTPError as exc:

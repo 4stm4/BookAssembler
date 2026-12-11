@@ -48,6 +48,46 @@ def _sample_raw_model():
     }
 
 
+@pytest.mark.parametrize("reply,expected", [(None, "failed"), ({"not_a_diagram": True}, "not_diagrams")])
+def test_bulk_reconstruction_keeps_saved_model_on_unsuccessful_retry(tmp_path, monkeypatch, reply, expected):
+    import pymupdf
+    from fastapi.testclient import TestClient
+    from src.api.app import create_app
+
+    monkeypatch.setenv("KAE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("KAE_SSD_PATH", str(tmp_path / "uploads"))
+    monkeypatch.setenv("KAE_PYJOBKIT_BACKEND", "memory")
+    upload_dir = tmp_path / "uploads" / "diagram-job"
+    upload_dir.mkdir(parents=True)
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        pdf.save(upload_dir / "diagram.pdf")
+
+    diagram = {
+        "id": "diagram",
+        "type": "DiagramBlock",
+        "page_index": 0,
+        "bbox": [0.1, 0.1, 0.9, 0.9],
+        "metadata": {"diagram_model": normalize_diagram_model(_sample_raw_model())},
+    }
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "diagram-job.json").write_text(json.dumps({
+        "_source_uri": "upload://diagram.pdf",
+        "containers": [{"id": "root", "type": "ContainerUnit", "children": [diagram]}],
+    }))
+    monkeypatch.setattr(
+        "src.assembler.diagram_reconstructor.reconstruct_diagram", lambda *_args, **_kwargs: reply,
+    )
+    with TestClient(create_app()) as client:
+        response = client.post("/api/v1/jobs/diagram-job/diagrams/reconstruct-all", json={"force": True})
+        assert response.status_code == 200
+        assert response.json()[expected] == 1
+        assert response.json()["reconstructed"] == 0
+        [restored] = client.get("/api/v1/jobs/diagram-job/result").json()["containers"][0]["children"]
+        assert restored["metadata"]["diagram_model"] == diagram["metadata"]["diagram_model"]
+
+
 def test_normalize_diagram_model_sanitizes_ids_edges_and_signals():
     model = normalize_diagram_model(_sample_raw_model(), caption="Fallback")
     assert model["title"] == "Логическая схема Intel 3212"

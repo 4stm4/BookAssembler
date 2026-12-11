@@ -19,6 +19,7 @@ from src.krm.models import (
     NormalizedRect,
     ParagraphBlock,
     StyledTextSpan,
+    TableBlock,
     TextLineInline,
     TocEntryBlock,
     VisualLayout,
@@ -223,6 +224,46 @@ class TestRejection:
 
     def test_quotes_and_a_label_around_the_reply_are_dropped(self):
         assert T._cleaned('Перевод: "Указатель стека."', "The stack pointer.") == "Указатель стека."
+
+
+@pytest.mark.parametrize("old,new", [
+    ("3.5", "4.5"),
+    (r"\\ Напряжение & 3.5", ""),
+    ("Напряжение", ""),
+    ("{lr}", "{ll}"),
+])
+def test_table_translation_must_preserve_contents_and_layout(old, new):
+    original = r"\begin{tabular}{lr} Delay & -10 \\ Voltage & 3.5 \end{tabular}"
+    valid = r"\begin{tabular}{lr} Задержка & -10 \\ Напряжение & 3.5 \end{tabular}"
+    assert T._rejection(original, valid, RU, kind="table_latex") is None
+    assert T._rejection(original, valid.replace(old, new), RU, kind="table_latex")
+
+
+def test_invalid_saved_table_translation_falls_back_to_source():
+    from src.assembler.latex_builder import _render_translated_table
+
+    original = r"\begin{tabular}{lr} Delay & 10 \\ Voltage & 3 \end{tabular}"
+    table = TableBlock(metadata={"latex": original})
+    [unit] = T.collect_units(book(table))
+    invalid = r"\begin{tabular}{lr} Задержка & 20 \end{tabular}"
+    T._record_unit(unit, invalid, RU, T._build_unit_prompt(unit, RU), EDGE)
+    assert not T.is_translated(unit, RU)
+    assert original in _render_translated_table(table, RU)
+
+
+def test_assembly_and_audit_report_unrecognized_pages(monkeypatch):
+    legacy = para("", page=2)
+    legacy.metadata = {"needs_ocr": True}
+    doc = book(legacy)
+    doc.metadata = {"ocr_missing_pages": [2]}
+    audit = T.translation_completeness(doc, RU)
+    assert audit["coverage_pct"] is None
+    assert audit["complete"] is False
+    assert audit["missing_pages"] == [2, 3]
+    monkeypatch.setattr(T, "_generate_pdf", lambda *args, **kwargs: None)
+    result = T.assemble_book(doc, RU, "unused.pdf", "job")
+    assert result["complete"] is False
+    assert result["ocr_missing_pages"] == [2, 3]
 
 
 class TestTargets:
