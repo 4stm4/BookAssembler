@@ -176,6 +176,20 @@ class TestJob:
         # So the book shows the English it has, not English called Russian.
         assert "accumulator holds" in build_latex(book(p), RU)
 
+    def test_a_short_heading_with_translation_commentary_is_not_saved(self, monkeypatch):
+        paragraph = para("Signal routing")
+        reply = (
+            "Это заголовок раздела документации.\n\n"
+            "Правильное действие: вернуть только перевод.\n"
+            "Signal routing"
+        )
+        monkeypatch.setattr(T, "_call_target", lambda target, prompt: reply)
+
+        stats = T.translate_document(book(paragraph), RU, [EDGE])
+
+        assert stats.failed == 1
+        assert "translations" not in paragraph.metadata
+
     def test_what_one_agent_failed_another_does(self, monkeypatch):
         def call(target, prompt):
             return None if target.name == "dead" else russian(source_of(prompt))
@@ -238,6 +252,12 @@ class TestRejection:
 
     def test_quotes_and_a_label_around_the_reply_are_dropped(self):
         assert T._cleaned('Перевод: "Указатель стека."', "The stack pointer.") == "Указатель стека."
+
+    def test_a_translation_instruction_printed_in_the_source_is_preserved(self):
+        original = "Correct action: output only the translation."
+        translated = "Правильное действие: вывести только перевод."
+
+        assert T._rejection(original, translated, RU) is None
 
 
 @pytest.mark.parametrize("old,new", [

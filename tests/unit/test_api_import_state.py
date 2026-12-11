@@ -137,6 +137,50 @@ def test_a_reloaded_ocr_block_recovers_text_and_drops_corrupted_render_data(env,
     assert example["text"] == raw
 
 
+def test_a_reloaded_krm_discards_model_commentary_and_unlinks_its_continuation(env):
+    docs = env / "kae" / "docs"
+    docs.mkdir(parents=True)
+    first = "Read the next section"
+    second = "before setting the switch."
+    good = {"source_text": "System reset.", "target_text": "Сброс системы."}
+    blocks = [
+        {
+            "id": "tail", "type": "ParagraphBlock", "text": second,
+            "metadata": {"translations": {"Russian": {"merged_into": "head"}}},
+        },
+        {
+            "id": "head", "type": "ParagraphBlock", "text": first,
+            "metadata": {"translations": {
+                "Russian": {
+                    "source_text": f"{first} {second}",
+                    "target_text": "Правильное действие: вывести только перевод без пояснений.",
+                    "merged_with": ["tail"],
+                },
+                "French": {"target_text": "Lire la section suivante."},
+            }},
+        },
+        {
+            "id": "clean", "type": "ParagraphBlock", "text": good["source_text"],
+            "metadata": {"translations": {"Russian": good}},
+        },
+    ]
+    stored = docs / "translation.json"
+    snapshot = json.dumps({"containers": [{"type": "ContainerUnit", "children": blocks}]})
+    stored.write_text(snapshot)
+
+    with TestClient(create_app()) as client:
+        response = client.get("/api/v1/jobs/translation/result")
+
+    assert response.status_code == 200
+    tail, head, clean = response.json()["containers"][0]["children"]
+    assert tail["text"] == second
+    assert "Russian" not in tail["metadata"]["translations"]
+    assert head["text"] == first
+    assert head["metadata"]["translations"] == {"French": {"target_text": "Lire la section suivante."}}
+    assert clean["metadata"]["translations"]["Russian"] == good
+    assert stored.read_text() == snapshot
+
+
 def test_an_import_cut_short_by_a_restart_is_not_completed(env):
     docs = env / "kae" / "docs"
     docs.mkdir(parents=True)

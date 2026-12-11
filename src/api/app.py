@@ -1173,6 +1173,9 @@ def create_app() -> FastAPI:
             except TypeError:
                 pass
 
+        from src.assembler.translator import discard_translation_commentary
+
+        discard_translation_commentary(doc)
         return doc
 
     _docs_dir = os.path.join(os.environ.get("KAE_DATA_DIR", ".kae"), "docs")

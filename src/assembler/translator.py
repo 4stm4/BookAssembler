@@ -616,6 +616,43 @@ _SELF_CORRECT = re.compile(
     re.I | re.S,
 )
 
+_TRANSLATION_COMMENTARY = re.compile(
+    r"^[ \t]*(?:"
+    r"правильное действие\s*:\s*(?:вывести|вернуть)\s+только перевод"
+    r"|(?:the )?correct action\s*:\s*(?:output|return)\s+only the translation"
+    r")\b",
+    re.I | re.M,
+)
+
+
+def _has_translation_commentary(original: str, translated: str) -> bool:
+    return (
+        _TRANSLATION_COMMENTARY.search(translated) is not None
+        and _TRANSLATION_COMMENTARY.search(original) is None
+    )
+
+
+def discard_translation_commentary(doc: KnowledgeDocument) -> None:
+    """Discard saved model instructions and unlink the continuations they covered."""
+    rejected = set()
+    continuations = []
+    for node in walk(doc):
+        translations = (getattr(node, "metadata", None) or {}).get("translations")
+        if not isinstance(translations, dict):
+            continue
+        for lang, segment in list(translations.items()):
+            if not isinstance(segment, dict):
+                continue
+            head = segment.get("merged_into")
+            if head:
+                continuations.append((translations, lang, head))
+            elif _has_translation_commentary(segment.get("source_text") or "", segment.get("target_text") or ""):
+                del translations[lang]
+                rejected.add((node.id, lang))
+    for translations, lang, head in continuations:
+        if (head, lang) in rejected:
+            del translations[lang]
+
 
 def _cleaned(reply: str, original: str) -> str:
     text = (reply or "").strip()
@@ -677,6 +714,8 @@ def _rejection(
     """Why the reply is not a translation of `original`, or None."""
     if not translated:
         return "empty reply"
+    if _has_translation_commentary(original, translated):
+        return "reply contains translation commentary"
     if _CJK.search(translated) and not _CJK.search(original):
         return "reply in another script"
     if kind == "table_latex":
