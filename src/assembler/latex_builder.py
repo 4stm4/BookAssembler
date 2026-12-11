@@ -17,6 +17,7 @@ import re
 import statistics
 import subprocess
 from contextvars import ContextVar
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.security.manager import Capability, get_security_manager
@@ -59,6 +60,8 @@ _PREAMBLE = r"""\documentclass[11pt]{book}
 \usepackage{amsmath}
 \usepackage{amsthm}
 \usepackage{graphicx}
+% Recognized tables can contain \degree, including inside math mode.
+\providecommand{\degree}{\ensuremath{{}^{\circ}}}
 % A box of no height or no width has no size to scale from: an underscore
 % OCR read on its own ("\_") stands wholly under the baseline, height 0pt,
 % and \resizebox{w}{\height}{\_} stopped the whole build with graphics'
@@ -4799,22 +4802,43 @@ def compile_xelatex(
     get_security_manager().enforce(Capability.EXECUTE_LATEX_SANDBOX)
 
     base = os.path.splitext(os.path.basename(tex_path))[0]
+    input_path = os.path.abspath(os.path.join(work_dir, tex_path))
     env = {
         **os.environ,
         "SOURCE_DATE_EPOCH": str(source_date_epoch),
         "FORCE_SOURCE_DATE": "1",
+        # Keep the original working directory in TeX's resource search path.
+        "TEXINPUTS": os.pathsep.join((os.path.abspath(work_dir), os.environ.get("TEXINPUTS", ""))),
     }
-    for _ in range(2):
-        proc = subprocess.run(
-            ["xelatex", "-interaction=nonstopmode", "-halt-on-error", tex_path],
-            cwd=work_dir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=1800,
-            env=env,
-        )
     pdf_path = os.path.join(work_dir, f"{base}.pdf")
-    if not os.path.exists(pdf_path):
-        tail = proc.stdout.decode("utf-8", "replace")[-2000:] if proc.stdout else ""
-        raise RuntimeError(f"XeLaTeX did not produce a PDF. Log tail:\n{tail}")
+    # A failed pass can write an incomplete PDF. Use a fresh output directory
+    # for both passes, and replace the published PDF only after they succeed.
+    with TemporaryDirectory(prefix=".xelatex-", dir=os.path.abspath(work_dir)) as staging:
+        staged_pdf = os.path.join(staging, f"{base}.pdf")
+        staged_log = os.path.join(staging, f"{base}.log")
+        try:
+            for pass_number in (1, 2):
+                # A relative output name keeps the random staging path out of
+                # the PDF trailer ID.
+                proc = subprocess.run(
+                    ["xelatex", "-interaction=nonstopmode", "-halt-on-error", input_path],
+                    cwd=staging,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=1800,
+                    env=env,
+                )
+                if proc.returncode != 0:
+                    tail = (proc.stdout or b"").decode("utf-8", "replace")[-2000:]
+                    raise RuntimeError(
+                        f"XeLaTeX pass {pass_number} failed (exit code {proc.returncode}). "
+                        f"Log tail:\n{tail}"
+                    )
+            if not os.path.isfile(staged_pdf) or os.path.getsize(staged_pdf) == 0:
+                tail = (proc.stdout or b"").decode("utf-8", "replace")[-2000:]
+                raise RuntimeError(f"XeLaTeX did not produce a PDF. Log tail:\n{tail}")
+        finally:
+            if os.path.isfile(staged_log):
+                os.replace(staged_log, os.path.join(work_dir, f"{base}.log"))
+        os.replace(staged_pdf, pdf_path)
     return pdf_path
