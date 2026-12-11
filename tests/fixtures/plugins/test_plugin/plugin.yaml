@@ -12,8 +12,8 @@ permissions:
   max_memory_mb: 512
   timeout_seconds: 300
 entry_points:
-  analyzer:
-    - class: "test_plugin.analyzer.TestAnalyzer"
+  analyzers:
+    - class: "kae_pipeline_test_plugin.TestAnalyzer"
       target_recipe: "default"
 signature: ""
-pubkey_id: ""
+pubkey_id: "test-key"

@@ -9,7 +9,12 @@ applied (RFC 0010 §6.3).
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Set, Tuple
 
-from src.analyzers.base import KGPermission, KRMPermission, RGPermission
+from src.analyzers.base import (
+    KGPermission,
+    KRMPermission,
+    RGPermission,
+    SecurityViolationError,
+)
 from src.analyzers.pipeline import GuardedKnowledgeGraph, GuardedReadingGraph
 from src.errors import ErrorCategory, KAEError
 from src.graph.knowledge_graph import EntityType, KGEntityNode, KnowledgeGraph, RelationType
@@ -161,9 +166,14 @@ def _build(mutation: Mutation, doc: KnowledgeDocument) -> Any:
             f"Malformed payload for op {mutation.op!r}: {exc}"
         ) from exc
 
-    for node in walk_krm(doc):
-        if getattr(node, "id", None) == node_id:
-            return node
+    try:
+        for node in walk_krm(doc):
+            if getattr(node, "id", None) == node_id:
+                return node
+    except SecurityViolationError as exc:
+        raise MutationRejectedError(
+            f"op 'tombstone_krm_node' cannot locate node without KRM READ permission: {exc}"
+        ) from exc
     raise MutationRejectedError(
         f"op 'tombstone_krm_node' targets unknown node {node_id!r}"
     )

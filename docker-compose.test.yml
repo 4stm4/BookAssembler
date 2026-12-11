@@ -1,0 +1,25 @@
+# Standalone test project: do not combine with docker-compose.yml, whose `kae`
+# service binds production ports and requires the production login password.
+name: bookassembler-tests
+
+services:
+  kae-test:
+    build:
+      context: .
+      target: test
+    init: true
+    environment:
+      KAE_DATA_DIR: /tmp/kae-test/data
+      KAE_SSD_PATH: /tmp/kae-test/ssd
+      KAE_PLUGINS_DIR: ""
+    # Keep application defaults intact (unit tests assert them). Network
+    # isolation makes unavailable edge LLMs fail without reaching the LAN.
+    network_mode: none
+    volumes:
+      - type: bind
+        source: ${KAE_TEST_REPORT_DIR:-./.scratchpad/test-reports}
+        target: /reports
+    deploy:
+      resources:
+        limits:
+          memory: 3G

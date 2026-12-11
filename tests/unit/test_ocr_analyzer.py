@@ -299,3 +299,160 @@ def test_ocr_sends_the_blocking_task_not_vision(monkeypatch, tmp_path):
 
     assert seen["task"] == "ocr"
     assert MAX_PRIORITY["ocr"] == Priority.BLOCKING
+
+
+def test_recovered_lines_set_inline_and_span_visual_layout_and_clone_provenance(
+    wired, monkeypatch
+):
+    from src.krm.models import ProvenanceInfo
+
+    monkeypatch.setattr(
+        wired.OCRAnalyzer,
+        "_ocr_page",
+        lambda self, *a, **k: (
+            '{"text": "LINE ONE", "bbox": [100, 100, 500, 150], "font": "mono", "bold": true}\n'
+            '{"text": "LINE TWO", "bbox": [100, 200, 500, 250], "font": "serif", "bold": false}'
+        ),
+    )
+    ph = _placeholder(2)
+    ph.provenance_info = ProvenanceInfo(
+        adapter_name="PdfSourceAdapter",
+        extraction_timestamp_utc="2026-01-01T00:00:00Z",
+        applied_analyzers=["NormalizationAnalyzer"],
+    )
+    doc, c = _doc([ph])
+    wired.OCRAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())
+
+    alive = [n for n in c.children if not n.is_tombstoned]
+    assert len(alive) == 2
+    for block in alive:
+        assert block.visual_layout is not None
+        assert block.inlines[0].visual_layout == block.visual_layout
+        assert block.inlines[0].spans[0].visual_layout == block.visual_layout
+    assert alive[0].provenance_info is not alive[1].provenance_info
+    assert alive[0].provenance_info is not ph.provenance_info
+
+
+def test_ocr_page_out_of_range_returns_empty(tmp_path):
+    fitz = pytest.importorskip("pymupdf")
+    from src.analyzers.ocr import analyzer as ocr
+
+    pdf = tmp_path / "one_page.pdf"
+    d = fitz.open()
+    d.new_page()
+    pdf.write_bytes(d.tobytes())
+    d.close()
+
+    assert ocr.OCRAnalyzer()._ocr_page(str(pdf), 5, "http://a", "multimodel", None) == ""
+    assert ocr.OCRAnalyzer()._ocr_page(str(pdf), -1, "http://a", "multimodel", None) == ""
+
+
+def test_resolve_source_path_disambiguates_uploads_by_sha256(tmp_path, monkeypatch):
+    import hashlib
+    from src.analyzers.source_io import resolve_source_path
+    from src.krm.models import ProvenanceInfo
+
+    ssd = tmp_path / "ssd"
+    job_a = ssd / "job-a"
+    job_b = ssd / "job-b"
+    job_a.mkdir(parents=True)
+    job_b.mkdir(parents=True)
+    pdf_a = job_a / "scan.pdf"
+    pdf_b = job_b / "scan.pdf"
+    pdf_a.write_bytes(b"%PDF-1.4 A")
+    pdf_b.write_bytes(b"%PDF-1.4 B")
+    monkeypatch.setenv("KAE_SSD_PATH", str(ssd))
+
+    doc = KnowledgeDocument(
+        title="B",
+        source_uri="upload://scan.pdf",
+        provenance_info=ProvenanceInfo(
+            adapter_name="PdfSourceAdapter",
+            extraction_timestamp_utc="2026-01-01T00:00:00Z",
+            source_sha256=hashlib.sha256(b"%PDF-1.4 B").hexdigest(),
+        ),
+    )
+    assert resolve_source_path(doc) == str(pdf_b)
+
+
+def test_pixmap_to_jpeg_supports_rgba_and_grayscale():
+    from types import SimpleNamespace
+    from src.analyzers.source_io import pixmap_to_jpeg
+
+    rgba = SimpleNamespace(width=4, height=4, n=4, samples=bytes([128, 64, 32, 255] * 16))
+    gray = SimpleNamespace(width=4, height=4, n=1, samples=bytes([200] * 16))
+    assert pixmap_to_jpeg(rgba).startswith(b"\xff\xd8")
+    assert pixmap_to_jpeg(gray).startswith(b"\xff\xd8")
+
+
+def test_pick_ocr_does_not_fall_back_to_text_ollama(monkeypatch):
+    from src.agents import router
+
+    monkeypatch.setattr(
+        router,
+        "load_agents",
+        lambda: [{"host": "http://ollama", "kind": "ollama", "roles": ["refine"]}],
+    )
+    monkeypatch.setattr(router, "_probe_ollama", lambda host: (True, ["qwen2.5:7b"]))
+    assert router.pick("ocr") == (None, None, "")
+
+
+def test_ocr_page_uses_higher_res_for_openai_kind(tmp_path, monkeypatch):
+    fitz = pytest.importorskip("pymupdf")
+    from src.analyzers.ocr import analyzer as ocr
+
+    pdf = tmp_path / "one_page.pdf"
+    d = fitz.open()
+    d.new_page()
+    pdf.write_bytes(d.tobytes())
+    d.close()
+
+    captured = []
+
+    def fake_jpeg(pix, quality=75, max_dim=512):
+        captured.append((pix.width, quality, max_dim))
+        return b"\xff\xd8fake"
+
+    monkeypatch.setattr(ocr, "_pixmap_to_jpeg", fake_jpeg)
+    monkeypatch.setattr(ocr, "call_infer", lambda *a, **k: "TEXT")
+
+    assert ocr.OCRAnalyzer()._ocr_page(str(pdf), 0, "http://a", "openai", "glm") == "TEXT"
+    assert ocr.OCRAnalyzer()._ocr_page(str(pdf), 0, "http://a", "multimodel", "m") == "TEXT"
+
+    assert captured[0][1] == ocr.OCR_OPENAI_JPEG_QUALITY
+    assert captured[0][2] == ocr.OCR_OPENAI_MAX_DIM
+    assert captured[0][0] > captured[1][0]
+    assert captured[1][2] == ocr.OCR_MAX_DIM
+
+
+def test_ocr_groups_interleaved_two_column_lines_into_clean_paragraphs(wired, monkeypatch):
+    answer = "\n".join([
+        '{"text": "FUNCTIONAL DESCRIPTION", "bbox": [60, 100, 320, 118], "font": "sans", "bold": true}',
+        '{"text": "The 3212 contains eight D-type data", "bbox": [60, 130, 320, 146], "font": "sans", "bold": false}',
+        '{"text": "High Performance -- 50 ns Write Cycle", "bbox": [360, 130, 620, 146], "font": "sans", "bold": false}',
+        '{"text": "latches and three-state output buffers.", "bbox": [62, 149, 318, 165], "font": "sans", "bold": false}',
+        '{"text": "Time with low input load current.", "bbox": [362, 149, 610, 165], "font": "sans", "bold": false}',
+    ])
+    monkeypatch.setattr(wired.OCRAnalyzer, "_ocr_page", lambda self, *a, **k: answer)
+    doc, c = _doc([_placeholder(0)])
+    wired.OCRAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())
+
+    alive = [n for n in c.children if not n.is_tombstoned]
+    texts = [_text(n) for n in alive]
+    assert texts == [
+        "FUNCTIONAL DESCRIPTION",
+        "The 3212 contains eight D-type data latches and three-state output buffers.",
+        "High Performance -- 50 ns Write Cycle Time with low input load current.",
+    ]
+
+
+def test_parse_ocr_normalizes_pixel_bboxes_using_image_size():
+    answer = (
+        '{"text": "TOP", "bbox": [62, 264, 343, 282]}\n'
+        '{"text": "BOTTOM", "bbox": [126, 1340, 800, 1380]}'
+    )
+    lines = _parse_ocr(answer, PAGE, image_size=(1190, 1536))
+    assert lines[0][1].x0 == pytest.approx(62 / 1190, abs=1e-3)
+    assert lines[0][1].y0 == pytest.approx(264 / 1536, abs=1e-3)
+    assert lines[1][1].y0 == pytest.approx(1340 / 1536, abs=1e-3)
+    assert lines[1][1].y1 < 0.95  # not clamped to 1.0!

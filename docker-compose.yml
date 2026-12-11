@@ -19,9 +19,14 @@ services:
       - KAE_SSD_PATH=/data/ssd
       - KAE_DATA_DIR=/data/ssd/.kae
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - MIKROLLM_API_KEY=${MIKROLLM_API_KEY:-}
+      - KAE_OLLAMA_HOST=${KAE_OLLAMA_HOST:-http://host.docker.internal:11434}
+      - KAE_EMBED_MODEL=${KAE_EMBED_MODEL:-nomic-embed-text:v1.5}
       # The login for the UI and the API on :3000 (user: KAE_AUTH_USER, admin
       # by default). Not set, compose refuses to start the service.
       - KAE_AUTH_PASSWORD=${KAE_AUTH_PASSWORD:?set KAE_AUTH_PASSWORD in .env (see .env.example)}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     deploy:
       resources:
         limits:

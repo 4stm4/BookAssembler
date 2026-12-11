@@ -15,6 +15,7 @@ and block types, not how source paths resolve or how pixmaps get encoded.
 import os
 from typing import Any, Optional
 
+from src.artifacts.store import sha256_file
 from src.krm.models import KnowledgeDocument
 
 # Measured against Qwen2.5-VL (RFC 0022): a 512px page answers in ~1.7s, a
@@ -31,7 +32,11 @@ def pixmap_to_jpeg(
 ) -> bytes:
     import io
     from PIL import Image
-    img = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+    channels = getattr(pixmap, "n", 3)
+    mode = {1: "L", 2: "LA", 3: "RGB", 4: "RGBA"}.get(channels, "RGB")
+    img = Image.frombytes(mode, (pixmap.width, pixmap.height), pixmap.samples)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
     w, h = img.size
     if max(w, h) > max_dim:
         scale = max_dim / max(w, h)
@@ -56,11 +61,24 @@ def resolve_source_path(doc: KnowledgeDocument) -> Optional[str]:
         # a name with "../" in it led out of the data root.
         filename = os.path.basename(uri.replace("upload://", ""))
         ssd = os.environ.get("KAE_SSD_PATH", "/data/kae")
-        for d in os.listdir(ssd) if os.path.isdir(ssd) and filename else []:
-            cand = os.path.join(ssd, d, filename)
-            if os.path.isfile(cand):
-                return cand
-        return None
+        if not filename or not os.path.isdir(ssd):
+            return None
+        candidates = [
+            os.path.join(ssd, d, filename)
+            for d in sorted(os.listdir(ssd))
+            if os.path.isfile(os.path.join(ssd, d, filename))
+        ]
+        if not candidates:
+            return None
+        expected_sha = getattr(getattr(doc, "provenance_info", None), "source_sha256", "") or ""
+        if expected_sha:
+            for cand in candidates:
+                try:
+                    if sha256_file(cand) == expected_sha:
+                        return cand
+                except OSError:
+                    continue
+        return candidates[0]
     if uri.startswith("sep://"):
         try:
             _, rel = uri.replace("sep://", "").split("/", 1)

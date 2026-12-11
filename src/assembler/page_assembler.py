@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.assembler.latex_builder import (
+    _diagram_tikz,
     _esc,
     _figure_ink,
     _para_text,
@@ -284,7 +285,8 @@ def assemble_pages(doc: KnowledgeDocument, target_lang: str = "") -> str:
     pages = group_by_page(doc)
     parts: List[str] = []
 
-    for pg_idx in sorted(pages.keys()):
+    sorted_pages = sorted(pages.keys())
+    for pos, pg_idx in enumerate(sorted_pages):
         slot = pages[pg_idx]
         layout = layout_for(slot)
         log.debug("page %d role=%s layout=%s blocks=%d (%s)", pg_idx, slot.role,
@@ -292,12 +294,141 @@ def assemble_pages(doc: KnowledgeDocument, target_lang: str = "") -> str:
                   ", ".join(sorted({type(b).__name__ for b in slot.blocks})))
         if layout == "blank":
             parts.append("\\clearpage\n")
-        elif layout == "positional":
+        elif layout == "positional" and not (
+            target_lang
+            and (
+                slot.role == "diagram"
+                or any(_diagram_tikz(b, target_lang) for b in slot.blocks)
+            )
+        ):
             parts.append(_render_positional(slot, target_lang))
         else:
-            parts.append(_render_reflow(slot, target_lang))
+            rendered = _render_reflow(slot, target_lang)
+            parts.append(rendered)
+            # Preserve source-to-target page correspondence in translated books
+            # so Page N+1 starts cleanly at the top of its own page.
+            if target_lang and rendered.strip() and pos + 1 < len(sorted_pages):
+                parts.append("\\clearpage\n")
 
     return "".join(parts)
+
+
+def _is_multicol_flow_block(block: Any, target_lang: str) -> bool:
+    """Whether a block can sit inside a LaTeX multicols band on a translated page."""
+    if isinstance(
+        block,
+        (
+            TableBlock,
+            CodeBlock,
+            CaptionBlock,
+            CalloutBlock,
+            TitlePageBlock,
+            BlankPageBlock,
+            EphemeraBlock,
+        ),
+    ):
+        return False
+    if _diagram_tikz(block, target_lang) or _figure_ink(block):
+        return False
+    # FigureBlock subclasses (including non-reconstructed DiagramBlocks) stay full-width.
+    if type(block).__name__ in ("FigureBlock", "DiagramBlock"):
+        return False
+    bb = _box(block)
+    if bb is not None:
+        # Full-width spanning headings/banners or top page titles stay outside columns.
+        if (bb.x1 - bb.x0) >= 0.52:
+            return False
+        if bb.y1 < 0.20 and abs((bb.x0 + bb.x1) / 2.0 - 0.5) < 0.15:
+            return False
+    return True
+
+
+def _block_text_len(block: Any, target_lang: str) -> int:
+    if isinstance(block, ContainerUnit):
+        return len(_translated(block, block.title or "", target_lang).strip())
+    if isinstance(block, ParagraphBlock):
+        return len(_translated(block, _para_text(block), target_lang).strip())
+    if isinstance(block, ListBlock):
+        return sum(1 for it in (block.items or []) if not getattr(it, "is_tombstoned", False)) * 20
+    return 0
+
+
+def _order_and_count_columns(
+    blocks: List[Any], target_lang: str,
+) -> Tuple[List[Any], int]:
+    """Cluster a flow run into horizontal columns (left-to-right, top-to-bottom).
+
+    Returns ``(ordered_blocks, column_count)`` where ``column_count`` is 1, 2, or 3.
+    """
+    boxed = [b for b in blocks if _box(b) is not None]
+    unboxed = [b for b in blocks if _box(b) is None]
+    if len(boxed) < 2:
+        return blocks, 1
+
+    cols: List[List[Any]] = []
+    spans: List[List[float]] = []
+    for b in sorted(boxed, key=lambda blk: _box(blk).x0):  # type: ignore[union-attr]
+        bb = _box(b)
+        assert bb is not None
+        placed = False
+        for idx, (cx0, cx1) in enumerate(spans):
+            overlap = min(cx1, bb.x1) - max(cx0, bb.x0)
+            min_w = max(1e-4, min(cx1 - cx0, bb.x1 - bb.x0))
+            if overlap > 0.15 * min_w or abs(bb.x0 - cx0) <= 0.05:
+                cols[idx].append(b)
+                spans[idx][0] = min(cx0, bb.x0)
+                spans[idx][1] = max(cx1, bb.x1)
+                placed = True
+                break
+        if not placed:
+            cols.append([b])
+            spans.append([bb.x0, bb.x1])
+
+    paired = sorted(zip(spans, cols), key=lambda pair: pair[0][0])
+    ordered: List[Any] = []
+    substantive_cols = 0
+    for _span, col in paired:
+        col_sorted = sorted(col, key=lambda blk: (_box(blk).y0, _box(blk).x0))  # type: ignore[union-attr]
+        ordered.extend(col_sorted)
+        if sum(_block_text_len(b, target_lang) for b in col_sorted) >= 25:
+            substantive_cols += 1
+    ordered.extend(unboxed)
+    return ordered, min(3, max(1, substantive_cols))
+
+
+def _render_translated_reflow(slot: PageSlot, target_lang: str) -> str:
+    """Render a translated page preserving multi-column text bands via multicols."""
+    body: List[str] = []
+    run: List[Any] = []
+
+    def _flush_run() -> None:
+        if not run:
+            return
+        ordered, ncols = _order_and_count_columns(run, target_lang)
+        if ncols >= 2:
+            sep = "1.4em" if ncols == 2 else "1.1em"
+            size = "\\small" if ncols == 2 else "\\footnotesize"
+            body.append(
+                f"\\begin{{multicols}}{{{ncols}}}\n"
+                f"\\setlength{{\\columnsep}}{{{sep}}}\n"
+                f"{size}\\raggedright\n"
+            )
+            for blk in ordered:
+                render_node(body, blk, target_lang, recurse=False, column_left=None, in_columns=True)
+            body.append("\\end{multicols}\n")
+        else:
+            for blk in ordered:
+                render_node(body, blk, target_lang, recurse=False, column_left=None)
+        run.clear()
+
+    for block in slot.blocks:
+        if _is_multicol_flow_block(block, target_lang):
+            run.append(block)
+        else:
+            _flush_run()
+            render_node(body, block, target_lang, recurse=False, column_left=None)
+    _flush_run()
+    return "".join(body)
 
 
 def _render_reflow(slot: PageSlot, target_lang: str) -> str:
@@ -307,7 +438,9 @@ def _render_reflow(slot: PageSlot, target_lang: str) -> str:
     grouped onto their own pages by `group_by_page`. A scanned page read in
     columns is rebuilt where it printed (_render_printed_page).
     """
-    if not target_lang and _reads_in_columns(slot):
+    if target_lang:
+        return _render_translated_reflow(slot, target_lang)
+    if _reads_in_columns(slot):
         return _render_printed_page(slot)
     body: List[str] = []
     above: Optional[Tuple[float, float, float, float]] = None
@@ -319,7 +452,7 @@ def _render_reflow(slot: PageSlot, target_lang: str) -> str:
             # stand as far apart as the print left them - not TeX's line
             # skip, which set a paragraph against the heading over it.
             body.append("\\par\\nointerlineskip\\vspace{%.2fmm}\n" % (here[1] - above[3]))
-        if isinstance(block, TableBlock) and here and not target_lang:
+        if isinstance(block, TableBlock) and here:
             # a table hung where it printed, as the blocks about it are set
             body.append(_printed_table(block, left))
         else:
@@ -447,17 +580,31 @@ def _render_positional(slot: PageSlot, target_lang: str) -> str:
 
     printed: List[str] = []
     for block in slot.blocks:
-        if _figure_ink(block):
+        if _diagram_tikz(block, target_lang):
+            # Reconstructed vector TikZ schematic for translated books — placed
+            # in its own atomic flow below/around the overlay so nested
+            # tikzpicture environments are never created.
+            atomic.append(block)
+        elif _figure_ink(block):
             # a figure of a scanned page, drawn from its own ink where it
             # printed (DiagramDetectorAnalyzer)
             printed.append(_scan_ink(_figure_ink(block), page_w, page_h, (0.0, 0.0), ""))
         elif isinstance(block, _ATOMIC):
             atomic.append(block)
-        elif _printed_lines(block):
+        elif _printed_lines(block) and (
+            isinstance(block, (ContainerUnit, TocEntryBlock))
+            or not target_lang
+            or _block_text(block, target_lang) == _block_text(block, "")
+        ):
             # Read off its print line by line (TocAnalyzer): each line is
             # set where, how large and in what type it was printed.
+            # Translated prose/captions fall through to placed nodes so the
+            # translation is rendered at the block's bbox rather than replaying
+            # the untranslated source scan lines.
             printed.extend(_printed_nodes(block, target_lang, page_w, page_h))
-        elif _positioned_lines(block):
+        elif _positioned_lines(block) and (
+            not target_lang or _block_text(block, target_lang) == _block_text(block, "")
+        ):
             # A merged block whose inlines kept their own geometry (a title
             # page) is placed line by line — that layout is what makes the page
             # a title page (RFC 0021 §3, §5.4).

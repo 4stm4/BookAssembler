@@ -13,6 +13,7 @@ Usage:
 
 import json
 import math
+import os
 import urllib.request
 import urllib.error
 from typing import Any, Dict, List, Optional
@@ -28,9 +29,13 @@ def _cosine_sim(a: List[float], b: List[float]) -> float:
 
 
 class OllamaEmbeddingRetriever:
-    def __init__(self, host: str = "http://localhost:11434", model: str = "llama3.1") -> None:
-        self.host = host.rstrip("/")
-        self.model = model
+    def __init__(
+        self,
+        host: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> None:
+        self.host = (host or os.environ.get("KAE_OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
+        self.model = model or os.environ.get("KAE_EMBED_MODEL", "nomic-embed-text:v1.5")
         self._corpus: List[Dict[str, Any]] = []
         self._embeddings: List[List[float]] = []
 

@@ -14,6 +14,12 @@ OCR_DPI = int(os.environ.get("KAE_OCR_DPI", "72"))
 
 OCR_MAX_DIM = int(os.environ.get("KAE_OCR_MAX_DIM", "512"))
 
+# Use a higher resolution for OpenAI-compatible vision agents than for the
+# local OCR pipeline.
+OCR_OPENAI_DPI = int(os.environ.get("KAE_OCR_OPENAI_DPI", "150"))
+OCR_OPENAI_MAX_DIM = int(os.environ.get("KAE_OCR_OPENAI_MAX_DIM", "1536"))
+OCR_OPENAI_JPEG_QUALITY = int(os.environ.get("KAE_OCR_OPENAI_JPEG_QUALITY", "85"))
+
 # 24.6s observed for ~1100 characters. A denser page generates more tokens and
 # takes proportionally longer, and the Runner answers one request at a time —
 # with OCR_CONCURRENCY in flight the second waits out the first. So this stays

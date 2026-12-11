@@ -13,10 +13,9 @@ Guarantees:
 """
 
 import copy
-import importlib
+import gc
 import logging
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.analyzers.base import (
@@ -40,16 +39,14 @@ from src.graph.reading_graph import (
 )
 from src.krm.models import (
     BaseKRMNode,
+    BlankPageBlock,
     ContainerUnit,
+    EphemeraBlock,
     KnowledgeDocument,
     ProvenanceInfo,
     StructuralUnit,
 )
 from src.krm.traversal import walk as walk_krm
-from src.plugins.loader import PluginRegistry
-from src.plugins.manifest import PluginManifest
-from src.plugins.mutations import MutationDelta
-from src.plugins.sandbox import SubprocessSandboxRunner
 
 class GuardedReadingGraph(ReadingGraph):
     """
@@ -95,6 +92,11 @@ class GuardedReadingGraph(ReadingGraph):
         if RGPermission.READ not in self._permissions:
             raise SecurityViolationError("Analyzer lacks RGPermission.READ permission.")
         return self._target.get_sequence(root_id, track)
+
+    def to_json_dict(self) -> Dict[str, Any]:
+        if RGPermission.READ not in self._permissions:
+            raise SecurityViolationError("Analyzer lacks RGPermission.READ permission.")
+        return self._target.to_json_dict()
 
 class GuardedKnowledgeGraph(KnowledgeGraph):
     """
@@ -384,6 +386,14 @@ class PipelineRunner:
 
             if on_progress:
                 on_progress(step, total, manifest.name)
+                step_context = dict(context) if context is not None else {}
+                step_context["on_subprogress"] = (
+                    lambda detail, _s=step, _t=total, _n=manifest.name: on_progress(
+                        _s, _t, f"{_n}: {detail}"
+                    )
+                )
+            else:
+                step_context = context
 
             # RFC 0005 §6.1 Failure Isolation: snapshot doc/rg/kg before the run so
             # a crashing analyzer is rolled back and the pipeline continues from the
@@ -398,11 +408,12 @@ class PipelineRunner:
             guarded_kg = GuardedKnowledgeGraph(kg, manifest.kg_permissions)
 
             try:
-                analyzer.run(guarded_doc, guarded_rg, guarded_kg, context)
+                analyzer.run(guarded_doc, guarded_rg, guarded_kg, step_context)
                 self._verify_krm_permissions(
                     krm_before, self._krm_signatures(doc), manifest
                 )
             except SecurityViolationError:
+                del doc_snap, rg_snap, kg_snap
                 raise
             except Exception as exc:
                 logging.getLogger(__name__).exception(
@@ -413,7 +424,14 @@ class PipelineRunner:
                 self._restore_state(doc, doc_snap)
                 self._restore_state(rg, rg_snap)
                 self._restore_state(kg, kg_snap)
+                del doc_snap, rg_snap, kg_snap
+                if len(krm_before) > 1000:
+                    gc.collect()
                 continue
+
+            del doc_snap, rg_snap, kg_snap
+            if len(krm_before) > 1000:
+                gc.collect()
 
             if manifest.calibration_category:
                 self._calibrate_confidences(doc, manifest.calibration_category)
@@ -458,7 +476,9 @@ class PipelineRunner:
             own = {
                 child.id
                 for child in node.children
-                if isinstance(child, StructuralUnit) and not child.is_tombstoned
+                if isinstance(child, StructuralUnit)
+                and not isinstance(child, (EphemeraBlock, BlankPageBlock))
+                and not child.is_tombstoned
             }
             if own:
                 members[node.id] = own
@@ -491,178 +511,3 @@ class PipelineRunner:
         """Restore a live object in place from a deep-copied snapshot (rollback)."""
         target.__dict__.clear()
         target.__dict__.update(snapshot.__dict__)
-
-    # --- Plugin integration (RFC 0010) ---
-
-    def _load_plugin_analyzers(self, plugins_dir: Path) -> List[BaseAnalyzer]:
-        """Discover, verify, and load analyzer plugins from a directory.
-
-        Returns instantiated analyzer objects ready to be inserted into the pipeline.
-        """
-        registry = PluginRegistry(plugins_dir)
-        manifests = registry.discover()
-        analyzers: List[BaseAnalyzer] = []
-        for manifest in manifests:
-            plugin_path = plugins_dir / manifest.id
-            if not plugin_path.is_dir():
-                continue
-            plugin_bytes = (plugin_path / "plugin.yaml").read_bytes()
-            if not registry.verify_and_register(manifest, plugin_bytes):
-                continue
-            # Entry point category "analyzer" lists analyzer classes
-            entry_points = manifest.entry_points.get("analyzer", [])
-            for ep in entry_points:
-                try:
-                    module_path, _, class_name = ep.class_path.rpartition(".")
-                    module = importlib.import_module(module_path)
-                    analyzer_cls = getattr(module, class_name)
-                    analyzers.append(analyzer_cls())
-                    logging.getLogger(__name__).info(
-                        "Loaded plugin analyzer %s from %s", class_name, manifest.id
-                    )
-                except Exception as e:
-                    logging.getLogger(__name__).warning(
-                        "Failed to load analyzer %s from plugin %s: %s",
-                        ep.class_path, manifest.id, e
-                    )
-        return analyzers
-
-    def _run_plugin_analyzer_sandboxed(
-        self,
-        plugin_id: str,
-        manifest: PluginManifest,
-        doc: KnowledgeDocument,
-        rg: ReadingGraph,
-        kg: KnowledgeGraph,
-        context: Optional[Dict[str, Any]],
-    ) -> None:
-        """Execute a plugin analyzer in the sandbox and apply its Mutation Delta."""
-        from src.plugins.api import PluginAPI
-        from src.plugins.mutations import MutationDelta
-
-        permissions = manifest.permissions
-        sandbox = SubprocessSandboxRunner(permissions)
-
-        # Serialize KRM/RG/KG for the sandbox
-        doc_state = {
-            "document": {
-                "title": doc.title,
-                "source_uri": doc.source_uri,
-                "source_type": doc.source_type,
-                "metadata": doc.metadata,
-                "root_containers": [
-                    self._serialize_container(c) for c in doc.root_containers
-                ],
-            },
-            "reading_graph": rg.to_json_dict(),
-            "knowledge_graph": kg.to_json_dict(),
-            "context": context or {},
-        }
-
-        # Run each analyzer entry point in the sandbox
-        entry_points = manifest.entry_points.get("analyzer", [])
-        for ep in entry_points:
-            delta_dict = sandbox.run_analyzer_sandboxed(
-                plugin_id=plugin_id,
-                analyzer_class=ep.class_path,
-                doc_state=doc_state,
-                timeout_sec=permissions.timeout_seconds,
-            )
-            delta = MutationDelta.from_dict(delta_dict)
-            delta.validate(doc, permissions)
-            applied = delta.apply(doc, rg, kg, permissions)
-            logging.getLogger(__name__).info(
-                "Plugin %s analyzer %s applied %d mutations",
-                plugin_id, ep.class_path, applied
-            )
-            self._record_provenance(doc, f"plugin:{plugin_id}:{ep.class_path}")
-
-    def _serialize_container(self, container: ContainerUnit) -> Dict[str, Any]:
-        """Serialize a container and its children for sandbox transport."""
-        return {
-            "id": container.id,
-            "title": container.title,
-            "level": container.level,
-            "semantic_type": container.semantic_type,
-            "confidence_score": container.confidence_score,
-            "extraction_confidence": container.extraction_confidence,
-            "classification_confidence": container.classification_confidence,
-            "visual_layout": self._serialize_visual_layout(container.visual_layout),
-            "children": [
-                self._serialize_block(child)
-                for child in container.children
-                if not getattr(child, "is_tombstoned", False)
-            ],
-        }
-
-    def _serialize_block(self, block: Any) -> Dict[str, Any]:
-        """Serialize a KRM block for sandbox transport."""
-        result = {
-            "id": block.id,
-            "type": type(block).__name__,
-            "confidence_score": block.confidence_score,
-            "extraction_confidence": block.extraction_confidence,
-            "classification_confidence": block.classification_confidence,
-            "visual_layout": self._serialize_visual_layout(block.visual_layout),
-        }
-        # Add type-specific fields
-        if hasattr(block, "inlines"):
-            result["inlines"] = [
-                {
-                    "spans": [
-                        {"text": s.text, "visual_layout": self._serialize_visual_layout(s.visual_layout)}
-                        for s in inline.spans
-                    ],
-                    "visual_layout": self._serialize_visual_layout(inline.visual_layout),
-                }
-                for inline in block.inlines
-            ]
-        if hasattr(block, "caption_text"):
-            result["caption_text"] = block.caption_text
-        if hasattr(block, "labels"):
-            result["labels"] = block.labels
-        if hasattr(block, "latex_expression"):
-            result["latex_expression"] = block.latex_expression
-        if hasattr(block, "text"):
-            result["text"] = block.text
-        if hasattr(block, "children"):
-            result["children"] = [
-                self._serialize_block(c)
-                for c in block.children
-                if not getattr(c, "is_tombstoned", False)
-            ]
-        if hasattr(block, "grid"):
-            result["grid"] = [
-                [
-                    [
-                        self._serialize_block(cc)
-                        for cc in cell.content
-                    ]
-                    for cell in row
-                ]
-                for row in block.grid
-            ]
-        return result
-
-    def _serialize_visual_layout(self, vl: Any) -> Optional[Dict[str, Any]]:
-        if vl is None:
-            return None
-        return {
-            "page_or_screen_index": getattr(vl, "page_or_screen_index", None),
-            "bounding_box": {
-                "x0": vl.bounding_box.x0,
-                "y0": vl.bounding_box.y0,
-                "x1": vl.bounding_box.x1,
-                "y1": vl.bounding_box.y1,
-            }
-            if vl.bounding_box else None,
-            "style": {
-                "font_family": vl.style.font_family,
-                "font_size_pt": vl.style.font_size_pt,
-                "is_bold": vl.style.is_bold,
-                "is_italic": vl.style.is_italic,
-                "is_monospace": vl.style.is_monospace,
-                "text_color_rgb": list(vl.style.text_color_rgb),
-            }
-            if vl.style else None,
-        }

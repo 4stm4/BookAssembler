@@ -39,6 +39,16 @@ class LLMRefinementAnalyzer(BaseAnalyzer):
         if self._available is not None:
             return self._available
         try:
+            from src.agents.router import pick
+
+            host, model, kind = pick("refine")
+            if host:
+                logger.info("LLM refine agent: %s (%s) on %s", model, kind, host)
+                self._available = True
+                return True
+        except Exception as e:
+            logger.debug("Agent router refine probe failed: %s", e)
+        try:
             req = urllib.request.Request(f"{OLLAMA_URL}/api/tags")
             with urllib.request.urlopen(req, timeout=5) as resp:
                 data = json.loads(resp.read())

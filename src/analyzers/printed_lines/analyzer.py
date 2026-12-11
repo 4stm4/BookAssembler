@@ -15,6 +15,7 @@ only record of its layout. A born-digital page's text layer says it all.
 Early, once text is there (OCRAnalyzer), before anything judges by it.
 """
 
+import time
 from typing import Any, Dict, List, Optional
 
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
@@ -81,7 +82,22 @@ class PrintedLinesAnalyzer(BaseAnalyzer):
                 and il.visual_layout.bounding_box is not None
                 and il.visual_layout.page_or_screen_index in scanned
             ]
-            for owner, line in read_printed_lines(np, pymupdf, source, [i for i in items if i[4]]):
+            subprogress = (context or {}).get("on_subprogress")
+            last_report = 0.0
+
+            def on_page_done(done: int, total: int) -> None:
+                nonlocal last_report
+                if not subprogress:
+                    return
+                now = time.monotonic()
+                step_mod = max(1, total // 100)
+                if done == 1 or done == total or done % step_mod == 0 or (now - last_report) >= 1.0:
+                    last_report = now
+                    subprogress(f"стр. {done}/{total}")
+
+            for owner, line in read_printed_lines(
+                np, pymupdf, source, [i for i in items if i[4]], on_page_done=on_page_done
+            ):
                 md = dict(owner.metadata or {})
                 md.setdefault("printed_lines", []).append(line)
                 owner.metadata = md
