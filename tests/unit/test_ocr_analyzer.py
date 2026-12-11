@@ -267,6 +267,26 @@ def test_parse_ocr_accepts_a_json_array_in_a_fence():
     assert [t for t, _, _ in _parse_ocr(answer, PAGE)] == ["A"]
 
 
+def test_truncated_ocr_row_preserves_only_its_complete_text():
+    answer = (
+        '{"text": "First line", "bbox": [10, 20, 210, 40]}\n'
+        r'{"text": "Label \"B\"", "bbox": [110, 200, 300, 21'
+    )
+    first, last = _parse_ocr(answer, PAGE)
+    assert first == ("First line", NormalizedRect(0.01, 0.02, 0.21, 0.04), None)
+    assert last == ('Label "B"', None, None)
+
+
+def test_truncated_ocr_row_without_complete_text_is_not_a_plain_line():
+    assert _parse_ocr('{"text": "Unfinished', PAGE) == []
+
+
+def test_ocr_can_transcribe_a_literal_json_example():
+    answer = r'{"text": "{\"text\": \"example\", \"bbox\": []}", "bbox": [10, 20, 80, 40]}'
+    [(text, _, _)] = _parse_ocr(answer, PAGE)
+    assert text == '{"text": "example", "bbox": []}'
+
+
 def test_rect_is_repaired_not_propagated():
     """RFC 0002 §inv3: a model box may be inverted or past the edge."""
     r = _rect_from([900, 400, 100, 200], PAGE)

@@ -52,6 +52,7 @@ from src.ai_layer.chunker import SemanticChunker
 from src.ai_layer.exporter import AIKnowledgeExporter
 from src.eval.retrieval import DatasetGenerator, RetrievalEvaluator
 from src.analyzers import PipelineRunner, create_configured_pipeline
+from src.analyzers.ocr.rules import recover_truncated_ocr_text
 from src.audit.logger import AuditLogger
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
@@ -910,6 +911,17 @@ def create_app() -> FastAPI:
                 )
                 p.id = n.get("id", p.id)
                 _restore_layout(p, n)
+                # Old OCR fallback blocks could store a truncated model response
+                # as one line. Its printed geometry and translations were made
+                # from the payload, so discard those derived values on recovery.
+                if (p.metadata.get("ocr_source") == "vision-agent"
+                        and p.metadata.get("ocr_geometry") == "page"
+                        and len(p.inlines) == 1 and len(p.inlines[0].spans) == 1):
+                    span = p.inlines[0].spans[0]
+                    recovered = recover_truncated_ocr_text(span.text)
+                    if recovered is not None:
+                        span.text = recovered
+                        p.metadata = {k: v for k, v in p.metadata.items() if k not in ("printed_lines", "translations")}
                 return p
             elif t == "CodeBlock":
                 cb = CodeBlock(

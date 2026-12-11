@@ -3,6 +3,7 @@
 from src.analyzers.ocr.signals import FAILURE_BUDGET_RATIO, MIN_FAILURE_BUDGET, _FONT_FAMILIES, log
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 from src.krm.models import (
     ContainerUnit,
@@ -13,6 +14,31 @@ from src.krm.models import (
     TextLineInline,
     VisualLayout,
 )
+
+_OCR_TEXT_FIELD = re.compile(r'\{\s*"text"\s*:\s*')
+_OCR_BBOX_FIELD = re.compile(r'\s*,\s*"bbox"\s*:\s*\[')
+_JSON_DECODER = json.JSONDecoder()
+
+
+def recover_truncated_ocr_text(record: str) -> Optional[str]:
+    """Recover a complete text field from an OCR record cut off in its metadata."""
+    record = record.strip()
+    prefix = _OCR_TEXT_FIELD.match(record)
+    if prefix is None:
+        return None
+    try:
+        text, end = _JSON_DECODER.raw_decode(record, prefix.end())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(text, str) or not _OCR_BBOX_FIELD.match(record, end):
+        return None
+    try:
+        _JSON_DECODER.raw_decode(record)
+    except json.JSONDecodeError as exc:
+        if exc.pos == len(record) or (exc.pos > end and exc.msg == "Unterminated string starting at"):
+            return text.strip()
+    return None
+
 
 def _clamp(v: float) -> float:
     return 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
@@ -102,8 +128,12 @@ def _parse_ocr(
                 try:
                     rows.append(json.loads(raw))
                     continue
-                except ValueError:
-                    pass
+                except json.JSONDecodeError:
+                    if _OCR_TEXT_FIELD.match(raw):
+                        recovered = recover_truncated_ocr_text(raw)
+                        if recovered:
+                            rows.append(recovered)
+                        continue
             rows.append(raw)
 
     scale: Tuple[float, float] = (1000.0, 1000.0)

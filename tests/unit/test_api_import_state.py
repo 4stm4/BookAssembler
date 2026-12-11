@@ -105,6 +105,38 @@ def test_an_unclaimed_block_keeps_its_text(env):
     assert node["confidence_score"] == 0.7
 
 
+@pytest.mark.parametrize("with_inlines", [False, True])
+def test_a_reloaded_ocr_block_recovers_text_and_drops_corrupted_render_data(env, with_inlines):
+    docs = env / "kae" / "docs"
+    docs.mkdir(parents=True)
+    raw = '{"text": "Terminal layout", "bbox": [110, 120, 230, 13'
+    block = {
+        "id": "ocr-line", "type": "ParagraphBlock", "text": raw,
+        "page_index": 3, "bbox": [0, 0, 1, 1],
+        "metadata": {
+            "ocr_source": "vision-agent", "ocr_geometry": "page",
+            "printed_lines": [{"text": raw}],
+            "translations": {"Russian": {"target_text": raw}},
+        },
+    }
+    if with_inlines:
+        block["_inlines"] = [{"spans": [{"text": raw}]}]
+    literal = {
+        "id": "example", "type": "ParagraphBlock", "text": raw,
+        "page_index": 3,
+    }
+    (docs / "ocr-example.json").write_text(json.dumps({
+        "containers": [{"type": "ContainerUnit", "children": [block, literal]}],
+    }))
+    with TestClient(create_app()) as client:
+        response = client.get("/api/v1/jobs/ocr-example/result")
+    assert response.status_code == 200
+    recovered, example = response.json()["containers"][0]["children"]
+    assert (recovered["id"], recovered["page_index"], recovered["text"]) == ("ocr-line", 3, "Terminal layout")
+    assert recovered["metadata"] == {"ocr_source": "vision-agent", "ocr_geometry": "page"}
+    assert example["text"] == raw
+
+
 def test_an_import_cut_short_by_a_restart_is_not_completed(env):
     docs = env / "kae" / "docs"
     docs.mkdir(parents=True)
