@@ -232,6 +232,20 @@ def test_latex_builder_uses_reconstructed_tikz_only_for_translated_target():
     assert r"8-разрядная защёлка" not in tex_src
 
 
+@pytest.mark.parametrize("model, has_inline_title", [({}, True), ({"title": ""}, False)])
+def test_reconstructed_diagram_can_leave_title_to_the_caption(model, has_inline_title):
+    block = DiagramBlock(caption_text="External caption", metadata={
+        "diagram_model": model,
+        "diagram_tikz": r"\begin{tikzpicture}\node {Начало};\end{tikzpicture}",
+    })
+    doc = KnowledgeDocument(root_containers=[ContainerUnit(children=[block])])
+
+    tex = build_latex(doc, target_lang="Russian")
+
+    assert r"\node {Начало}" in tex
+    assert ("External caption" in tex) is has_inline_title
+
+
 def test_diagram_vectorizer_router_vision_fallback(monkeypatch):
     import numpy as np
     from src.assembler import diagram_vectorizer as dv

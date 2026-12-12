@@ -1196,13 +1196,11 @@ def _render_translated_diagram(node: Any, target_lang: str) -> str:
     md = getattr(node, "metadata", None) or {}
     model = md.get("diagram_model") or {}
     dtype = str(model.get("diagram_type") or "block_diagram")
-    title = _esc(
-        _translated(
-            node,
-            str(model.get("title") or getattr(node, "caption_text", "") or ""),
-            target_lang,
-        )
-    )
+    # A reviewed drawing can explicitly leave the title to its caption block.
+    source_title = model.get("title")
+    if source_title is None:
+        source_title = getattr(node, "caption_text", "")
+    title = _esc(_translated(node, str(source_title), target_lang)) if source_title else ""
     summary = _esc(md.get("diagram_summary") or model.get("summary") or "")
     signals = model.get("signals") or []
     asset_dir = _INK_ASSET_DIR.get()
