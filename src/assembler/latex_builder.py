@@ -71,6 +71,15 @@ _PREAMBLE = r"""\documentclass[11pt]{book}
   \else
     \usebox{\kaeTableBox}%
   \fi}
+% Wrap a translated contents description in the source description's area.
+\newsavebox{\kaeTocBox}
+\newcommand{\kaeFitTocDescription}[3]{%
+  \sbox{\kaeTocBox}{\parbox{#1}{\raggedright #3}}%
+  \ifdim\dimexpr\ht\kaeTocBox+\dp\kaeTocBox\relax>#2%
+    \resizebox*{!}{#2}{\usebox{\kaeTocBox}}%
+  \else
+    \usebox{\kaeTocBox}%
+  \fi}
 % A box of no height or no width has no size to scale from: an underscore
 % OCR read on its own ("\_") stands wholly under the baseline, height 0pt,
 % and \resizebox{w}{\height}{\_} stopped the whole build with graphics'
@@ -386,6 +395,17 @@ def _translated(node: Any, fallback: str, target_lang: str) -> str:
     return _short_ru_fallback(fallback, target_lang)
 
 
+def _toc_entry_text(node: TocEntryBlock, target_lang: str) -> Tuple[str, str]:
+    from src.assembler.translator import split_toc_text, toc_description
+
+    description = toc_description(node)
+    text = _translated(node, node.entry_text, target_lang)
+    if not description:
+        return text, ""
+    title, translated_description = split_toc_text(text)
+    return title, translated_description or description
+
+
 def build_latex(
     doc: KnowledgeDocument,
     target_lang: str = "",
@@ -608,7 +628,8 @@ def render_node(
                 body.append(f"\\[\n\\text{{{safe}}}\n\\]\n")
     elif isinstance(node, TocEntryBlock):
         num = _esc(node.chapter_number or "")
-        title = _esc(_translated(node, node.entry_text, target_lang))
+        title, description = _toc_entry_text(node, target_lang)
+        title = _esc(title)
         page = _esc(node.page_label) if node.page_label else (
             str(node.target_page + 1) if isinstance(node.target_page, int) else ""
         )
@@ -619,6 +640,8 @@ def render_node(
             )
         else:
             body.append(f"\\noindent {left}\\\\\n")
+        if description:
+            body.append(f"\\noindent{{\\small {_esc(description)}\\par}}\n")
     elif isinstance(node, ListBlock) and _printed_lines(node) and all(
         _translated(p, _para_text(p), target_lang) == _para_text(p)
         for it in node.items for p in it.content if isinstance(p, ParagraphBlock)
@@ -1360,6 +1383,19 @@ def _printed_block(block: Any, target_lang: str, column_left: Optional[float] = 
     )
 
 
+def _printed_toc_description(text: str, lines: List[Dict[str, Any]], page_w: float,
+                             page_h: float, origin: Tuple[float, float]) -> str:
+    boxes = [line["box"] for line in lines if line["part"] == "description"]
+    left, top = min(b[0] for b in boxes) * page_w, min(b[1] for b in boxes) * page_h
+    right = max(line["box"][2] for line in lines if line["part"] in ("description", "page"))
+    width, height = right * page_w - left, max(b[3] for b in boxes) * page_h - top
+    return (
+        "  \\node[anchor=north west, inner sep=0pt] "
+        f"at ({left - origin[0]:.2f}mm, {origin[1] - top:.2f}mm) "
+        f"{{\\small\\kaeFitTocDescription{{{width:.2f}mm}}{{{height:.2f}mm}}{{{_esc(' '.join(text.split()))}}}}};\n"
+    )
+
+
 def _printed_nodes(block: Any, target_lang: str, page_w: float, page_h: float,
                    origin: Tuple[float, float] = (0.0, 0.0)) -> List[str]:
     """Each printed line of a block as tikz nodes: its baseline and left
@@ -1373,9 +1409,37 @@ def _printed_nodes(block: Any, target_lang: str, page_w: float, page_h: float,
     a block's own corner where the block stands in the flow."""
     source = block.title if isinstance(block, ContainerUnit) else getattr(block, "entry_text", "")
     translated = _translated(block, source or "", target_lang) if target_lang else source
+    printed_lines = _printed_lines(block)
+    description = ""
+    if target_lang and isinstance(block, TocEntryBlock):
+        from src.assembler.translator import toc_description
+
+        translated, description = _toc_entry_text(block, target_lang)
+        if description == toc_description(block):
+            description = ""
     title_done = False
+    description_done = False
     out: List[str] = []
-    for line in _printed_lines(block):
+    if (isinstance(block, TocEntryBlock) and translated != source and block.page_label
+            and not any(line["part"] == "page" for line in printed_lines)):
+        # Some scans include the page label in the same OCR line as the title.
+        # It needs its own node when the source title is replaced.
+        suffix = re.compile(r"(?<!\w)" + re.escape(block.page_label) + r"\s*$")
+        for line in printed_lines:
+            if line["part"] != "title" or not suffix.search(line["text"]):
+                continue
+            x = line["box"][2] * page_w - origin[0]
+            y = origin[1] - line["baseline"] * page_h
+            weight = r"\bfseries " if line["bold"] else ""
+            out.append(f"  \\node[anchor=base east, inner sep=0pt] at ({x:.2f}mm, {y:.2f}mm) "
+                       f"{{{weight}{_esc(block.page_label)}}};\n")
+            break
+    for line in printed_lines:
+        if description and line["part"] == "description":
+            if not description_done:
+                out.append(_printed_toc_description(description, printed_lines, page_w, page_h, origin))
+                description_done = True
+            continue
         text = line["text"]
         fit = True
         if line["part"] in ("title", "heading") and translated != source:

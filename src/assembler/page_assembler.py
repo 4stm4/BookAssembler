@@ -31,6 +31,7 @@ from src.assembler.latex_builder import (
     _reviewed_source_scan,
     _scan_ink,
     _table_node,
+    _toc_entry_text,
     _translated,
     render_node,
 )
@@ -646,7 +647,8 @@ def _render_positional(slot: PageSlot, target_lang: str) -> str:
         if not text:
             continue
 
-        escaped = _esc(text)
+        escaped = (r"\\ ".join(_esc(line) for line in text.splitlines())
+                   if isinstance(block, TocEntryBlock) else _esc(text))
         size_cmd = _font_size_cmd(style)
         bold = r"\bfseries " if style and getattr(style, "is_bold", False) else ""
         italic = r"\itshape " if style and getattr(style, "is_italic", False) else ""
@@ -710,11 +712,14 @@ def _block_text(block: Any, target_lang: str) -> str:
         return _translated(block, block.caption_text or "", target_lang)
     if isinstance(block, TocEntryBlock):
         num = block.chapter_number or ""
-        text = _translated(block, block.entry_text, target_lang)
+        title, description = _toc_entry_text(block, target_lang)
         page = block.page_label or (
             str(block.target_page + 1) if isinstance(block.target_page, int) else ""
         )
-        return f"{num} {text} {'.' * 3} {page}".strip() if page else f"{num} {text}".strip()
+        text = f"{num} {title}".strip()
+        if page:
+            text = f"{text} ... {page}"
+        return f"{text}\n{' '.join(description.split())}" if description else text
     if isinstance(block, FootnoteBlock):
         return _translated(block, block.text, target_lang)
     if isinstance(block, ContainerUnit):

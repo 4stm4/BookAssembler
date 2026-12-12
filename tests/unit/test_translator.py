@@ -115,6 +115,43 @@ class TestUnits:
         assert [(u.kind, u.text) for u in T.collect_units(doc)] == [
             ("title", "THE STACK"), ("toc", "Registers and Flags")]
 
+    def test_contents_description_invalidates_title_only_cache(self, monkeypatch):
+        entry = TocEntryBlock(entry_text="Input and Output", page_label="52")
+        doc = book(entry)
+        T._record_translation(entry, "Input and Output", "Ввод и вывод", RU)
+        entry.metadata["toc_description"] = ["Parallel and serial transfers"]
+
+        [unit] = T.collect_units(doc)
+        assert unit.text == "Input and Output\n\nParallel and serial transfers"
+        assert T.translation_completeness(doc, RU)["missing"] == 1
+        assert T._rejection(unit.text, "Ввод и вывод", RU, kind="toc")
+        assert T._rejection(unit.text, "Ввод и вывод\n\nParallel and serial transfers", RU, kind="toc")
+
+        def translate(target, prompt):
+            assert source_of(prompt) == unit.text
+            return "Ввод и вывод\n\nПараллельная и последовательная передача"
+
+        monkeypatch.setattr(T, "_call_target", translate)
+        assert T.translate_document(doc, RU, [EDGE]).done == 1
+        assert T.translation_completeness(doc, RU)["missing"] == 0
+        rendered = build_latex(doc, RU)
+        assert "Ввод и вывод\\dotfill 52" in rendered
+        assert "Параллельная и последовательная передача" in rendered
+        assert "Parallel and serial transfers" not in rendered
+
+        entry.visual_layout = VisualLayout(bounding_box=NormalizedRect(0.1, 0.2, 0.9, 0.23),
+                                           page_or_screen_index=0)
+        face = {"face": "serif", "size": 10.0, "bold": False, "italic": False}
+        entry.metadata["printed_lines"] = [
+            dict(face, part="title", text="Input and Output �52", box=[0.1, 0.2, 0.9, 0.23], baseline=0.22),
+            dict(face, part="description", text="Parallel and serial transfers",
+                 box=[0.2, 0.24, 0.8, 0.27], baseline=0.26),
+        ]
+        overlay = build_latex(doc, RU, page_aware=True)
+        assert r"\kaeFitTocDescription{126.00mm}{8.91mm}{Параллельная и последовательная передача}" in overlay
+        assert "anchor=base east, inner sep=0pt] at (189.00mm, -65.34mm) {52}" in overlay
+        assert "Parallel and serial transfers" not in overlay
+
     def test_code_goes_through_as_it_is(self):
         """RFC 0021 §2.3: atomic blocks are not translated."""
         assert T.collect_units(book(CodeBlock(code_text="LD A,(HL)\nINC HL"))) == []

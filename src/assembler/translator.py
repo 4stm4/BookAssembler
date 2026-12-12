@@ -260,9 +260,13 @@ def _build_unit_prompt(
         return _build_table_latex_prompt(
             unit.text, target_lang, glossary=glossary, protected_terms=protected_terms
         )
-    return _build_translate_prompt(
+    prompt = _build_translate_prompt(
         unit.text, target_lang, glossary=glossary, protected_terms=protected_terms
     )
+    if unit.kind == "toc" and split_toc_text(unit.text)[1]:
+        return ("This contents entry has a title and a description. Translate both. "
+                "Keep them as two paragraphs separated by a blank line.\n\n" + prompt)
+    return prompt
 
 
 _BOOK_TERM_RE = re.compile(r"\b[A-Z][A-Z0-9_-]{1,10}\b")
@@ -356,6 +360,16 @@ def source_text(kind: str, node: Any) -> str:
     if kind == "table_latex":
         return str((getattr(node, "metadata", None) or {}).get("latex") or "").strip()
     return join_lines(_line_text(i) for i in (node.inlines or []))
+
+
+def toc_description(node: TocEntryBlock) -> str:
+    """Read the descriptions retained by TocAnalyzer in existing snapshots."""
+    return join_lines((node.metadata or {}).get("toc_description") or [])
+
+
+def split_toc_text(text: str) -> Tuple[str, str]:
+    parts = re.split(r"\r?\n[ \t]*\r?\n", text.strip(), maxsplit=1)
+    return parts[0], parts[1].strip() if len(parts) == 2 else ""
 
 
 def _walk(node: Any) -> Iterator[Tuple[str, Any, Optional[int]]]:
@@ -470,6 +484,8 @@ def collect_units(doc: KnowledgeDocument) -> List[Unit]:
     for container in doc.root_containers:
         for kind, node, page in _walk(container):
             text = source_text(kind, node)
+            if kind == "toc" and (description := toc_description(node)):
+                text = f"{text}\n\n{description}"
             if not _WORDLIKE.search(text):
                 continue
             unit = Unit(kind, [node], [text], text, page_index=page)
@@ -570,6 +586,10 @@ def _covers_source(unit: Unit, target_lang: str) -> bool:
         return True
     if not seg.get("target_text"):
         return False
+    if unit.kind == "toc" and split_toc_text(unit.text)[1]:
+        title, description = split_toc_text(seg["target_text"])
+        if not title or not description:
+            return False
     if unit.kind == "table_latex":
         valid = _reviewed_table_preserves_values if _is_reviewed(seg) else table_translation_preserves_structure
         if not valid(unit.text, seg["target_text"]):
@@ -617,6 +637,8 @@ def apply_translation_reviews(
             target = review["target_text"].strip()
             if not target or _WS.sub(" ", target) == _WS.sub(" ", unit.text):
                 raise ValueError(f"Review requires a translation for {node_id}")
+            if unit.kind == "toc" and split_toc_text(unit.text)[1] and not all(split_toc_text(target)):
+                raise ValueError(f"Review requires a title and a description for {node_id}")
             if unit.kind == "table_latex" and not _reviewed_table_preserves_values(unit.text, target):
                 raise ValueError(f"Review changed table values for {node_id}")
         elif choice == "scan" and not all(_bbox(block) for block in unit.blocks):
@@ -784,6 +806,13 @@ def _rejection(
         return "reply contains translation commentary"
     if _CJK.search(translated) and not _CJK.search(original):
         return "reply in another script"
+    if kind == "toc" and split_toc_text(original)[1]:
+        source_title, source_description = split_toc_text(original)
+        title, description = split_toc_text(translated)
+        if not title or not description:
+            return "contents title or description is missing"
+        return (_rejection(source_title, title, target_lang)
+                or _rejection(source_description, description, target_lang))
     if kind == "table_latex":
         if not table_translation_preserves_structure(original, translated):
             return "table structure or numeric values changed"
