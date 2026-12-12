@@ -189,6 +189,66 @@ def _sanitize_latex_fragment(text: str) -> str:
     return _LATEX_FORBIDDEN.sub(r"\\relax ", text)
 
 
+_SIMPLE_ALIGNMENT = re.compile(
+    r"(?P<prefix>\\begin\{(?P<env>array|tabular)\}\s*(?:\[[tcb]\]\s*)?\{)(?P<spec>[lcr|]+)\}"
+    r"(?P<rows>(?:(?!\\(?:begin|end)\{).)*)(?P<end>\\end\{(?P=env)\})",
+    re.S,
+)
+_ALIGNMENT_TOKEN = re.compile(r"\\multicolumn\s*\{([1-9]\d{0,2})\}|\\[A-Za-z@]+|\\[^\n]|%[^\n]*|[{}&]")
+_ADJACENT_COLUMN_SPANS = re.compile(
+    r"(\\multicolumn\s*\{\d+\}\s*\{(?:[^{}]|\{[^{}]*\})*\}\s*\{(?:[^{}]|\{[^{}]*\})*\})"
+    r"\s*(?=\\multicolumn\s*\{)",
+)
+
+
+def _repair_alignment_columns(latex: str) -> str:
+    """Add missing columns to simple OCR arrays and tables without dropping cells."""
+    def repair(match: re.Match) -> str:
+        spec, rows = match.group("spec", "rows")
+        repaired_rows = _ADJACENT_COLUMN_SPANS.sub(r"\1 & ", rows)
+        columns = len(spec.replace("|", ""))
+        required, in_row, depth = columns, 1, 0
+        for item in _ALIGNMENT_TOKEN.finditer(repaired_rows):
+            token = item.group()
+            if token == "{":
+                depth += 1
+            elif token == "}":
+                depth -= 1
+            elif depth == 0 and token == "&":
+                in_row += 1
+                required = max(required, in_row)
+            elif depth == 0 and item.group(1):
+                in_row += int(item.group(1)) - 1
+                required = max(required, in_row)
+            elif depth == 0 and token in (r"\\", r"\tabularnewline", r"\cr"):
+                in_row = 1
+        if required == columns and repaired_rows == rows:
+            return match.group()
+        right_border = len(spec.rstrip("|"))
+        spec = spec[:right_border] + "c" * (required - columns) + spec[right_border:]
+        return match.group("prefix") + spec + "}" + repaired_rows + match.group("end")
+
+    return _SIMPLE_ALIGNMENT.sub(repair, latex)
+
+
+def _prepare_display_math(latex: str) -> str:
+    # TeX interprets an empty line inside display math as a paragraph.
+    latex = _repair_alignment_columns(re.sub(r"\n(?:[ \t]*\n)+", "\n", latex))
+    if r"\begin{" in latex:
+        return latex
+    depth = 0
+    for item in _ALIGNMENT_TOKEN.finditer(latex):
+        token = item.group()
+        if token == "{":
+            depth += 1
+        elif token == "}":
+            depth -= 1
+        elif depth == 0 and token == r"\\":
+            # Bare OCR line breaks need a multiline math environment.
+            return "\\begin{gathered}\n" + latex + "\n\\end{gathered}"
+    return latex
+
+
 def _para_text(block: ParagraphBlock) -> str:
     parts: List[str] = []
     for inline in (block.inlines or []):
@@ -411,14 +471,27 @@ def render_node(
 
     if getattr(node, "is_tombstoned", False):
         return  # RFC 0001 §2.4
+    if image := _reviewed_source_scan(node, target_lang):
+        width = node.visual_layout.bounding_box.width
+        body.append(
+            "\\begin{center}\n"
+            f"\\includegraphics[width={width:.3f}\\linewidth,height=.8\\textheight,keepaspectratio]{{{image}}}\n"
+            "\\end{center}\n"
+        )
+        if recurse and isinstance(node, ContainerUnit):
+            for child in node.children:
+                render(child, depth + 1)
+        return
     if isinstance(node, ContainerUnit):
+        # Section arguments cannot contain paragraphs from a model response.
+        title_txt = _esc(" ".join(_translated(node, node.title or "", target_lang).split()))
         if node.semantic_type == "bibliography":
             entries = [c for c in node.children if isinstance(c, BibEntryBlock)]
             if entries:
                 if node.title:
                     cmd = _heading_cmd(node.level)
                     body.append(
-                        f"\\{cmd}*{{{_esc(_translated(node, node.title, target_lang))}}}\n"
+                        f"\\{cmd}*{{{title_txt}}}\n"
                     )
                 widest = str(len(entries))
                 body.append(f"\\begin{{thebibliography}}{{{widest}}}\n")
@@ -438,7 +511,6 @@ def render_node(
             # the container that stands for the document has no heading of
             # its own: set as one, a scan's page opened with "Chapter 1"
             # and its file's name
-            title_txt = _esc(_translated(node, node.title, target_lang))
             vl = getattr(node, "visual_layout", None)
             bb = getattr(vl, "bounding_box", None) if vl else None
             narrow_col_heading = (
@@ -488,7 +560,7 @@ def render_node(
             weight = "\\bfseries " if style and style.is_bold else ""
             body.append(
                 "\\begin{center}\n"
-                f"{{{font_cmd}{weight}\\textit{{{cap}}}}}\n"
+                f"{{{font_cmd}{weight}\\itshape {cap}\\par}}\n"
                 "\\end{center}\n\n"
             )
     elif isinstance(node, FootnoteBlock):
@@ -519,6 +591,7 @@ def render_node(
         md = getattr(node, "metadata", None) or {}
         has_real_latex = not md.get("needs_vision_ocr", False)
         if has_real_latex and latex:
+            latex = _prepare_display_math(latex)
             if node.is_numbered:
                 tag = _esc(node.formula_number or "")
                 body.append(f"\\begin{{equation}}\\tag{{{tag}}}\n{latex}\n\\end{{equation}}\n")
@@ -659,9 +732,9 @@ def render_node(
                 and (bool(style and style.is_bold) or raw_txt.strip().isupper())
             )
             if is_short_center_title:
-                body.append(f"\\begin{{center}}\n\\textbf{{{txt}}}\n\\end{{center}}\n")
+                body.append(f"\\begin{{center}}\n{{\\bfseries {txt}\\par}}\n\\end{{center}}\n")
             elif style and style.is_bold and len(raw_txt.strip()) <= 100:
-                body.append(f"\\par\\medskip\\noindent\\textbf{{{txt}}}\\par\\smallskip\n")
+                body.append(f"\\par\\medskip\\noindent{{\\bfseries {txt}\\par}}\\smallskip\n")
             else:
                 body.append(f"{txt}\n\n")
         else:
@@ -725,7 +798,7 @@ _ORIGINAL_SCHEMATIC_TYPES = frozenset({"logic_schematic", "pinout", "timing_diag
 _DIR_LABELS_RU = {"in": "вход", "out": "выход", "inout": "вх/вых", "internal": "внутр."}
 
 
-def _crop_source_figure_png(node: Any) -> Optional[str]:
+def _crop_source_figure_png(node: Any, *, min_size_pt: float = 10.0) -> Optional[str]:
     """Crop the original figure region at 200 DPI into asset_dir for crisp schematic rendering."""
     src_pdf = _SOURCE_PDF_PATH.get()
     asset_dir = _INK_ASSET_DIR.get()
@@ -752,7 +825,7 @@ def _crop_source_figure_png(node: Any) -> Optional[str]:
             page = doc[pg]
             pw, ph = page.rect.width, page.rect.height
             clip = pymupdf.Rect(bb.x0 * pw, bb.y0 * ph, bb.x1 * pw, bb.y1 * ph)
-            if clip.width < 10 or clip.height < 10:
+            if clip.width < min_size_pt or clip.height < min_size_pt:
                 return None
             pix = page.get_pixmap(clip=clip, dpi=200)
             os.makedirs(asset_dir, exist_ok=True)
@@ -764,8 +837,35 @@ def _crop_source_figure_png(node: Any) -> Optional[str]:
         return None
 
 
-def _render_recognized_table(latex: str) -> str:
+_ESCAPED_TABLE_NEWLINE = re.compile(r"(\\begin\{tabular\}\s*\{[lcr|]+\})\\n(?=[A-Z\s\\])")
+
+
+def _reviewed_source_scan(node: Any, target_lang: str) -> Optional[str]:
+    translations = (getattr(node, "metadata", None) or {}).get("translations") or {}
+    segment = _lookup_translation_segment(translations, target_lang) or {}
+    if segment.get("disposition") == "scan":
+        # Reviewed fragments may cover only one small printed line.
+        return _crop_source_figure_png(node, min_size_pt=1.0)
+    return None
+
+
+def _recognized_table_tex(table: TableBlock, latex: str) -> str:
     safe = _sanitize_latex_fragment(latex).strip()
+    safe = re.sub(r"\\h[ \t]*\r?\n[ \t]*line\b", lambda _: r"\hline", safe)
+    # OCR emits microsecond units in text cells, where \mu needs math mode.
+    safe = re.sub(r"\\mu(?![A-Za-z@])", lambda _: r"\ensuremath{\mu}", safe)
+    if _ESCAPED_TABLE_NEWLINE.search(safe):
+        # A double-escaped OCR response can mix literal newlines with nested
+        # tables and broken spans. Prefer the original scan when available.
+        image = _crop_source_figure_png(table)
+        if image:
+            return rf"\includegraphics[width=\linewidth,height=.8\textheight,keepaspectratio]{{{image}}}"
+        safe = _ESCAPED_TABLE_NEWLINE.sub(r"\1" + "\n", safe)
+    return _repair_alignment_columns(safe)
+
+
+def _render_recognized_table(table: TableBlock, latex: str) -> str:
+    safe = _recognized_table_tex(table, latex)
     # A tabular is an inline box. Float and multipage environments need to
     # stay in vertical mode so they can still break across pages.
     for environment in ("tabular", "tabular*"):
@@ -790,11 +890,17 @@ def _render_translated_table(table: TableBlock, target_lang: str) -> str:
     if recognized:
         rec_rows = recognized.count("\\\\")
         if not grid or (len(grid) <= 2 and rec_rows >= len(grid) + 2):
-            from src.assembler.translator import table_translation_preserves_structure
+            from src.assembler.translator import (
+                _is_reviewed,
+                _reviewed_table_preserves_values,
+                table_translation_preserves_structure,
+            )
 
+            segment = _lookup_translation_segment(md.get("translations") or {}, target_lang) or {}
+            valid = _reviewed_table_preserves_values if _is_reviewed(segment) else table_translation_preserves_structure
             llm_translated = _translated(table, recognized, target_lang)
-            if llm_translated != recognized and table_translation_preserves_structure(recognized, llm_translated):
-                return _render_recognized_table(llm_translated)
+            if llm_translated != recognized and valid(recognized, llm_translated):
+                return _render_recognized_table(table, llm_translated)
             # Translate common column header words inside recognized LaTeX tables.
             if target_lang.strip().lower() in ("ru", "russian", "русский"):
                 for eng, rus in (
@@ -820,7 +926,7 @@ def _render_translated_table(table: TableBlock, target_lang: str) -> str:
                     ("Output Capacitance", "Выходная ёмкость"),
                 ):
                     recognized = recognized.replace(eng, rus)
-            return _render_recognized_table(recognized)
+            return _render_recognized_table(table, recognized)
     if not grid:
         return _render_table(table)
 
@@ -2471,7 +2577,7 @@ def _set_table(table: TableBlock, corner: Optional[List[float]] = None) -> str:
         return _render_label_table(table)
     recognized = md.get("latex")
     if recognized:
-        safe = _sanitize_latex_fragment(recognized)
+        safe = _recognized_table_tex(table, recognized)
         return "\\begin{center}\n" + safe + "\n\\end{center}\n"
     grid = _grid_with_placeholder_marks(table)
     _latin_font = "\\latinsans" if md.get("typeface") == "sans" else "\\latinfont"

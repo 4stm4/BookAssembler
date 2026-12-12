@@ -285,6 +285,52 @@ def test_invalid_saved_table_translation_falls_back_to_source():
     assert original in _render_translated_table(table, RU)
 
 
+def test_reviewed_units_distinguish_translation_source_and_scan(monkeypatch):
+    source = para("LOOP LD A, (HL)")
+    scan = para("Corrupted OCR")
+    translated = para("Input and output")
+    doc = book(source, scan, translated)
+    choices = {"source": source, "scan": scan, "translation": translated}
+    units = {unit.head.id: unit for unit in T.collect_units(doc)}
+    reviews = {
+        block.id: {"input_hash": T._sha(units[block.id].text), "disposition": choice}
+        for choice, block in choices.items()
+    }
+    reviews[translated.id]["target_text"] = "Ввод и вывод"
+    T.apply_translation_reviews(doc, RU, reviews)
+
+    audit = T.translation_completeness(doc, RU, require_current_prompt=True)
+    assert (audit["translated"], audit["retained_source"], audit["retained_scan"], audit["missing"]) == (1, 1, 1, 0)
+    assert audit["complete"]
+    def crop(block, *, min_size_pt):
+        assert block is scan and min_size_pt == 1.0
+        return "crop.png"
+
+    monkeypatch.setattr("src.assembler.latex_builder._crop_source_figure_png", crop)
+    tex = build_latex(doc, RU)
+    assert "LOOP LD A, (HL)" in tex
+    assert "Ввод и вывод" in tex
+    assert "{crop.png}" in tex
+    assert "Corrupted OCR" not in tex
+
+
+def test_reviewed_table_can_repair_layout_but_keeps_signed_values():
+    original = r"\begin{tabular}{l} Input & -25 \end{tabular}"
+    table = TableBlock(metadata={"latex": original})
+    doc = book(table)
+    text = r"\begin{tabular}{ll} Вход & +25 \end{tabular}"
+    review = {"input_hash": T._sha(original), "disposition": "translation", "target_text": text}
+    with pytest.raises(ValueError, match="changed table values"):
+        T.apply_translation_reviews(doc, RU, {table.id: review})
+    assert T.translation_completeness(doc, RU)["missing"] == 1
+
+    review["target_text"] = text.replace("+25", "-25")
+    T.apply_translation_reviews(doc, RU, {table.id: review})
+
+    assert T.translation_completeness(doc, RU)["translated"] == 1
+    assert review["target_text"] in build_latex(doc, RU)
+
+
 def test_assembly_and_audit_report_unrecognized_pages(monkeypatch):
     legacy = para("", page=2)
     legacy.metadata = {"needs_ocr": True}

@@ -2523,7 +2523,8 @@ def create_app() -> FastAPI:
             if not targets:
                 raise HTTPException(status_code=503, detail="No reachable translation agent")
             audit = translation_completeness(doc, body.target_lang, require_current_prompt=True)
-            cached, total = audit["translated"], audit["total"]
+            total = audit["total"]
+            cached = total - audit["missing"]
             progress_store[job_id] = {
                 "step": cached,
                 "total": total,

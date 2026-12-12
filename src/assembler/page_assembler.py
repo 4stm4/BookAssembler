@@ -28,6 +28,7 @@ from src.assembler.latex_builder import (
     _printed_nodes,
     _printed_page_mm,
     _printed_table,
+    _reviewed_source_scan,
     _scan_ink,
     _table_node,
     _translated,
@@ -580,7 +581,14 @@ def _render_positional(slot: PageSlot, target_lang: str) -> str:
 
     printed: List[str] = []
     for block in slot.blocks:
-        if _diagram_tikz(block, target_lang):
+        if image := _reviewed_source_scan(block, target_lang):
+            bb = _box(block)
+            printed.append(
+                "\\node[anchor=north west, inner sep=0pt, outer sep=0pt] "
+                f"at ({bb.x0 * page_w:.2f}mm,-{bb.y0 * page_h:.2f}mm) "
+                f"{{\\includegraphics[width={bb.width * page_w:.2f}mm]{{{image}}}}};\n"
+            )
+        elif _diagram_tikz(block, target_lang):
             # Reconstructed vector TikZ schematic for translated books — placed
             # in its own atomic flow below/around the overlay so nested
             # tikzpicture environments are never created.

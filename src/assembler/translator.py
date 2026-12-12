@@ -562,16 +562,18 @@ def _record_merged(block: Any, head: Any, original: str, target_lang: str, promp
 
 
 def _covers_source(unit: Unit, target_lang: str) -> bool:
-    """Check whether a stored segment covers the current source unit."""
+    """Check whether a stored review or translation covers the current source unit."""
     seg = _segment(unit.head, target_lang)
-    if not seg.get("target_text"):
-        return False
-    if unit.kind == "table_latex" and not table_translation_preserves_structure(
-        unit.text, seg["target_text"]
-    ):
-        return False
     if (seg.get("lineage") or {}).get("input_hash") != _sha(unit.text):
         return False
+    if _is_reviewed(seg) and seg.get("disposition") in ("source", "scan"):
+        return True
+    if not seg.get("target_text"):
+        return False
+    if unit.kind == "table_latex":
+        valid = _reviewed_table_preserves_values if _is_reviewed(seg) else table_translation_preserves_structure
+        if not valid(unit.text, seg["target_text"]):
+            return False
     return all(_segment(b, target_lang).get("merged_into") == unit.head.id
                for b in unit.blocks[1:])
 
@@ -586,10 +588,57 @@ def is_translated(
     """Reuse a cached translation only with the same source and prompt."""
     if not _covers_source(unit, target_lang):
         return False
+    segment = _segment(unit.head, target_lang)
+    if _is_reviewed(segment):
+        return True
     prompt = _build_unit_prompt(
         unit, target_lang, glossary=glossary, protected_terms=protected_terms
     )
-    return (_segment(unit.head, target_lang).get("transformation") or {}).get("prompt_hash") == _sha(prompt)
+    return (segment.get("transformation") or {}).get("prompt_hash") == _sha(prompt)
+
+
+def _is_reviewed(segment: Dict[str, Any]) -> bool:
+    return (segment.get("transformation") or {}).get("agent_type") == "editorial_review"
+
+
+def apply_translation_reviews(
+    doc: KnowledgeDocument, target_lang: str, reviews: Dict[str, Dict[str, str]],
+) -> None:
+    """Apply reviewed translations or explicit source retention to missing units."""
+    units = {unit.head.id: unit for unit in collect_units(doc)}
+    for node_id, review in reviews.items():
+        unit = units.get(node_id)
+        if unit is None or _sha(unit.text) != review["input_hash"]:
+            raise ValueError(f"Review source has changed for {node_id}")
+        if _covers_source(unit, target_lang):
+            raise ValueError(f"Segment is already resolved for {node_id}")
+        choice = review["disposition"]
+        if choice == "translation":
+            target = review["target_text"].strip()
+            if not target or _WS.sub(" ", target) == _WS.sub(" ", unit.text):
+                raise ValueError(f"Review requires a translation for {node_id}")
+            if unit.kind == "table_latex" and not _reviewed_table_preserves_values(unit.text, target):
+                raise ValueError(f"Review changed table values for {node_id}")
+        elif choice == "scan" and not all(_bbox(block) for block in unit.blocks):
+            raise ValueError(f"Review has no source crop for {node_id}")
+        elif choice not in ("source", "scan"):
+            raise ValueError(f"Unknown review disposition for {node_id}")
+
+    reviewer = Target("Editorial review", "", "editorial_review", "review")
+    for node_id, review in reviews.items():
+        unit = units[node_id]
+        choice = review["disposition"]
+        if choice == "translation":
+            _record_unit(unit, review["target_text"].strip(), target_lang, "", reviewer)
+            _segment(unit.head, target_lang)["transformation"]["agent_type"] = "editorial_review"
+        else:
+            for block, original in zip(unit.blocks, unit.texts):
+                text = unit.text if block is unit.head else original
+                _record_translation(block, text, "", target_lang, prompt="", model=reviewer.model, agent=reviewer.name)
+                segment = _segment(block, target_lang)
+                segment["disposition"] = choice
+                segment["transformation"]["agent_type"] = "editorial_review"
+                segment["drift"] = {"protected_token_wer": 0.0, "escalated": False}
 
 
 def _record_unit(unit: Unit, translated: str, target_lang: str, prompt: str, target: "Target") -> None:
@@ -705,6 +754,23 @@ def table_translation_preserves_structure(original: str, translated: str) -> boo
         return False
     return _table_signature(original[before.end():-len(_TABLE_END)]) == (
         _table_signature(translated[after.end():-len(_TABLE_END)])
+    )
+
+
+_TABLE_LAYOUT = re.compile(
+    r"\\(?:begin\{tabular\}\s*(?:\[[^]]*\]\s*)?\{[^{}]*\}"
+    r"|multicolumn\s*\{\d+\}\s*\{[^{}]*\}|cline\s*\{\d+\s*-\s*\d+\})"
+)
+_TABLE_NUMERIC_DATA = re.compile(r"(?:[+−-]|\$[+−-]\$)?\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?")
+
+
+def _reviewed_table_preserves_values(original: str, translated: str) -> bool:
+    """Allow editorial layout repairs while retaining the sequence of numeric data."""
+    return (
+        _TABLE_HEADER.match(translated) is not None
+        and translated.endswith(_TABLE_END)
+        and _TABLE_NUMERIC_DATA.findall(_TABLE_LAYOUT.sub("", original))
+        == _TABLE_NUMERIC_DATA.findall(_TABLE_LAYOUT.sub("", translated))
     )
 
 
@@ -1013,10 +1079,19 @@ def translation_completeness(
             return _covers_source(unit, target_lang)
 
     translated_units = 0
+    retained_source = 0
+    retained_scan = 0
     models: Set[str] = set()
     missing_by_page: Dict[int, int] = {}
     for u in units:
         if covers(u):
+            disposition = _segment(u.head, target_lang).get("disposition")
+            if disposition == "source":
+                retained_source += 1
+                continue
+            if disposition == "scan":
+                retained_scan += 1
+                continue
             translated_units += 1
             model = (_segment(u.head, target_lang).get("transformation") or {}).get("model") or ""
             if model:
@@ -1026,7 +1101,7 @@ def translation_completeness(
             page_num = (pg + 1) if pg is not None else 0
             missing_by_page[page_num] = missing_by_page.get(page_num, 0) + 1
     total = len(units)
-    missing = total - translated_units
+    missing = total - translated_units - retained_source - retained_scan
     pct = round(100.0 * translated_units / total, 2) if total else 100.0
     md = getattr(doc, "metadata", None) or {}
     ocr_pages = set(md.get("ocr_missing_pages") or [])
@@ -1038,6 +1113,8 @@ def translation_completeness(
     return {
         "total": total,
         "translated": translated_units,
+        "retained_source": retained_source,
+        "retained_scan": retained_scan,
         "missing": missing,
         "coverage_pct": pct if not ocr_pages else None,
         "unit_coverage_pct": pct,
@@ -1060,6 +1137,8 @@ def assemble_book(doc: KnowledgeDocument, target_lang: str, output_path: str,
     return {
         "units": audit["total"],
         "translated": audit["translated"],
+        "retained_source": audit["retained_source"],
+        "retained_scan": audit["retained_scan"],
         "missing": audit["missing"],
         "coverage_pct": audit["coverage_pct"],
         "unit_coverage_pct": audit["unit_coverage_pct"],
