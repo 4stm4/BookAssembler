@@ -1,12 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import { Cpu, Copy, Check, RefreshCw, Image as ImageIcon, ListTree, Code2, AlertTriangle } from 'lucide-react';
-import kaeApi from '../api/client';
+import kaeApi, { type DiagramPinout } from '../api/client';
 
 export interface DiagramNodeItem {
   id: string;
   label: string;
   kind: string;
   gate?: string | null;
+  members?: string[];
 }
 
 export interface DiagramEdgeItem {
@@ -28,6 +29,7 @@ export interface DiagramModel {
   nodes: DiagramNodeItem[];
   edges: DiagramEdgeItem[];
   signals: DiagramSignalItem[];
+  pinout?: DiagramPinout;
 }
 
 interface DiagramViewerProps {
@@ -57,6 +59,58 @@ const DIR_BADGE: Record<string, string> = {
   internal: 'bg-slate-700/60 text-slate-300 border-slate-600/40',
 };
 
+function PinoutPreview({ pinout, id }: { pinout: DiagramPinout; id: string }) {
+  const [x0, y0, x1, y1] = pinout.body;
+  const fontSize = pinout.width * .014;
+  const inset = fontSize / 4;
+  const leftEnd = Math.min(...pinout.pins.filter((pin) => pin.side === 'left').map((pin) => pin.x));
+  const rightEnd = Math.max(...pinout.pins.filter((pin) => pin.side === 'right').map((pin) => pin.x));
+  const marker = `url(#pinout-arrow-${id})`;
+  return (
+    <svg viewBox={`0 0 ${pinout.width} ${pinout.height}`} className="w-full h-auto max-h-[560px]"
+      role="img" aria-label={pinout.chip} fill="#e2e8f0" fontSize={fontSize}>
+      <defs>
+        <marker id={`pinout-arrow-${id}`} viewBox="0 0 10 10" refX="8" refY="5"
+          markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+          <path d="M 0 1 L 9 5 L 0 9 z" fill="#94a3b8" />
+        </marker>
+      </defs>
+      <rect x={x0} y={y0} width={x1-x0} height={y1-y0} fill="#1e293b" stroke="#94a3b8" />
+      <text x={(x0+x1)/2} y={(y0+y1)/2} textAnchor="middle" fontSize={fontSize*1.6}>{pinout.chip}</text>
+      {pinout.pins.map((pin) => {
+        const left = pin.side === 'left';
+        const inner = left ? x0 : x1;
+        return (
+          <g key={`${pin.side}-${pin.y}`} dominantBaseline="middle">
+            <line x1={pin.x} y1={pin.y} x2={inner} y2={pin.y} stroke="#94a3b8"
+              markerStart={pin.direction === 'out' || pin.direction === 'inout' ? marker : undefined}
+              markerEnd={pin.direction === 'in' || pin.direction === 'inout' ? marker : undefined} />
+            <text x={pin.x + (left ? -inset : inset)} y={pin.y} textAnchor={left ? 'end' : 'start'}
+              textDecoration={pin.active_low ? 'overline' : undefined}>{pin.name}</text>
+            <text x={inner + (left ? inset : -inset)} y={pin.y} textAnchor={left ? 'start' : 'end'}>{pin.number}</text>
+          </g>
+        );
+      })}
+      {pinout.groups.map((group) => {
+        const left = group.side === 'left';
+        const x = group.x ?? (left ? leftEnd-pinout.width*.20 : rightEnd+pinout.width*.10);
+        const middle = (group.y0+group.y1)/2;
+        const labelX = x + (left ? -inset : inset);
+        const lines = wrapLines(group.label, 12);
+        return (
+          <g key={`${group.side}-${group.y0}-${group.y1}`}>
+            <path d={`M ${x} ${group.y0} V ${group.y1}`} stroke="#94a3b8" />
+            <text x={labelX} y={middle - (lines.length-1)*fontSize/2} textAnchor={left ? 'end' : 'start'}
+              dominantBaseline="middle">
+              {lines.map((line, index) => <tspan key={index} x={labelX} dy={index ? fontSize : 0}>{line}</tspan>)}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
 function computeLayout(nodes: DiagramNodeItem[], edges: DiagramEdgeItem[]) {
   const outAdj: Record<string, string[]> = {};
   const inDeg: Record<string, number> = {};
@@ -67,7 +121,7 @@ function computeLayout(nodes: DiagramNodeItem[], edges: DiagramEdgeItem[]) {
     kindById[n.id] = n.kind || 'block';
   }
   for (const e of edges) {
-    if (outAdj[e.from] && inDeg[e.to] !== undefined) {
+    if (outAdj[e.from] && inDeg[e.to] !== undefined && kindById[e.from] !== 'output' && kindById[e.to] !== 'input') {
       outAdj[e.from].push(e.to);
       inDeg[e.to] += 1;
     }
@@ -78,11 +132,18 @@ function computeLayout(nodes: DiagramNodeItem[], edges: DiagramEdgeItem[]) {
     .filter((n) => inDeg[n.id] === 0 || n.kind === 'input')
     .map((n) => n.id);
   const visited = new Set<string>();
-  while (queue.length > 0) {
+  while (visited.size < nodes.length) {
+    if (!queue.length) {
+      const seed = nodes.filter((n) => !visited.has(n.id)).reduce(
+        (best, item) => inDeg[item.id] < inDeg[best.id] ? item : best,
+      );
+      queue.push(seed.id);
+    }
     const u = queue.shift()!;
+    if (visited.has(u)) continue;
     visited.add(u);
     for (const v of outAdj[u] || []) {
-      if (layer[v] <= layer[u] && layer[u] < 8) {
+      if (!visited.has(v) && layer[v] <= layer[u] && layer[u] < 5) {
         layer[v] = layer[u] + 1;
       }
       inDeg[v] -= 1;
@@ -93,7 +154,7 @@ function computeLayout(nodes: DiagramNodeItem[], edges: DiagramEdgeItem[]) {
   const hasNonOut = nodes.some((n) => n.kind !== 'output');
   if (hasNonOut) {
     for (const n of nodes) {
-      if (n.kind === 'output' && (outAdj[n.id] || []).length === 0) {
+      if (n.kind === 'output') {
         layer[n.id] = Math.max(1, maxLayer);
       } else if (n.kind === 'input') {
         layer[n.id] = 0;
@@ -107,31 +168,69 @@ function computeLayout(nodes: DiagramNodeItem[], edges: DiagramEdgeItem[]) {
   }
   const colKeys = Object.keys(cols).map(Number).sort((a, b) => a - b);
   const nodeW = 168;
-  const nodeH = 54;
   const colGap = 76;
   const rowGap = 24;
   const padX = 24;
   const padY = 24;
-  const maxRows = Math.max(1, ...colKeys.map((k) => cols[k].length));
-  const totalH = padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap;
+  const heights = Object.fromEntries(nodes.map((n) => [n.id, Math.max(54, nodeLines(n).length * 12 + 20)]));
+  const columnHeight = (items: DiagramNodeItem[]) =>
+    items.reduce((height, n) => height + heights[n.id], 0) + Math.max(0, items.length - 1) * rowGap;
+  const totalH = padY * 2 + Math.max(54, ...colKeys.map((k) => columnHeight(cols[k])));
   const totalW = padX * 2 + colKeys.length * nodeW + Math.max(0, colKeys.length - 1) * colGap;
 
   const pos: Record<string, { x: number; y: number; w: number; h: number; col: number }> = {};
   colKeys.forEach((k, ci) => {
     const items = cols[k];
-    const colH = items.length * nodeH + Math.max(0, items.length - 1) * rowGap;
-    const startY = (totalH - colH) / 2;
-    items.forEach((n, ri) => {
+    let y = (totalH - columnHeight(items)) / 2;
+    items.forEach((n) => {
       pos[n.id] = {
         x: padX + ci * (nodeW + colGap),
-        y: startY + ri * (nodeH + rowGap),
+        y,
         w: nodeW,
-        h: nodeH,
+        h: heights[n.id],
         col: ci,
       };
+      y += heights[n.id] + rowGap;
     });
   });
-  return { pos, width: Math.max(360, totalW), height: Math.max(160, totalH) };
+  let topLanes = 0;
+  let bottomLanes = 0;
+  const routes = edges.map((e) => {
+    const a = pos[e.from];
+    const b = pos[e.to];
+    if (!a || !b) return null;
+    const y1 = a.y + a.h / 2;
+    const y2 = b.y + b.h / 2;
+    if (a.col === b.col) {
+      const x = a.x + a.w / 2;
+      const fromY = a.y < b.y ? a.y + a.h : a.y;
+      const toY = a.y < b.y ? b.y : b.y + b.h;
+      return { path: `M ${x} ${fromY} L ${x} ${toY}`, labelX: x + 6, labelY: (fromY + toY) / 2 };
+    }
+    if (b.col === a.col + 1) {
+      const x1 = a.x + a.w;
+      const x2 = b.x;
+      const midX = (x1 + x2) / 2;
+      return {
+        path: `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`,
+        labelX: midX, labelY: (y1 + y2) / 2 - 5,
+      };
+    }
+    const above = b.col > a.col && (y1 + y2) < totalH;
+    if (above) topLanes += 1;
+    else bottomLanes += 1;
+    const laneY = above ? padY - 16 * topLanes : totalH - padY + 16 * bottomLanes;
+    const x1 = a.x + a.w - 9;
+    const x2 = b.x + 9;
+    const fromY = above ? a.y : a.y + a.h;
+    const toY = above ? b.y : b.y + b.h;
+    return {
+      path: `M ${x1} ${fromY} V ${laneY} H ${x2} V ${toY}`,
+      labelX: (x1 + x2) / 2, labelY: laneY - 5,
+    };
+  });
+  const top = -16 * topLanes;
+  return { pos, routes, top, width: Math.max(360, totalW), height: Math.max(160, totalH + 16 * bottomLanes - top) };
 }
 
 function wrapLines(text: string, maxChars = 22): string[] {
@@ -153,6 +252,10 @@ function wrapLines(text: string, maxChars = 22): string[] {
   return lines.slice(0, 3);
 }
 
+function nodeLines(node: DiagramNodeItem): string[] {
+  return [node.label, ...(node.members || [])].flatMap((label) => wrapLines(label, 21));
+}
+
 export const DiagramViewer: React.FC<DiagramViewerProps> = ({
   jobId,
   blockId,
@@ -166,7 +269,7 @@ export const DiagramViewer: React.FC<DiagramViewerProps> = ({
   const [model, setModel] = useState<DiagramModel | null>(initialModel);
   const [mermaid, setMermaid] = useState<string>(initialMermaid);
   const [summary, setSummary] = useState<string>(initialSummary || initialModel?.summary || '');
-  const [verified] = useState<boolean>(initialVerified);
+  const [verified, setVerified] = useState<boolean>(initialVerified);
   const [tab, setTab] = useState<'svg' | 'signals' | 'mermaid' | 'scan'>(
     initialModel && initialModel.nodes?.length > 0 ? 'svg' : 'scan',
   );
@@ -187,6 +290,7 @@ export const DiagramViewer: React.FC<DiagramViewerProps> = ({
       setModel(res.model);
       setMermaid(res.mermaid || '');
       setSummary(res.summary || res.model?.summary || '');
+      setVerified(Boolean(res.verified));
       setTab(res.model?.nodes?.length ? 'svg' : 'signals');
     } catch (e: any) {
       setError(e?.message || 'Ошибка распознавания схемы');
@@ -278,8 +382,9 @@ export const DiagramViewer: React.FC<DiagramViewerProps> = ({
             )}
           </div>
           <div className="overflow-x-auto rounded-lg bg-slate-900/70 border border-slate-800 p-2">
+            {model.pinout ? <PinoutPreview pinout={model.pinout} id={blockId} /> : (
             <svg
-              viewBox={`0 0 ${layout.width} ${layout.height}`}
+              viewBox={`0 ${layout.top} ${layout.width} ${layout.height}`}
               className="w-full h-auto max-h-[420px]"
               role="img"
               aria-label={model.title}
@@ -299,26 +404,12 @@ export const DiagramViewer: React.FC<DiagramViewerProps> = ({
               </defs>
 
               {(model.edges || []).map((e, idx) => {
-                const a = layout.pos[e.from];
-                const b = layout.pos[e.to];
-                if (!a || !b) return null;
-                const x1 = a.col <= b.col ? a.x + a.w : a.x;
-                const y1 = a.y + a.h / 2;
-                const x2 = a.col <= b.col ? b.x : b.x + b.w;
-                const y2 = b.y + b.h / 2;
-                const mx = (x1 + x2) / 2;
-                const pathD =
-                  a.col < b.col
-                    ? `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`
-                    : a.col === b.col
-                      ? `M ${a.x + a.w / 2} ${a.y + a.h} L ${b.x + b.w / 2} ${b.y}`
-                      : `M ${x1} ${y1} C ${x1 - 30} ${y1 + 45}, ${x2 + 30} ${y2 + 45}, ${x2} ${y2}`;
-                const lx = a.col === b.col ? a.x + a.w / 2 + 6 : mx;
-                const ly = a.col === b.col ? (a.y + a.h + b.y) / 2 : (y1 + y2) / 2 - 5;
+                const route = layout.routes[idx];
+                if (!route) return null;
                 return (
                   <g key={`${e.from}-${e.to}-${idx}`}>
                     <path
-                      d={pathD}
+                      d={route.path}
                       fill="none"
                       stroke="#94a3b8"
                       strokeWidth="1.6"
@@ -326,8 +417,8 @@ export const DiagramViewer: React.FC<DiagramViewerProps> = ({
                     />
                     {e.label && (
                       <text
-                        x={lx}
-                        y={ly}
+                        x={route.labelX}
+                        y={route.labelY}
                         textAnchor="middle"
                         fontSize="9"
                         fontFamily="monospace"
@@ -347,7 +438,7 @@ export const DiagramViewer: React.FC<DiagramViewerProps> = ({
                 const p = layout.pos[n.id];
                 if (!p) return null;
                 const c = NODE_COLORS[n.kind] || NODE_COLORS.block;
-                const textLines = wrapLines(n.label, 21);
+                const textLines = nodeLines(n);
                 const rx = n.kind === 'input' || n.kind === 'output' ? 16 : n.kind === 'gate' ? 6 : 8;
                 return (
                   <g key={n.id}>
@@ -393,6 +484,7 @@ export const DiagramViewer: React.FC<DiagramViewerProps> = ({
                 );
               })}
             </svg>
+            )}
           </div>
           {summary && (
             <p className="text-xs text-slate-300 leading-relaxed bg-slate-900/60 rounded-lg px-3 py-2 border border-slate-800">

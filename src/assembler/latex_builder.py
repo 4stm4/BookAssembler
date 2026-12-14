@@ -49,6 +49,7 @@ from src.krm.models import (
     TocEntryBlock,
     VisualLayout,
 )
+from src.krm.traversal import walk
 
 log = logging.getLogger(__name__)
 
@@ -316,6 +317,9 @@ _LANG_ALIASES: Dict[str, Tuple[str, ...]] = {
 
 _INK_ASSET_DIR: ContextVar[Optional[str]] = ContextVar("_INK_ASSET_DIR", default=None)
 _SOURCE_PDF_PATH: ContextVar[Optional[str]] = ContextVar("_SOURCE_PDF_PATH", default=None)
+_FIGURE_CAPTIONS: ContextVar[Tuple[frozenset[str], frozenset[str]]] = ContextVar(
+    "_FIGURE_CAPTIONS", default=(frozenset(), frozenset()),
+)
 _TOC_TARGETS: ContextVar[Dict[str, int]] = ContextVar("_TOC_TARGETS", default={})
 _INDEX_TARGETS: ContextVar[Dict[str, int]] = ContextVar("_INDEX_TARGETS", default={})
 _INDEX_BLOCKS: ContextVar[frozenset[str]] = ContextVar("_INDEX_BLOCKS", default=frozenset())
@@ -415,13 +419,16 @@ def _translated(node: Any, fallback: str, target_lang: str) -> str:
 
 
 def _reviewed_code_listing(node: CodeBlock, target_lang: str) -> str:
-    """Use a reviewed Z80 listing translation only when its instructions match."""
-    from src.assembler.translator import _is_reviewed, _segment, _sha
+    """Use a verified Z80 listing translation only when its instructions match."""
+    from src.assembler.translator import _segment, _sha
 
     if node.programming_language != "z80" or not target_lang:
         return ""
     segment = _segment(node, target_lang)
-    if not _is_reviewed(segment) or (segment.get("lineage") or {}).get("input_hash") != _sha(node.code_text or ""):
+    agent_type = (segment.get("transformation") or {}).get("agent_type")
+    if agent_type not in ("editorial_review", "technical_recognition"):
+        return ""
+    if (segment.get("lineage") or {}).get("input_hash") != _sha(node.code_text or ""):
         return ""
     translated = segment.get("target_text") or ""
     source_lines = [line.split(";", 1)[0] for line in (node.code_text or "").splitlines()]
@@ -479,6 +486,11 @@ def build_latex(
     rendered per-page with positional layout for special pages (title, toc,
     cover) and reflow for text pages (RFC 0021 §3).
     """
+    captions = [node for node in walk(doc) if isinstance(node, CaptionBlock) and not node.is_tombstoned] if target_lang else []
+    caption_token = _FIGURE_CAPTIONS.set((
+        frozenset(node.target_block_id for node in captions if node.target_block_id),
+        frozenset(" ".join(node.caption_text.split()) for node in captions if node.caption_text),
+    ))
     token = _INK_ASSET_DIR.set(asset_dir)
     src_path: Optional[str] = None
     if asset_dir and target_lang:
@@ -514,6 +526,7 @@ def build_latex(
     finally:
         _SOURCE_PDF_PATH.reset(src_token)
         _INK_ASSET_DIR.reset(token)
+        _FIGURE_CAPTIONS.reset(caption_token)
 
 
 def _build_linear_latex(doc: KnowledgeDocument, target_lang: str) -> str:
@@ -1273,6 +1286,7 @@ def _render_figure_ink_png(node: Any) -> Optional[str]:
 
 def _render_translated_diagram(node: Any, target_lang: str) -> str:
     """Hybrid translated diagram render:
+    - Explicit application reconstructions render the saved TikZ model directly.
     - Real electronic schematics / pinouts / timing diagrams keep the crisp
       text-masked original drawing (`printed_ink` PNG, fallback 200 DPI crop)
       placed side-by-side with the translated summary and compact signal table
@@ -1283,18 +1297,22 @@ def _render_translated_diagram(node: Any, target_lang: str) -> str:
     md = getattr(node, "metadata", None) or {}
     model = md.get("diagram_model") or {}
     dtype = str(model.get("diagram_type") or "block_diagram")
-    # A reviewed drawing can explicitly leave the title to its caption block.
-    source_title = model.get("title")
+    vector_output = bool(md.get("diagram_vector_output"))
+    source_title = getattr(node, "caption_text", "") if vector_output else model.get("title")
     if source_title is None:
         source_title = getattr(node, "caption_text", "")
+    if vector_output and source_title:
+        caption_targets, caption_texts = _FIGURE_CAPTIONS.get()
+        if node.id in caption_targets or " ".join(source_title.split()) in caption_texts:
+            source_title = ""
     title = _esc(_translated(node, str(source_title), target_lang)) if source_title else ""
-    summary = _esc(md.get("diagram_summary") or model.get("summary") or "")
-    signals = model.get("signals") or []
+    summary = "" if vector_output else _esc(md.get("diagram_summary") or model.get("summary") or "")
+    signals = [] if vector_output else model.get("signals") or []
     asset_dir = _INK_ASSET_DIR.get()
 
     is_original_img = False
     graphic = ""
-    if dtype in _ORIGINAL_SCHEMATIC_TYPES:
+    if not vector_output and dtype in _ORIGINAL_SCHEMATIC_TYPES:
         ink_png = _render_figure_ink_png(node)
         if ink_png:
             is_original_img = True
@@ -1305,7 +1323,7 @@ def _render_translated_diagram(node: Any, target_lang: str) -> str:
             if crop:
                 is_original_img = True
                 graphic = f"\\includegraphics[width=\\linewidth,height=0.34\\textheight,keepaspectratio]{{{crop}}}\n"
-    if not graphic and asset_dir and isinstance(model, dict) and model.get("nodes"):
+    if not vector_output and not graphic and asset_dir and model.get("nodes"):
         from src.assembler.diagram_reconstructor import render_dot_pdf
         dot_pdf = render_dot_pdf(model, asset_dir)
         if dot_pdf:

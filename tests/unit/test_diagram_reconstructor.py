@@ -4,7 +4,9 @@ import json
 import pytest
 
 from src.assembler.diagram_reconstructor import (
+    apply_diagram_label_localization,
     apply_diagram_reconstruction,
+    has_diagram_translation,
     model_to_mermaid,
     model_to_tikz,
     normalize_diagram_model,
@@ -14,6 +16,7 @@ from src.assembler.diagram_labels import label_candidates
 from src.assembler.latex_builder import build_latex
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.krm.models import (
+    CaptionBlock,
     ContainerUnit,
     DiagramBlock,
     KnowledgeDocument,
@@ -116,6 +119,16 @@ def test_model_to_mermaid_is_deterministic_and_valid():
     assert 'di_0 -->|"8 бит данных"| latch_1' in mmd
 
 
+def test_structured_group_retains_register_members_in_both_vector_representations():
+    raw = _sample_raw_model()
+    raw["nodes"][2]["members"] = ["Регистр A", "Регистр B"]
+    model = normalize_diagram_model(raw)
+
+    assert model["nodes"][2]["members"] == ["Регистр A", "Регистр B"]
+    assert "Регистр A / Регистр B" in model_to_mermaid(model)
+    assert r"Регистр A\\Регистр B" in model_to_tikz(model)
+
+
 def test_model_to_tikz_escapes_special_chars_and_uses_valid_pgf_styles():
     model = normalize_diagram_model(_sample_raw_model())
     tikz = model_to_tikz(model)
@@ -128,6 +141,17 @@ def test_model_to_tikz_escapes_special_chars_and_uses_valid_pgf_styles():
     assert r"STB \& MD [AND]" in tikz
     # Feedback edge places label before destination coordinate on `to[...]`
     assert r"to[out=-90,in=-90,looseness=0.55] node[midway, below, edge_lbl] {INT\_FB} (stb.south);" in tikz
+
+
+def test_reviewed_tikz_routes_long_and_feedback_edges_past_intermediate_boxes():
+    raw = _sample_raw_model()
+    raw["edges"].append({"from": "di_0", "to": "do_0"})
+    tikz = model_to_tikz(normalize_diagram_model(raw), route_outside=True)
+
+    assert r"(do_0.south east |- edge-lane-3)" in tikz
+    assert r"(stb.south west |- edge-lane-3) -- (stb.south west)" in tikz
+    assert r"(di_0.north east |- edge-lane-4)" in tikz
+    assert r"(do_0.north west |- edge-lane-4) -- (do_0.north west)" in tikz
 
 
 def test_reconstruct_diagram_caches_result_and_respects_force(tmp_path, monkeypatch):
@@ -164,6 +188,33 @@ def test_reconstruct_diagram_caches_result_and_respects_force(tmp_path, monkeypa
     )
     assert res3 is not None
     assert len(calls) == 2
+
+
+def test_explicit_topology_review_saves_the_checked_edges(tmp_path, monkeypatch):
+    from src.agents import router
+    from src.assembler import diagram_reconstructor as dr
+
+    draft = _sample_raw_model()
+    revised = _sample_raw_model()
+    revised["edges"] = [edge for edge in revised["edges"] if edge["from"] != edge["to"]]
+    revised["edges"][0] = {"from": "di_0", "to": "stb", "label": "DI"}
+    replies = iter([draft, revised])
+    prompts = []
+
+    def read(*_args, prompt, **_kwargs):
+        prompts.append(prompt)
+        return json.dumps(next(replies))
+
+    monkeypatch.setattr(dr, "_cache_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(router, "pick", lambda _: ("http://vision.invalid", "test", "ollama"))
+    monkeypatch.setattr(router, "call_infer", read)
+
+    result = reconstruct_diagram(b"image", review_topology=True)
+
+    assert result and result["topology_reviewed"] and result["vector_output"]
+    assert result["model"]["edges"][0] == revised["edges"][0]
+    assert "printed arrowhead" in prompts[1]
+    assert "di_0 -->" in result["mermaid"]
 
 
 def test_apply_diagram_reconstruction_updates_metadata_and_kg():
@@ -231,6 +282,45 @@ def test_latex_builder_uses_reconstructed_tikz_only_for_translated_target():
     tex_src = build_latex(doc, target_lang="", page_aware=False)
     assert r"\resizebox{\linewidth}{!}{\usebox0}" not in tex_src
     assert r"8-разрядная защёлка" not in tex_src
+
+
+def test_explicit_reconstruction_replaces_label_overlay_with_inline_tikz(tmp_path, monkeypatch):
+    from src.assembler import latex_builder
+
+    model = normalize_diagram_model(_sample_raw_model())
+    block = DiagramBlock(caption_text="Register bank", metadata={
+        "printed_ink": {"box": [0.1, 0.2, 0.9, 0.6], "shape": [4, 4], "runs": [[0, 0, 3]]},
+        "diagram_label_localizations": {"ru": {"labels": []}},
+    })
+    caption = CaptionBlock(caption_text="Register bank", metadata={
+        "translations": {"Russian": {"target_text": "Блок регистров"}},
+    })
+    doc = KnowledgeDocument(root_containers=[ContainerUnit(children=[block, caption])])
+
+    def unexpected_image(*_args):
+        pytest.fail("Explicit vector reconstruction tried to include an image")
+
+    monkeypatch.setattr(latex_builder, "_render_figure_ink_png", unexpected_image)
+    monkeypatch.setattr("src.assembler.diagram_reconstructor.render_dot_pdf", unexpected_image)
+    apply_diagram_reconstruction(block, {
+        "model": model, "tikz": model_to_tikz(model, route_outside=True),
+        "target_lang": "Russian", "vector_output": True,
+    })
+
+    assert has_diagram_translation(block, "Russian")
+    tex = build_latex(doc, "Russian", page_aware=False, asset_dir=str(tmp_path))
+    assert r"\draw[->, thick" in tex
+    assert r"\providecommand{\kaeDiagramWord}[2]" in tex
+    assert r"\kaeDiagramWord{2.5cm}{защёлка}" in tex
+    assert r"\includegraphics" not in tex
+    assert "Register bank" not in tex
+    assert tex.count("Блок регистров") == 1
+    assert block.metadata["diagram_label_localizations"]["ru"] == {"labels": []}
+
+    apply_diagram_label_localization(block, "German", {"labels": []})
+    assert has_diagram_translation(block, "Russian")
+    apply_diagram_label_localization(block, "ru", {"labels": []})
+    assert not has_diagram_translation(block, "Russian")
 
 
 @pytest.mark.parametrize("model, has_inline_title", [({}, True), ({"title": ""}, False)])

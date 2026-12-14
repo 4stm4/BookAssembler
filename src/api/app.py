@@ -26,7 +26,7 @@ import os
 from tempfile import NamedTemporaryFile
 import threading
 import time
-from typing import Any, AsyncGenerator, BinaryIO, Dict, List, Optional, Union
+from typing import Any, AsyncGenerator, BinaryIO, Dict, List, Literal, Optional, Union
 from uuid import UUID, uuid4
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
@@ -84,6 +84,7 @@ from src.krm.models import (
     ListBlock,
     ListItemBlock,
     MathInline,
+    NormalizedRect,
     ParagraphBlock,
     SidebarBlock,
     TocEntryBlock,
@@ -2046,7 +2047,7 @@ def create_app() -> FastAPI:
         return found
 
     async def _render_diagram_crop_png(
-        job_id: str, doc: KnowledgeDocument, node: DiagramBlock
+        job_id: str, doc: KnowledgeDocument, node: DiagramBlock, *, dpi: int = 150,
     ) -> bytes:
         vl = node.visual_layout
         if vl is None or vl.bounding_box is None:
@@ -2064,7 +2065,7 @@ def create_app() -> FastAPI:
                 pw, ph = page.rect.width, page.rect.height
                 bb = vl.bounding_box
                 clip = fitz.Rect(bb.x0 * pw, bb.y0 * ph, bb.x1 * pw, bb.y1 * ph)
-                return page.get_pixmap(clip=clip, dpi=150).tobytes("png")
+                return page.get_pixmap(clip=clip, dpi=dpi).tobytes("png")
             finally:
                 pdf_doc.close()
 
@@ -2078,23 +2079,28 @@ def create_app() -> FastAPI:
     ) -> Dict[str, Any]:
         """Reconstruct a scanned DiagramBlock into a structured schematic, Mermaid, and vector TikZ."""
         from src.assembler.diagram_reconstructor import (
+            apply_diagram_label_localization,
             apply_diagram_reconstruction,
             reconstruct_diagram,
         )
+        from src.assembler.pinout import is_pinout_caption
 
         doc = _settled_doc(job_id)
         node = _find_node(doc, block_id)
         if node is None or not isinstance(node, DiagramBlock):
             raise HTTPException(status_code=404, detail="Diagram not found")
-        png = await _render_diagram_crop_png(job_id, doc, node)
+        caption = getattr(node, "caption_text", "") or getattr(node, "alt_text", "") or ""
+        dpi = 150 if body.preserve_geometry else 225
+        if not body.preserve_geometry and is_pinout_caption(caption):
+            dpi = 360
+        png = await _render_diagram_crop_png(job_id, doc, node, dpi=dpi)
         if body.preserve_geometry:
             from src.assembler.diagram_labels import localize_diagram_labels
 
             result = await asyncio.to_thread(localize_diagram_labels, node, png, body.target_lang)
             if result is None:
                 raise HTTPException(status_code=503, detail="Diagram label translation failed")
-            node.metadata = node.metadata or {}
-            node.metadata.setdefault("diagram_label_localizations", {})[body.target_lang] = result
+            apply_diagram_label_localization(node, body.target_lang, result)
             _persist_doc(job_id, doc)
             return {"status": "localized", "block_id": block_id, **result}
         labels = [
@@ -2102,7 +2108,6 @@ def create_app() -> FastAPI:
             for lbl in (getattr(node, "labels", None) or [])
             if isinstance(lbl, dict) and str(lbl.get("text") or "").strip()
         ]
-        caption = getattr(node, "caption_text", "") or getattr(node, "alt_text", "") or ""
         result = await asyncio.to_thread(
             reconstruct_diagram,
             png,
@@ -2110,6 +2115,7 @@ def create_app() -> FastAPI:
             caption=caption,
             target_lang=body.target_lang,
             force=body.force,
+            review_topology=True,
         )
         if not result:
             raise HTTPException(
@@ -2118,6 +2124,8 @@ def create_app() -> FastAPI:
             )
         if result.get("not_a_diagram"):
             raise HTTPException(status_code=422, detail="The agent found no diagram in this region")
+        if result.get("topology_unverified"):
+            raise HTTPException(status_code=422, detail="The agent could not verify the diagram connections against the scan")
         kg = (graphs_store.get(job_id) or {}).get("kg")
         apply_diagram_reconstruction(node, dict(result, target_lang=body.target_lang), kg=kg)
         _persist_doc(job_id, doc)
@@ -2143,6 +2151,7 @@ def create_app() -> FastAPI:
         preserve_geometry: bool = False,
     ) -> Dict[str, Any]:
         from src.assembler.diagram_reconstructor import (
+            apply_diagram_label_localization,
             apply_diagram_reconstruction,
             has_diagram_translation,
             reconstruct_diagram,
@@ -2189,8 +2198,7 @@ def create_app() -> FastAPI:
                     if result is None:
                         failed += 1
                         continue
-                    node.metadata = node.metadata or {}
-                    node.metadata.setdefault("diagram_label_localizations", {})[target_lang] = result
+                    apply_diagram_label_localization(node, target_lang, result)
                     localized += int(bool(result["labels"]))
                     labels_translated += len(result["labels"])
                     unsaved += 1
@@ -2354,6 +2362,65 @@ def create_app() -> FastAPI:
         _persist_doc(job_id, doc)
         audit_logger.log("TABLE_RECOGNIZED", "agent", {"job_id": job_id, "block_id": block_id})
         return {"status": "recognized", "block_id": block_id, "latex": latex.strip()}
+
+    class TechnicalRecognitionRequest(BaseModel):
+        page_index: int = Field(ge=0)
+        bbox: tuple[float, float, float, float]
+        kind: Literal["table", "z80_listing"]
+        target_lang: str = Field(default="", max_length=64)
+
+    @app.post("/api/v1/jobs/{job_id}/technical-recognition")
+    async def technical_recognition(job_id: str, body: TechnicalRecognitionRequest) -> Dict[str, Any]:
+        """Read a source region twice and persist it as KRM when its values agree."""
+        import pymupdf as fitz
+
+        from src.assembler.source_review import replace_reviewed_region
+        from src.assembler.technical_recognition import (
+            RecognitionUnavailable,
+            UnverifiedRecognition,
+            recognize_technical_region,
+        )
+
+        try:
+            region = NormalizedRect(*body.bbox)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if not region.width or not region.height:
+            raise HTTPException(422, "Empty source region")
+        doc = _settled_doc(job_id)
+        pdf = await _open_source_pdf(job_id, doc)
+
+        def render() -> bytes:
+            with pdf:
+                if body.page_index >= len(pdf):
+                    raise HTTPException(422, "Source page out of range")
+                page = pdf[body.page_index]
+                w, h = page.rect.width, page.rect.height
+                clip = fitz.Rect(w * region.x0, h * region.y0, w * region.x1, h * region.y1)
+                zoom = min(4.0, 2200 / max(clip.width, clip.height))
+                return page.get_pixmap(clip=clip, matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY).tobytes("png")
+
+        try:
+            png = await asyncio.to_thread(render)
+            replacement = await asyncio.to_thread(recognize_technical_region, png, body.kind, body.target_lang)
+        except UnverifiedRecognition as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except RecognitionUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
+        if _settled_doc(job_id) is not doc:
+            raise HTTPException(409, "Document changed during recognition")
+        try:
+            replace_reviewed_region(
+                doc, body.page_index, region, replacement, replace_source_scan=True,
+                persist=lambda: _persist_doc(job_id, doc),
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        verification = replacement.metadata["technical_recognition"]
+        audit_logger.log("TECHNICAL_REGION_RECOGNIZED", "agent", {
+            "job_id": job_id, "block_id": replacement.id, "page_index": body.page_index, **verification,
+        })
+        return {"status": "verified", "block_id": replacement.id, **verification}
 
     # --- SemanticChunker & Translation Endpoints ---
 

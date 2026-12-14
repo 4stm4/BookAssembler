@@ -13,6 +13,18 @@ import {
 
 const API_BASE = '/api/v1';
 
+export interface DiagramPinout {
+  width: number;
+  height: number;
+  body: [number, number, number, number];
+  chip: string;
+  pins: Array<{
+    side: 'left' | 'right'; x: number; y: number; number: string; name: string;
+    direction: 'in' | 'out' | 'inout' | 'unknown'; active_low: boolean;
+  }>;
+  groups: Array<{ side: 'left' | 'right'; x?: number; y0: number; y1: number; label: string }>;
+}
+
 export class KAEApiClient {
   /**
    * Upload a document file or raw text payload to start processing.
@@ -256,9 +268,10 @@ export class KAEApiClient {
       title: string;
       diagram_type: string;
       summary: string;
-      nodes: Array<{ id: string; label: string; kind: string; gate?: string | null }>;
+      nodes: Array<{ id: string; label: string; kind: string; gate?: string | null; members?: string[] }>;
       edges: Array<{ from: string; to: string; label?: string }>;
       signals: Array<{ name: string; direction: string; description: string }>;
+      pinout?: DiagramPinout;
     };
     mermaid: string;
     tikz: string;

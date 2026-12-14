@@ -105,6 +105,34 @@ def test_an_unclaimed_block_keeps_its_text(env):
     assert node["confidence_score"] == 0.7
 
 
+def test_chunk_export_keeps_source_locations_from_saved_krm(env):
+    docs = env / "kae" / "docs"
+    docs.mkdir(parents=True)
+    blocks = [
+        {"id": "first", "type": "ParagraphBlock", "text": "First fragment.",
+         "page_index": 0, "bbox": [0.1, 0.2, 0.7, 0.3]},
+        {"id": "second", "type": "ParagraphBlock", "text": "Second fragment.",
+         "page_index": 3, "bbox": [0.2, 0.6, 0.8, 0.7]},
+        {"id": "unlocated", "type": "ParagraphBlock", "text": "Fragment without layout."},
+    ]
+    (docs / "chunk-sources.json").write_text(json.dumps({
+        "containers": [{"type": "ContainerUnit", "children": blocks}],
+    }))
+
+    with TestClient(create_app()) as client:
+        response = client.get("/api/v1/jobs/chunk-sources/chunks")
+
+    assert response.status_code == 200
+    [chunk] = response.json()["chunks"]
+    assert chunk["source_krm_ids"] == ["first", "second", "unlocated"]
+    assert chunk["breadcrumbs"]["page_numbers"] == [1, 4]
+    assert chunk["source_locations"] == [
+        {"krm_id": "first", "page": 0, "bbox": [0.1, 0.2, 0.7, 0.3]},
+        {"krm_id": "second", "page": 3, "bbox": [0.2, 0.6, 0.8, 0.7]},
+        {"krm_id": "unlocated", "page": None, "bbox": None},
+    ]
+
+
 @pytest.mark.parametrize("with_inlines", [False, True])
 def test_a_reloaded_ocr_block_recovers_text_and_drops_corrupted_render_data(env, with_inlines):
     docs = env / "kae" / "docs"
