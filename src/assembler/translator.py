@@ -32,11 +32,13 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from src.agents.text import generate_text
+from src.analyzers.ocr.rules import is_ocr_no_text_response
 from src.krm.models import (
     BibEntryBlock,
     CalloutBlock,
     CaptionBlock,
     ContainerUnit,
+    DiagramBlock,
     DOCUMENT_CONTAINER,
     FootnoteBlock,
     KnowledgeDocument,
@@ -47,6 +49,7 @@ from src.krm.models import (
     TitlePageBlock,
     TocEntryBlock,
 )
+from src.krm.traversal import walk
 
 log = logging.getLogger(__name__)
 
@@ -259,9 +262,13 @@ def _build_unit_prompt(
         return _build_table_latex_prompt(
             unit.text, target_lang, glossary=glossary, protected_terms=protected_terms
         )
-    return _build_translate_prompt(
+    prompt = _build_translate_prompt(
         unit.text, target_lang, glossary=glossary, protected_terms=protected_terms
     )
+    if unit.kind == "toc" and split_toc_text(unit.text)[1]:
+        return ("This contents entry has a title and a description. Translate both. "
+                "Keep them as two paragraphs separated by a blank line.\n\n" + prompt)
+    return prompt
 
 
 _BOOK_TERM_RE = re.compile(r"\b[A-Z][A-Z0-9_-]{1,10}\b")
@@ -289,7 +296,7 @@ def extract_book_glossary(
 
     counts: Counter[str] = Counter()
     for container in getattr(doc, "root_containers", None) or []:
-        for kind, node in _walk(container):
+        for kind, node, _ in _walk(container):
             if kind == "table_latex":
                 continue
             txt = source_text(kind, node)
@@ -357,28 +364,38 @@ def source_text(kind: str, node: Any) -> str:
     return join_lines(_line_text(i) for i in (node.inlines or []))
 
 
-def _walk(node: Any) -> Iterator[Tuple[str, Any]]:
-    """Translatable nodes in reading order. Code, formulas, tables and figures
-    are atomic and go through as they are (RFC 0021 §2.3)."""
+def toc_description(node: TocEntryBlock) -> str:
+    """Read the descriptions retained by TocAnalyzer in existing snapshots."""
+    return join_lines((node.metadata or {}).get("toc_description") or [])
+
+
+def split_toc_text(text: str) -> Tuple[str, str]:
+    parts = re.split(r"\r?\n[ \t]*\r?\n", text.strip(), maxsplit=1)
+    return parts[0], parts[1].strip() if len(parts) == 2 else ""
+
+
+def _walk(node: Any) -> Iterator[Tuple[str, Any, Optional[int]]]:
+    """Translatable nodes in reading order, with their source page for audit."""
     if getattr(node, "is_tombstoned", False):
         return  # RFC 0001 §2.4: tombstoned nodes are excluded from output
+    page = _page(node)
     if isinstance(node, ContainerUnit):
         # the container that stands for the document has no heading set,
         # and none to translate (its title a file's name as often)
         if node.title and node.semantic_type != DOCUMENT_CONTAINER:
-            yield "title", node
+            yield "title", node, page
         for child in node.children:
             yield from _walk(child)
     elif isinstance(node, ParagraphBlock):
-        yield "paragraph", node
+        yield "paragraph", node, page
     elif isinstance(node, TocEntryBlock):
-        yield "toc", node
+        yield "toc", node, page
     elif isinstance(node, CaptionBlock):
-        yield "caption", node
+        yield "caption", node, page
     elif isinstance(node, FootnoteBlock):
-        yield "footnote", node
+        yield "footnote", node, page
     elif isinstance(node, BibEntryBlock):
-        yield "bibentry", node
+        yield "bibentry", node, page
     elif isinstance(node, ListBlock):
         for item in node.items:
             if not getattr(item, "is_tombstoned", False):
@@ -394,7 +411,7 @@ def _walk(node: Any) -> Iterator[Tuple[str, Any]]:
         if recognized:
             rec_rows = recognized.count("\\\\")
             if not grid or (len(grid) <= 2 and rec_rows >= len(grid) + 2):
-                yield "table_latex", node
+                yield "table_latex", node, page
                 return
         _SKIP_MNEMONICS = {
             "VCC", "GND", "STB", "CLR", "INT", "CLK", "OUT", "DS1", "DS2", "MD",
@@ -407,7 +424,10 @@ def _walk(node: Any) -> Iterator[Tuple[str, Any]]:
                         txt = source_text("table_cell", child).strip()
                         words = re.findall(r"[A-Za-z]{3,}", txt)
                         if any(w.upper() not in _SKIP_MNEMONICS for w in words):
-                            yield "table_cell", child
+                            # Legacy snapshots have plain cell strings and no
+                            # cell geometry. The table still identifies the page.
+                            cell_page = next((p for p in (_page(child), _page(cell), page) if p is not None), None)
+                            yield "table_cell", child, cell_page
 
 
 # ── units ───────────────────────────────────────────────────────────────────
@@ -420,6 +440,7 @@ class Unit:
     blocks: List[Any]
     texts: List[str]
     text: str
+    page_index: Optional[int] = None
     attempts: int = 0
     failed_models: Set[str] = field(default_factory=set)
 
@@ -463,11 +484,13 @@ _WORDLIKE = re.compile(r"[^\W\d_]{3,}")
 def collect_units(doc: KnowledgeDocument) -> List[Unit]:
     units: List[Unit] = []
     for container in doc.root_containers:
-        for kind, node in _walk(container):
+        for kind, node, page in _walk(container):
             text = source_text(kind, node)
-            if not _WORDLIKE.search(text):
+            if kind == "toc" and (description := toc_description(node)):
+                text = f"{text}\n\n{description}"
+            if not _WORDLIKE.search(text) or is_ocr_no_text_response(text):
                 continue
-            unit = Unit(kind, [node], [text], text)
+            unit = Unit(kind, [node], [text], text, page_index=page)
             if units and _continues(units[-1], unit):
                 prev = units[-1]
                 prev.blocks.append(node)
@@ -556,6 +579,27 @@ def _record_merged(block: Any, head: Any, original: str, target_lang: str, promp
     }
 
 
+def _covers_source(unit: Unit, target_lang: str) -> bool:
+    """Check whether a stored review or translation covers the current source unit."""
+    seg = _segment(unit.head, target_lang)
+    if (seg.get("lineage") or {}).get("input_hash") != _sha(unit.text):
+        return False
+    if _is_reviewed(seg) and seg.get("disposition") in ("source", "scan"):
+        return True
+    if not seg.get("target_text"):
+        return False
+    if unit.kind == "toc" and split_toc_text(unit.text)[1]:
+        title, description = split_toc_text(seg["target_text"])
+        if not title or not description:
+            return False
+    if unit.kind == "table_latex":
+        valid = _reviewed_table_preserves_values if _is_reviewed(seg) else table_translation_preserves_structure
+        if not valid(unit.text, seg["target_text"]):
+            return False
+    return all(_segment(b, target_lang).get("merged_into") == unit.head.id
+               for b in unit.blocks[1:])
+
+
 def is_translated(
     unit: Unit,
     target_lang: str,
@@ -563,19 +607,62 @@ def is_translated(
     glossary: Optional[Dict[str, str]] = None,
     protected_terms: Optional[List[str]] = None,
 ) -> bool:
-    """Done already: made from this very text with this very prompt."""
-    seg = _segment(unit.head, target_lang)
-    if not seg.get("target_text"):
+    """Reuse a cached translation only with the same source and prompt."""
+    if not _covers_source(unit, target_lang):
         return False
-    if (seg.get("lineage") or {}).get("input_hash") != _sha(unit.text):
-        return False
+    segment = _segment(unit.head, target_lang)
+    if _is_reviewed(segment):
+        return True
     prompt = _build_unit_prompt(
         unit, target_lang, glossary=glossary, protected_terms=protected_terms
     )
-    if (seg.get("transformation") or {}).get("prompt_hash") != _sha(prompt):
-        return False
-    return all(_segment(b, target_lang).get("merged_into") == unit.head.id
-               for b in unit.blocks[1:])
+    return (segment.get("transformation") or {}).get("prompt_hash") == _sha(prompt)
+
+
+def _is_reviewed(segment: Dict[str, Any]) -> bool:
+    return (segment.get("transformation") or {}).get("agent_type") == "editorial_review"
+
+
+def apply_translation_reviews(
+    doc: KnowledgeDocument, target_lang: str, reviews: Dict[str, Dict[str, str]],
+) -> None:
+    """Apply reviewed translations or explicit source retention to missing units."""
+    units = {unit.head.id: unit for unit in collect_units(doc)}
+    for node_id, review in reviews.items():
+        unit = units.get(node_id)
+        if unit is None or _sha(unit.text) != review["input_hash"]:
+            raise ValueError(f"Review source has changed for {node_id}")
+        if _covers_source(unit, target_lang):
+            raise ValueError(f"Segment is already resolved for {node_id}")
+        choice = review["disposition"]
+        if choice == "translation":
+            target = review["target_text"].strip()
+            if not target or _WS.sub(" ", target) == _WS.sub(" ", unit.text):
+                raise ValueError(f"Review requires a translation for {node_id}")
+            if unit.kind == "toc" and split_toc_text(unit.text)[1] and not all(split_toc_text(target)):
+                raise ValueError(f"Review requires a title and a description for {node_id}")
+            if unit.kind == "table_latex" and not _reviewed_table_preserves_values(unit.text, target):
+                raise ValueError(f"Review changed table values for {node_id}")
+        elif choice == "scan" and not all(_bbox(block) for block in unit.blocks):
+            raise ValueError(f"Review has no source crop for {node_id}")
+        elif choice not in ("source", "scan"):
+            raise ValueError(f"Unknown review disposition for {node_id}")
+
+    reviewer = Target("Editorial review", "", "editorial_review", "review")
+    for node_id, review in reviews.items():
+        unit = units[node_id]
+        choice = review["disposition"]
+        if choice == "translation":
+            _record_unit(unit, review["target_text"].strip(), target_lang, "", reviewer)
+            _segment(unit.head, target_lang)["transformation"]["agent_type"] = "editorial_review"
+        else:
+            for block, original in zip(unit.blocks, unit.texts):
+                text = unit.text if block is unit.head else original
+                _record_translation(block, text, "", target_lang, prompt="", model=reviewer.model, agent=reviewer.name)
+                segment = _segment(block, target_lang)
+                segment["disposition"] = choice
+                segment["transformation"]["agent_type"] = "editorial_review"
+                segment["drift"] = {"protected_token_wer": 0.0, "escalated": False}
 
 
 def _record_unit(unit: Unit, translated: str, target_lang: str, prompt: str, target: "Target") -> None:
@@ -602,6 +689,51 @@ _SELF_CORRECT = re.compile(
     re.I | re.S,
 )
 
+_TRANSLATION_COMMENTARY = re.compile(
+    r"^[ \t]*(?:"
+    r"правильное действие\s*:\s*(?:вывести|вернуть)\s+только перевод"
+    r"|(?:the )?correct action\s*:\s*(?:output|return)\s+only the translation"
+    r"|(?:the )?translation of the (?:title|text) provided is(?=\s*:)"
+    r")\b",
+    re.I | re.M,
+)
+
+
+def _has_translation_commentary(original: str, translated: str) -> bool:
+    return (
+        _TRANSLATION_COMMENTARY.search(translated) is not None
+        and _TRANSLATION_COMMENTARY.search(original) is None
+    )
+
+
+def discard_translation_commentary(doc: KnowledgeDocument) -> None:
+    """Discard saved model instructions and unlink the continuations they covered."""
+    rejected = set()
+    continuations = []
+    for node in walk(doc):
+        translations = (getattr(node, "metadata", None) or {}).get("translations")
+        if not isinstance(translations, dict):
+            continue
+        for lang, segment in list(translations.items()):
+            if not isinstance(segment, dict):
+                continue
+            head = segment.get("merged_into")
+            if head:
+                continuations.append((translations, lang, head))
+            elif _has_translation_commentary(segment.get("source_text") or "", segment.get("target_text") or ""):
+                target = segment["target_text"]
+                marker = _TRANSLATION_COMMENTARY.search(target)
+                before, after = target[:marker.start()].strip(), target[marker.end():].strip().lstrip(":").strip()
+                if before and before == after:
+                    segment["target_text"] = before
+                    segment.setdefault("lineage", {})["output_hash"] = _sha(before)
+                    continue
+                del translations[lang]
+                rejected.add((node.id, lang))
+    for translations, lang, head in continuations:
+        if (head, lang) in rejected:
+            del translations[lang]
+
 
 def _cleaned(reply: str, original: str) -> str:
     text = (reply or "").strip()
@@ -619,19 +751,81 @@ def _cleaned(reply: str, original: str) -> str:
     return text
 
 
+_TABLE_HEADER = re.compile(
+    r"^\\begin\{tabular\}\s*(?:\[[^\]]*\]\s*)?\{(?:[^{}]|\{[^{}]*\})*\}"
+)
+_TABLE_END = r"\end{tabular}"
+_TABLE_MARKUP = r"\\(?:[A-Za-z@]+|[^\n])|[&{}$%^_]"
+_TABLE_FIXED_TOKENS = re.compile(
+    _TABLE_MARKUP + r"|[+−-]?\d+(?:[.,]\d+)*(?:[eE][+−-]?\d+)?"
+)
+_TABLE_MARKUP_RE = re.compile(_TABLE_MARKUP)
+
+
+def _table_signature(body: str) -> tuple[list[str], list[bool]]:
+    tokens = []
+    filled_cells = []
+    cell_start = 0
+    for match in _TABLE_FIXED_TOKENS.finditer(body):
+        token = match.group()
+        tokens.append(token)
+        if token in {r"\\", r"\tabularnewline", "&"}:
+            filled_cells.append(bool(_TABLE_MARKUP_RE.sub("", body[cell_start:match.start()]).strip()))
+            cell_start = match.end()
+    filled_cells.append(bool(_TABLE_MARKUP_RE.sub("", body[cell_start:]).strip()))
+    return tokens, filled_cells
+
+
+def table_translation_preserves_structure(original: str, translated: str) -> bool:
+    """Require the same layout and numeric tokens in the same cells."""
+    original, translated = original.strip(), translated.strip()
+    before, after = _TABLE_HEADER.match(original), _TABLE_HEADER.match(translated)
+    if not before or not after or before.group() != after.group():
+        return False
+    if not original.endswith(_TABLE_END) or not translated.endswith(_TABLE_END):
+        return False
+    return _table_signature(original[before.end():-len(_TABLE_END)]) == (
+        _table_signature(translated[after.end():-len(_TABLE_END)])
+    )
+
+
+_TABLE_LAYOUT = re.compile(
+    r"\\(?:begin\{tabular\}\s*(?:\[[^]]*\]\s*)?\{[^{}]*\}"
+    r"|multicolumn\s*\{\d+\}\s*\{[^{}]*\}|cline\s*\{\d+\s*-\s*\d+\})"
+)
+_TABLE_NUMERIC_DATA = re.compile(r"(?:[+−-]|\$[+−-]\$)?\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?")
+
+
+def _reviewed_table_preserves_values(original: str, translated: str) -> bool:
+    """Allow editorial layout repairs while retaining the sequence of numeric data."""
+    return (
+        _TABLE_HEADER.match(translated) is not None
+        and translated.endswith(_TABLE_END)
+        and _TABLE_NUMERIC_DATA.findall(_TABLE_LAYOUT.sub("", original))
+        == _TABLE_NUMERIC_DATA.findall(_TABLE_LAYOUT.sub("", translated))
+    )
+
+
 def _rejection(
     original: str, translated: str, target_lang: str, kind: str = "paragraph"
 ) -> Optional[str]:
     """Why the reply is not a translation of `original`, or None."""
-    if not translated:
+    if not translated or is_ocr_no_text_response(translated):
         return "empty reply"
+    if _has_translation_commentary(original, translated):
+        return "reply contains translation commentary"
     if _CJK.search(translated) and not _CJK.search(original):
         return "reply in another script"
+    if kind == "toc" and split_toc_text(original)[1]:
+        source_title, source_description = split_toc_text(original)
+        title, description = split_toc_text(translated)
+        if not title or not description:
+            return "contents title or description is missing"
+        return (_rejection(source_title, title, target_lang)
+                or _rejection(source_description, description, target_lang))
     if kind == "table_latex":
-        if "\\begin{tabular}" in original and "\\begin{tabular}" not in translated:
-            return "missing LaTeX tabular"
-        if "\\end{tabular}" in original and "\\end{tabular}" not in translated:
-            return "missing LaTeX tabular end"
+        if not table_translation_preserves_structure(original, translated):
+            return "table structure or numeric values changed"
         if target_lang.strip().lower() in _CYRILLIC_TARGETS:
             stripped = re.sub(r"\\[A-Za-z]+(?:\{[^}]*\})?", " ", original)
             if len(_PROSE_WORD.findall(stripped)) >= 3 and not _CYRILLIC.search(translated):
@@ -909,36 +1103,96 @@ def translate_document(
     return stats
 
 
-def translation_completeness(doc: KnowledgeDocument, target_lang: str) -> Dict[str, Any]:
-    """Audit translation coverage across all translatable units and pages."""
+def translation_completeness(
+    doc: KnowledgeDocument, target_lang: str, *, require_current_prompt: bool = False,
+) -> Dict[str, Any]:
+    """Audit stored coverage, or count reusable units for a new translation run."""
     units = collect_units(doc)
-    book_glossary, protected_terms = extract_book_glossary(doc, target_lang)
+    if require_current_prompt:
+        book_glossary, protected_terms = extract_book_glossary(doc, target_lang)
+
+        def covers(unit: Unit) -> bool:
+            return is_translated(unit, target_lang, glossary=book_glossary, protected_terms=protected_terms)
+    else:
+        def covers(unit: Unit) -> bool:
+            return _covers_source(unit, target_lang)
+
     translated_units = 0
+    retained_source = 0
+    retained_scan = 0
     models: Set[str] = set()
     missing_by_page: Dict[int, int] = {}
     for u in units:
-        if is_translated(u, target_lang, glossary=book_glossary, protected_terms=protected_terms):
+        if covers(u):
+            disposition = _segment(u.head, target_lang).get("disposition")
+            if disposition == "source":
+                retained_source += 1
+                continue
+            if disposition == "scan":
+                retained_scan += 1
+                continue
             translated_units += 1
             model = (_segment(u.head, target_lang).get("transformation") or {}).get("model") or ""
             if model:
                 models.add(model)
         else:
-            pg = _page(u.head)
+            pg = u.page_index
             page_num = (pg + 1) if pg is not None else 0
             missing_by_page[page_num] = missing_by_page.get(page_num, 0) + 1
     total = len(units)
-    missing = total - translated_units
+    missing = total - translated_units - retained_source - retained_scan
     pct = round(100.0 * translated_units / total, 2) if total else 100.0
     md = getattr(doc, "metadata", None) or {}
+    ocr_pages = set(md.get("ocr_missing_pages") or [])
+    from src.assembler.diagram_reconstructor import has_diagram_translation
+    from src.assembler.latex_builder import _lookup_translation_segment
+
+    diagrams = {"total": 0, "translated": 0, "verified": 0, "localized": 0, "labels_reviewed": 0,
+                "labels_translated": 0, "excluded": 0, "pending": 0}
+    diagram_missing_pages = set()
+    reviewed_source_regions = 0
+    for node in walk(doc):
+        if getattr(node, "is_tombstoned", False):
+            continue
+        node_md = getattr(node, "metadata", None) or {}
+        if node_md.get("reviewed_source_region"):
+            reviewed_source_regions += 1
+        pg = _page(node)
+        if node_md.get("needs_ocr"):
+            if pg is not None:
+                ocr_pages.add(pg + 1)
+        if isinstance(node, DiagramBlock):
+            diagrams["total"] += 1
+            labels = _lookup_translation_segment(node_md.get("diagram_label_localizations") or {}, target_lang)
+            if labels is not None:
+                diagrams["labels_reviewed"] += 1
+            if labels and labels.get("labels"):
+                diagrams["localized"] += 1
+                diagrams["labels_translated"] += len(labels["labels"])
+            if has_diagram_translation(node, target_lang):
+                diagrams["translated"] += 1
+                diagrams["verified"] += int(bool(node_md.get("diagram_verified")))
+            elif node_md.get("diagram_not_a_diagram"):
+                diagrams["excluded"] += 1
+            else:
+                diagrams["pending"] += 1
+                if pg is not None:
+                    diagram_missing_pages.add(pg + 1)
     return {
         "total": total,
         "translated": translated_units,
+        "retained_source": retained_source,
+        "retained_scan": retained_scan,
         "missing": missing,
-        "coverage_pct": pct,
-        "complete": missing == 0,
-        "missing_pages": sorted(p for p in missing_by_page if p > 0),
+        "coverage_pct": pct if not ocr_pages else None,
+        "unit_coverage_pct": pct,
+        "complete": missing == 0 and not ocr_pages and diagrams["pending"] == 0,
+        "missing_pages": sorted({p for p in missing_by_page if p > 0} | ocr_pages | diagram_missing_pages),
         "missing_by_page": {str(k): missing_by_page[k] for k in sorted(missing_by_page)},
-        "ocr_missing_pages": list(md.get("ocr_missing_pages") or []),
+        "ocr_missing_pages": sorted(ocr_pages),
+        "diagrams": diagrams,
+        "diagram_missing_pages": sorted(diagram_missing_pages),
+        "reviewed_source_regions": reviewed_source_regions,
         "models_used": sorted(models),
     }
 
@@ -954,9 +1208,17 @@ def assemble_book(doc: KnowledgeDocument, target_lang: str, output_path: str,
     return {
         "units": audit["total"],
         "translated": audit["translated"],
+        "retained_source": audit["retained_source"],
+        "retained_scan": audit["retained_scan"],
         "missing": audit["missing"],
         "coverage_pct": audit["coverage_pct"],
+        "unit_coverage_pct": audit["unit_coverage_pct"],
+        "complete": audit["complete"],
         "missing_pages": audit["missing_pages"],
+        "ocr_missing_pages": audit["ocr_missing_pages"],
+        "diagrams": audit["diagrams"],
+        "diagram_missing_pages": audit["diagram_missing_pages"],
+        "reviewed_source_regions": audit["reviewed_source_regions"],
         "models_used": audit["models_used"],
     }
 

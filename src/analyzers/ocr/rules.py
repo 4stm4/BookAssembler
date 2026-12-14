@@ -3,6 +3,7 @@
 from src.analyzers.ocr.signals import FAILURE_BUDGET_RATIO, MIN_FAILURE_BUDGET, _FONT_FAMILIES, log
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 from src.krm.models import (
     ContainerUnit,
@@ -13,6 +14,43 @@ from src.krm.models import (
     TextLineInline,
     VisualLayout,
 )
+
+_OCR_TEXT_FIELD = re.compile(r'\{\s*"text"\s*:\s*')
+_OCR_BBOX_FIELD = re.compile(r'\s*,\s*"bbox"\s*:\s*\[')
+_JSON_DECODER = json.JSONDecoder()
+_NO_TEXT_RESPONSE = re.compile(
+    r"\s*(?:(?:страница|изображение)(?:\s+кажется)?\s+пуст(?:ая|ой|ое|ым)"
+    r"\s*[,.;—–-]?\s*)?(?:нет читаемого текста|читаемый текст отсутствует)\.?\s*"
+    r"|\s*(?:(?:the )?(?:page|image) (?:is|appears) (?:blank|empty)\s*[.,;:—–-]?\s*)?"
+    r"(?:no (?:readable|legible|visible) text(?: (?:is )?(?:present|found|detected))?)\.?\s*",
+    re.I,
+)
+
+
+def is_ocr_no_text_response(text: str) -> bool:
+    """Distinguish a model's empty-result message from transcribed text."""
+    return _NO_TEXT_RESPONSE.fullmatch(text) is not None
+
+
+def recover_truncated_ocr_text(record: str) -> Optional[str]:
+    """Recover a complete text field from an OCR record cut off in its metadata."""
+    record = record.strip()
+    prefix = _OCR_TEXT_FIELD.match(record)
+    if prefix is None:
+        return None
+    try:
+        text, end = _JSON_DECODER.raw_decode(record, prefix.end())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(text, str) or not _OCR_BBOX_FIELD.match(record, end):
+        return None
+    try:
+        _JSON_DECODER.raw_decode(record)
+    except json.JSONDecodeError as exc:
+        if exc.pos == len(record) or (exc.pos > end and exc.msg == "Unterminated string starting at"):
+            return text.strip()
+    return None
+
 
 def _clamp(v: float) -> float:
     return 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
@@ -85,14 +123,15 @@ def _parse_ocr(
         if body.lower().startswith("json"):
             body = body[4:]
 
-    rows: List[Any] = []
+    rows: Optional[List[Any]] = None
     if body.lstrip().startswith("["):
         try:
             parsed = json.loads(body)
-            rows = parsed if isinstance(parsed, list) else []
+            rows = parsed if isinstance(parsed, list) else None
         except ValueError:
-            rows = []
-    if not rows:
+            pass
+    if rows is None:
+        rows = []
         for raw in body.splitlines():
             raw = raw.strip().rstrip(",")
             if not raw:
@@ -101,8 +140,12 @@ def _parse_ocr(
                 try:
                     rows.append(json.loads(raw))
                     continue
-                except ValueError:
-                    pass
+                except json.JSONDecodeError:
+                    if _OCR_TEXT_FIELD.match(raw):
+                        recovered = recover_truncated_ocr_text(raw)
+                        if recovered:
+                            rows.append(recovered)
+                        continue
             rows.append(raw)
 
     scale: Tuple[float, float] = (1000.0, 1000.0)
@@ -121,10 +164,10 @@ def _parse_ocr(
     for row in rows:
         if isinstance(row, dict):
             line = str(row.get("text") or "").strip()
-            if line:
+            if line and not is_ocr_no_text_response(line):
                 out.append((line, _rect_from(row.get("bbox"), page_box, scale=scale),
                             _style_from(row)))
-        elif isinstance(row, str) and row.strip():
+        elif isinstance(row, str) and row.strip() and not is_ocr_no_text_response(row):
             out.append((row.strip(), None, None))
     return out
 

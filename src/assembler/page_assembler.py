@@ -15,21 +15,30 @@ and StyleDescriptor to reconstruct layout.
 """
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.assembler.latex_builder import (
+    _INDEX_BLOCKS,
+    _INDEX_REFERENCE_LINE,
+    _INDEX_TARGETS,
+    _TOC_TARGETS,
     _diagram_tikz,
     _esc,
     _figure_ink,
     _para_text,
+    _printed_diagram_labels,
     _printed_extent,
     _printed_lines,
     _printed_nodes,
     _printed_page_mm,
     _printed_table,
+    _reviewed_source_scan,
     _scan_ink,
     _table_node,
+    _toc_entry_text,
+    _toc_link,
     _translated,
     render_node,
 )
@@ -44,6 +53,7 @@ from src.krm.models import (
     EphemeraBlock,
     FootnoteBlock,
     FormulaBlock,
+    IndexEntryBlock,
     KnowledgeDocument,
     ListBlock,
     NormalizedRect,
@@ -283,28 +293,108 @@ def page_layout_map(doc: KnowledgeDocument) -> List[Dict[str, Any]]:
 def assemble_pages(doc: KnowledgeDocument, target_lang: str = "") -> str:
     """Assemble a full LaTeX document page-by-page (RFC 0021 §3 hybrid render)."""
     pages = group_by_page(doc)
+    entries: Dict[str, int] = {}
+    refs: Dict[str, int] = {}
+    index_blocks = set()
+    bookmarks: List[str] = []
+    printed_folios: List[Tuple[int, str]] = []
+    if target_lang:
+        containers = {b.id: p for p, slot in pages.items() for b in slot.blocks if isinstance(b, ContainerUnit)}
+        for slot in pages.values():
+            for block in slot.blocks:
+                if not isinstance(block, TocEntryBlock):
+                    continue
+                page = block.target_page if block.target_page in pages else containers.get(block.anchor_id)
+                if page is None:
+                    continue
+                entries[block.id] = page
+                if block.page_label:
+                    printed_folios.append((page, block.page_label))
+                title, _ = _toc_entry_text(block, target_lang)
+                bookmarks.append(f"\\bookmark[dest=kae-page-{page},level=0]{{{_esc(' '.join(title.split()))}}}\n")
+        index_refs = {ref for slot in pages.values() for b in slot.blocks if isinstance(b, IndexEntryBlock)
+                      for ref in b.page_refs}
+        legacy_index_pages = set((doc.metadata or {}).get("reviewed_index_pages") or [])
+        for page in legacy_index_pages & pages.keys():
+            for block in pages[page].blocks:
+                if not isinstance(block, ParagraphBlock):
+                    continue
+                raw = _para_text(block)
+                text = _translated(block, raw, target_lang)
+                # The saved translation can supply a separator, but every
+                # reference must still occur in the original OCR block.
+                raw_numbers = set(re.findall(r"\b\d{1,4}\b", raw))
+                for line in text.splitlines():
+                    match = _INDEX_REFERENCE_LINE.fullmatch(line.strip())
+                    if match and set(re.findall(r"\d+", match["refs"])) <= raw_numbers:
+                        index_blocks.add(block.id)
+                        index_refs.update(ref.strip() for ref in match["refs"].split(","))
+        if index_refs:
+            from src.analyzers.toc.folios import PageMap
+            from src.analyzers.toc.linker import _page_map
+
+            folios = _page_map(doc.root_containers)
+            toc_folios = PageMap(printed_folios)
+            for ref in index_refs:
+                page = folios.resolve(ref)
+                if page is None:
+                    page = toc_folios.resolve(ref)
+                if page is None:
+                    first = re.split(r"[-–]", ref, maxsplit=1)[0].strip()
+                    page = folios.resolve(first)
+                    if page is None:
+                        page = toc_folios.resolve(first)
+                if page in pages:
+                    refs[ref] = page
+    toc_token = _TOC_TARGETS.set(entries)
+    index_token = _INDEX_TARGETS.set(refs)
+    blocks_token = _INDEX_BLOCKS.set(frozenset(index_blocks))
+    try:
+        note = ((doc.metadata or {}).get("toc_folio_note") or {}).get(target_lang, "") if printed_folios else ""
+        return "".join(bookmarks) + _assemble_slots(
+            pages, target_lang, set(entries.values()) | set(refs.values()), note,
+        )
+    finally:
+        _INDEX_BLOCKS.reset(blocks_token)
+        _INDEX_TARGETS.reset(index_token)
+        _TOC_TARGETS.reset(toc_token)
+
+
+def _assemble_slots(pages: Dict[int, PageSlot], target_lang: str, destinations: set[int], folio_note: str = "") -> str:
     parts: List[str] = []
 
     sorted_pages = sorted(pages.keys())
     for pos, pg_idx in enumerate(sorted_pages):
         slot = pages[pg_idx]
         layout = layout_for(slot)
+        anchor = (f"\\AddToHookNext{{shipout/foreground}}{{\\put(0,0){{\\hypertarget{{kae-page-{pg_idx}}}{{}}}}}}\n"
+                  if pg_idx in destinations else "")
+        if folio_note and any(isinstance(b, TocEntryBlock) and b.id in _TOC_TARGETS.get() for b in slot.blocks):
+            anchor += (
+                r"\AddToHookNext{shipout/foreground}{\put(0,-\dimexpr\paperheight-13mm\relax)"
+                rf"{{\makebox[\paperwidth][c]{{\footnotesize {_esc(folio_note)}}}}}}}" "\n"
+            )
+            folio_note = ""
+        # A page-role guess can classify dense advertisements or index prose
+        # as a TOC even though no structured entries were found. Reflow longer
+        # translations instead of putting them over the next source line.
+        guessed_toc = slot.role == "toc" and not any(isinstance(b, TocEntryBlock) for b in slot.blocks)
         log.debug("page %d role=%s layout=%s blocks=%d (%s)", pg_idx, slot.role,
                   layout, len(slot.blocks),
                   ", ".join(sorted({type(b).__name__ for b in slot.blocks})))
         if layout == "blank":
-            parts.append("\\clearpage\n")
+            parts.append(anchor + ("\\null\n" if anchor else "") + "\\clearpage\n")
         elif layout == "positional" and not (
             target_lang
             and (
-                slot.role == "diagram"
+                slot.role == "diagram" or guessed_toc
                 or any(_diagram_tikz(b, target_lang) for b in slot.blocks)
             )
         ):
-            parts.append(_render_positional(slot, target_lang))
+            parts.append(_render_positional(slot, target_lang, anchor=anchor))
         else:
             rendered = _render_reflow(slot, target_lang)
-            parts.append(rendered)
+            parts.append(anchor + (rendered or ("\\null\n" if anchor else "")))
             # Preserve source-to-target page correspondence in translated books
             # so Page N+1 starts cleanly at the top of its own page.
             if target_lang and rendered.strip() and pos + 1 < len(sorted_pages):
@@ -400,6 +490,7 @@ def _render_translated_reflow(slot: PageSlot, target_lang: str) -> str:
     """Render a translated page preserving multi-column text bands via multicols."""
     body: List[str] = []
     run: List[Any] = []
+    compact_headings = slot.role == "toc"
 
     def _flush_run() -> None:
         if not run:
@@ -418,7 +509,7 @@ def _render_translated_reflow(slot: PageSlot, target_lang: str) -> str:
             body.append("\\end{multicols}\n")
         else:
             for blk in ordered:
-                render_node(body, blk, target_lang, recurse=False, column_left=None)
+                render_node(body, blk, target_lang, recurse=False, column_left=None, in_columns=compact_headings)
         run.clear()
 
     for block in slot.blocks:
@@ -426,7 +517,7 @@ def _render_translated_reflow(slot: PageSlot, target_lang: str) -> str:
             run.append(block)
         else:
             _flush_run()
-            render_node(body, block, target_lang, recurse=False, column_left=None)
+            render_node(body, block, target_lang, recurse=False, column_left=None, in_columns=compact_headings)
     _flush_run()
     return "".join(body)
 
@@ -571,7 +662,7 @@ def _font_size_cmd(style: Any) -> str:
     return ""
 
 
-def _render_positional(slot: PageSlot, target_lang: str) -> str:
+def _render_positional(slot: PageSlot, target_lang: str, *, anchor: str = "") -> str:
     """Render a positional page using tikzpicture overlay (RFC 0021 §3)."""
     page_w, page_h = 210.0, 297.0  # A4 mm
     atomic: List[Any] = []
@@ -580,7 +671,14 @@ def _render_positional(slot: PageSlot, target_lang: str) -> str:
 
     printed: List[str] = []
     for block in slot.blocks:
-        if _diagram_tikz(block, target_lang):
+        if image := _reviewed_source_scan(block, target_lang):
+            bb = _box(block)
+            printed.append(
+                "\\node[anchor=north west, inner sep=0pt, outer sep=0pt] "
+                f"at ({bb.x0 * page_w:.2f}mm,-{bb.y0 * page_h:.2f}mm) "
+                f"{{\\includegraphics[width={bb.width * page_w:.2f}mm]{{{image}}}}};\n"
+            )
+        elif _diagram_tikz(block, target_lang):
             # Reconstructed vector TikZ schematic for translated books — placed
             # in its own atomic flow below/around the overlay so nested
             # tikzpicture environments are never created.
@@ -589,6 +687,7 @@ def _render_positional(slot: PageSlot, target_lang: str) -> str:
             # a figure of a scanned page, drawn from its own ink where it
             # printed (DiagramDetectorAnalyzer)
             printed.append(_scan_ink(_figure_ink(block), page_w, page_h, (0.0, 0.0), ""))
+            printed.append(_printed_diagram_labels(block, target_lang, page_w, page_h, (0.0, 0.0)))
         elif isinstance(block, _ATOMIC):
             atomic.append(block)
         elif _printed_lines(block) and (
@@ -622,6 +721,7 @@ def _render_positional(slot: PageSlot, target_lang: str) -> str:
     for block in flow:
         render_node(lines, block, target_lang, recurse=False)
     lines.append("\\clearpage\n")
+    lines.append(anchor)
     lines.append("\\begin{tikzpicture}[remember picture, overlay, "
                  "shift={(current page.north west)}]\n")
 
@@ -638,7 +738,10 @@ def _render_positional(slot: PageSlot, target_lang: str) -> str:
         if not text:
             continue
 
-        escaped = _esc(text)
+        escaped = (r"\\ ".join(_esc(line) for line in text.splitlines())
+                   if isinstance(block, TocEntryBlock) else _esc(text))
+        if isinstance(block, TocEntryBlock):
+            escaped = _toc_link(block, escaped)
         size_cmd = _font_size_cmd(style)
         bold = r"\bfseries " if style and getattr(style, "is_bold", False) else ""
         italic = r"\itshape " if style and getattr(style, "is_italic", False) else ""
@@ -702,11 +805,14 @@ def _block_text(block: Any, target_lang: str) -> str:
         return _translated(block, block.caption_text or "", target_lang)
     if isinstance(block, TocEntryBlock):
         num = block.chapter_number or ""
-        text = _translated(block, block.entry_text, target_lang)
+        title, description = _toc_entry_text(block, target_lang)
         page = block.page_label or (
             str(block.target_page + 1) if isinstance(block.target_page, int) else ""
         )
-        return f"{num} {text} {'.' * 3} {page}".strip() if page else f"{num} {text}".strip()
+        text = f"{num} {title}".strip()
+        if page:
+            text = f"{text} ... {page}"
+        return f"{text}\n{' '.join(description.split())}" if description else text
     if isinstance(block, FootnoteBlock):
         return _translated(block, block.text, target_lang)
     if isinstance(block, ContainerUnit):

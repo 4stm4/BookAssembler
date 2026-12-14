@@ -48,24 +48,65 @@ def _probe_ollama(host: str) -> Tuple[bool, List[str]]:
         return False, []
 
 
+def agent_credential_bindings() -> Dict[str, Dict[str, str]]:
+    """Load the operator's OpenAI credential IDs, endpoints and environment names."""
+    try:
+        bindings = json.loads(os.environ.get("KAE_AGENT_CREDENTIALS", "{}"))
+    except ValueError:
+        log.error("KAE_AGENT_CREDENTIALS must contain a JSON object")
+        return {}
+    if not isinstance(bindings, dict):
+        return {}
+    return {
+        name: {"host": entry["host"].rstrip("/"), "api_key_env": entry["api_key_env"]}
+        for name, entry in bindings.items()
+        if isinstance(entry, dict)
+        and isinstance(entry.get("host"), str)
+        and entry["host"]
+        and isinstance(entry.get("api_key_env"), str)
+        and entry["api_key_env"]
+    }
+
+
+def agent_credential_id(agent: dict, bindings: Dict[str, Dict[str, str]]) -> str:
+    if agent.get("kind") != "openai":
+        return ""
+    host = agent.get("host", "").rstrip("/")
+    credential_id = agent.get("credential_id")
+    if credential_id is not None:
+        return credential_id if bindings.get(credential_id, {}).get("host") == host else ""
+    # Older configs can keep their environment name when an operator has bound
+    # that same name to the same endpoint through the server configuration.
+    legacy = agent.get("api_key_env")
+    return next(
+        (
+            name for name, binding in bindings.items()
+            if binding["host"] == host and binding["api_key_env"] == legacy
+        ),
+        "",
+    )
+
+
 def _token_for_agent(agent: dict) -> Optional[str]:
-    """Resolve Bearer token from inline `token` or `api_key_env` env var."""
+    """Resolve a configured token or an operator-approved endpoint binding."""
     token = agent.get("token")
     if token:
         return str(token)
-    api_key_env = str(agent.get("api_key_env") or "").strip()
-    if api_key_env:
-        return os.environ.get(api_key_env) or None
+    bindings = agent_credential_bindings()
+    credential_id = agent_credential_id(agent, bindings)
+    if credential_id:
+        return os.environ.get(bindings[credential_id]["api_key_env"]) or None
     return None
 
 
 def _probe_openai(host: str, token: Optional[str] = None) -> Tuple[bool, List[str]]:
     """Probe an OpenAI-compatible endpoint via GET /v1/models."""
     try:
-        headers = {"Accept": "application/json"}
+        req = urllib.request.Request(
+            f"{host.rstrip('/')}/v1/models", headers={"Accept": "application/json"}
+        )
         if token:
-            headers["Authorization"] = f"Bearer {token}"
-        req = urllib.request.Request(f"{host.rstrip('/')}/v1/models", headers=headers)
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
         with urllib.request.urlopen(req, timeout=5) as r:
             data = json.loads(r.read())
         values = data.get("data", data.get("models", []))
@@ -252,7 +293,7 @@ def pick(role: str) -> Tuple[Optional[str], Optional[str], str]:
 
 
 def _token_for_host(host: Optional[str]) -> Optional[str]:
-    """Look up Bearer token for a host from agents.json (token or api_key_env)."""
+    """Look up the configured Bearer token for this endpoint."""
     if not host:
         return None
     target = host.rstrip("/")
@@ -330,8 +371,6 @@ def _call_openai(
         bodies.append({k: v for k, v in payload.items() if k != "reasoning_effort"})
     headers: dict = {"Content-Type": "application/json"}
     token = _token_for_host(host)
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     url = f"{host.rstrip('/')}/v1/chat/completions"
     req_timeout = timeout or INFER_TIMEOUT
     req_attempts = attempts or INFER_ATTEMPTS
@@ -341,6 +380,8 @@ def _call_openai(
         for attempt in range(req_attempts):
             try:
                 req = urllib.request.Request(url, data=encoded, headers=headers)
+                if token:
+                    req.add_unredirected_header("Authorization", f"Bearer {token}")
                 with urllib.request.urlopen(req, timeout=req_timeout) as r:
                     return _extract_openai_text(json.loads(r.read()))
             except urllib.error.HTTPError as exc:
@@ -421,6 +462,49 @@ def _post_infer(
     return None, last
 
 
+def _ollama_generate(host: str, body: dict, timeout: int) -> dict:
+    request = urllib.request.Request(
+        f"{host.rstrip('/')}/api/generate", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read())
+
+
+def configured_ollama_models() -> list[str]:
+    """Model names offered by configured Ollama connections, without endpoint credentials."""
+    return list(dict.fromkeys(
+        agent["active_model"] for agent in load_agents()
+        if agent.get("kind") == "ollama" and agent.get("host") and agent.get("active_model")
+    ))
+
+
+def generate_configured_text(model: str, prompt: str, seed: int, temperature: float, max_tokens: int) -> dict:
+    """Generate on the requested configured model, retaining provider usage counters."""
+    for agent in load_agents():
+        if agent.get("kind") != "ollama" or agent.get("active_model") != model or not agent.get("host"):
+            continue
+        host = agent["host"]
+        available, models = _probe_ollama(host)
+        if not available or model not in models:
+            continue
+        request = {"model": model, "prompt": prompt, "stream": False,
+                   "options": {"temperature": temperature, "seed": seed, "num_predict": max_tokens}}
+        if model.casefold().split(":", 1)[0] == "gemma4":
+            request["think"] = False
+        try:
+            reply = _ollama_generate(host, request, 150)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Ollama generation failed for {model}: {type(exc).__name__}") from exc
+        if reply.get("model") and reply["model"] != model:
+            raise RuntimeError(f"Ollama returned a different model from the requested {model}")
+        usage = {key: reply[key] for key in ("prompt_eval_count", "eval_count", "total_duration")
+                 if type(reply.get(key)) is int}
+        return {"text": str(reply.get("response") or ""), "usage": usage or None,
+                "truncated": reply.get("done_reason") == "length"}
+    raise RuntimeError(f"Configured Ollama model is unavailable: {model}")
+
+
 
 def call_infer(
     host: str, task: str, image_png: Optional[bytes] = None,
@@ -475,15 +559,13 @@ def call_infer(
         }
         if b64 is not None:
             body["images"] = [b64]
-        payload = json.dumps(body).encode()
+            if model and model.casefold().split(":", 1)[0] == "gemma4":
+                # Gemma can exhaust the image task's output budget on thinking
+                # and return an empty transcription in `response`.
+                body["think"] = False
         try:
-            req = urllib.request.Request(
-                f"{host}/api/generate", data=payload,
-                headers={"Content-Type": "application/json"},
-            )
             # On an ARM CPU a long text reply takes minutes, not seconds.
-            with urllib.request.urlopen(req, timeout=timeout or 120) as r:
-                return json.loads(r.read()).get("response", "")
+            return _ollama_generate(host, body, timeout or 120).get("response", "")
         except Exception as exc:
             log.warning("ollama vision %s failed: %s", host, exc)
             return None

@@ -9,11 +9,18 @@ Tests:
 """
 
 import asyncio
+from importlib import import_module
+import json
+import time
 from typing import Any, Dict, List
+from uuid import uuid4
 
+from fastapi.testclient import TestClient
+import pytest
 from pyjobkit import ExecContext
 from src.api.app import create_app
 from src.jobs.pyjobkit_bridge import KAEGenericExecutor, PyJobKitBridge
+from src.krm.models import KnowledgeDocument
 
 
 def test_submit_kae_job_lifecycle() -> None:
@@ -197,6 +204,108 @@ def test_pyjobkit_status_and_registered_kae_executors(tmp_path, monkeypatch) -> 
         assert data["worker_running"] is True
         for name in ("import_upload", "import_sep", "translate", "reconstruct_diagrams", "assemble"):
             assert name in data["registered_handlers"]
+
+
+@pytest.fixture
+def sqlite_app_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("KAE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("KAE_SSD_PATH", str(tmp_path / "uploads"))
+    monkeypatch.setenv("KAE_PYJOBKIT_BACKEND", "sqlite")
+    return tmp_path
+
+
+def _wait_for_job(client, url, status):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        response = client.get(url)
+        if response.status_code == 200 and response.json()["status"] == status:
+            return response.json()
+        time.sleep(0.02)
+    pytest.fail(f"Job did not reach {status}")
+
+
+def test_queued_upload_resumes_after_restart(sqlite_app_env, monkeypatch):
+    app = create_app()
+    monkeypatch.setattr(app.state.pyjobkit_bridge, "start_worker", lambda: None)
+    with TestClient(app) as client:
+        response = client.post("/api/v1/documents/upload", files={"file": ("queued.pdf", b"test")})
+        assert response.status_code == 201
+        job_id = response.json()["job_id"]
+        status_url = f"/api/v1/jobs/{job_id}/status"
+        before = client.get(status_url).json()
+        assert before["status"] == "RUNNING"
+        assert not (sqlite_app_env / "docs" / f"{job_id}.json").exists()
+
+    monkeypatch.setattr(
+        "src.adapters.pdf_adapter.PdfSourceAdapter.parse",
+        lambda self, stream, source_uri: KnowledgeDocument(source_uri=source_uri, title="Restored"),
+    )
+    monkeypatch.setattr(import_module("src.api.app"), "create_configured_pipeline", lambda: [])
+    with TestClient(create_app()) as client:
+        after = _wait_for_job(client, status_url, "COMPLETED")
+        assert after["created_at"] == before["created_at"]
+        assert client.get(f"/api/v1/jobs/{job_id}/result").json()["title"] == "Restored"
+
+
+def test_failed_import_has_one_terminal_event(sqlite_app_env, monkeypatch):
+    def fail(*_args):
+        raise ValueError("mock parse error")
+
+    monkeypatch.setattr("src.adapters.pdf_adapter.PdfSourceAdapter.parse", fail)
+    app = create_app()
+    bridge = app.state.pyjobkit_bridge
+    sent = []
+    publish = bridge.publish_event
+
+    async def capture(event):
+        sent.append(event)
+        await publish(event)
+
+    monkeypatch.setattr(bridge, "publish_event", capture)
+    with TestClient(app) as client:
+        response = client.post("/api/v1/documents/upload", files={"file": ("failed.pdf", b"test")})
+        assert response.status_code == 201
+        job_id = response.json()["job_id"]
+        _wait_for_job(client, f"/api/v1/jobs/{job_id}/status", "FAILED")
+        [task_id] = [event["task_id"] for event in sent if event["event"] == "job_started"]
+        _wait_for_job(client, f"/api/v1/pyjobkit/jobs/{task_id}", "failed")
+    assert [event["event"] for event in sent if event["event"] in {"job_failed", "job_completed"}] == [
+        "job_failed",
+    ]
+
+
+@pytest.mark.parametrize("cancel_through_queue", [False, True])
+def test_cancelled_queued_translation_can_be_started_again(sqlite_app_env, monkeypatch, cancel_through_queue):
+    from src.assembler.translator import Target
+
+    job_id = str(uuid4())
+    docs = sqlite_app_env / "docs"
+    docs.mkdir()
+    (docs / f"{job_id}.json").write_text(json.dumps({"_source_uri": "workspace://test.txt", "containers": []}))
+    monkeypatch.setattr(
+        "src.assembler.translator.translation_targets",
+        lambda: [Target("Test", "https://agent.example", "mock")],
+    )
+    app = create_app()
+    monkeypatch.setattr(app.state.pyjobkit_bridge, "start_worker", lambda: None)
+    start = f"/api/v1/jobs/{job_id}/translate/start"
+    with TestClient(app) as client:
+        response = client.post(start, json={})
+        assert response.status_code == 200
+        task = f"/api/v1/pyjobkit/jobs/{response.json()['task_id']}"
+        stop = f"{task}/cancel" if cancel_through_queue else f"/api/v1/jobs/{job_id}/translate/stop"
+        assert client.post(stop).status_code == 200
+        assert client.get(task).json()["status"] == "cancelled"
+        restart = client.post(start, json={})
+        assert restart.status_code == 200
+        assert restart.json()["task_id"] != response.json()["task_id"]
+
+
+def test_unknown_queue_task_returns_not_found(sqlite_app_env):
+    with TestClient(create_app()) as client:
+        endpoint = f"/api/v1/pyjobkit/jobs/{uuid4()}"
+        assert client.get(endpoint).status_code == 404
+        assert client.post(f"{endpoint}/cancel").status_code == 404
 
 
 if __name__ == "__main__":

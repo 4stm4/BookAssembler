@@ -1,5 +1,6 @@
 """RFC 0009 §5.2 / 0021 §5.3: nothing non-deterministic leaks into KRM or the build."""
-import os
+from pathlib import Path
+from subprocess import CompletedProcess
 
 import pytest
 
@@ -55,13 +56,11 @@ class TestSourceDateEpoch:
     def test_compile_pins_source_date_epoch(self, monkeypatch, tmp_path):
         seen: dict = {}
 
-        class _Proc:
-            stdout = b""
-
         def fake_run(cmd, **kw):
             seen.update(kw.get("env") or {})
-            (tmp_path / "doc.pdf").write_bytes(b"%PDF-1.5\n")
-            return _Proc()
+            output_dir = Path(kw["cwd"])
+            (output_dir / "doc.pdf").write_bytes(b"%PDF-1.5\n")
+            return CompletedProcess(cmd, 0, stdout=b"")
 
         monkeypatch.setattr(latex_builder.subprocess, "run", fake_run)
         tex = tmp_path / "doc.tex"
@@ -75,13 +74,11 @@ class TestSourceDateEpoch:
     def test_epoch_is_constant_across_calls(self, monkeypatch, tmp_path):
         epochs: list = []
 
-        class _Proc:
-            stdout = b""
-
         def fake_run(cmd, **kw):
             epochs.append((kw.get("env") or {}).get("SOURCE_DATE_EPOCH"))
-            (tmp_path / "doc.pdf").write_bytes(b"%PDF-1.5\n")
-            return _Proc()
+            output_dir = Path(kw["cwd"])
+            (output_dir / "doc.pdf").write_bytes(b"%PDF-1.5\n")
+            return CompletedProcess(cmd, 0, stdout=b"")
 
         monkeypatch.setattr(latex_builder.subprocess, "run", fake_run)
         tex = tmp_path / "doc.tex"

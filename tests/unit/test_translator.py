@@ -15,10 +15,13 @@ from src.assembler.latex_builder import build_latex
 from src.krm.models import (
     CodeBlock,
     ContainerUnit,
+    DiagramBlock,
     KnowledgeDocument,
     NormalizedRect,
     ParagraphBlock,
     StyledTextSpan,
+    TableBlock,
+    TableCell,
     TextLineInline,
     TocEntryBlock,
     VisualLayout,
@@ -64,6 +67,29 @@ def agent(monkeypatch):
 
 def seg(block):
     return block.metadata["translations"][RU]
+
+
+def test_duplicate_heading_after_model_commentary_keeps_the_translation():
+    section = ContainerUnit(title="Example heading")
+    T._record_translation(section, section.title,
+                          "Заголовок\n\nThe translation of the title provided is:\n\nЗаголовок", RU)
+    T.discard_translation_commentary(KnowledgeDocument(root_containers=[section]))
+
+    assert seg(section)["target_text"] == "Заголовок"
+    assert seg(section)["lineage"]["output_hash"] == T._sha("Заголовок")
+
+
+def test_translation_audit_counts_pending_and_language_specific_diagrams():
+    diagram = DiagramBlock(visual_layout=para("", page=2).visual_layout, metadata={
+        "diagram_tikz": r"\begin{tikzpicture}\node {Данные};\end{tikzpicture}",
+        "diagram_target_lang": "Russian",
+    })
+    doc = book(diagram)
+    russian = T.translation_completeness(doc, "ru")
+    english = T.translation_completeness(doc, "English")
+    assert russian["diagrams"]["translated"] == 1 and russian["complete"]
+    assert english["missing"] == 0 and not english["complete"]
+    assert english["diagram_missing_pages"] == [3]
 
 
 class TestSourceText:
@@ -113,6 +139,43 @@ class TestUnits:
         assert [(u.kind, u.text) for u in T.collect_units(doc)] == [
             ("title", "THE STACK"), ("toc", "Registers and Flags")]
 
+    def test_contents_description_invalidates_title_only_cache(self, monkeypatch):
+        entry = TocEntryBlock(entry_text="Input and Output", page_label="52")
+        doc = book(entry)
+        T._record_translation(entry, "Input and Output", "Ввод и вывод", RU)
+        entry.metadata["toc_description"] = ["Parallel and serial transfers"]
+
+        [unit] = T.collect_units(doc)
+        assert unit.text == "Input and Output\n\nParallel and serial transfers"
+        assert T.translation_completeness(doc, RU)["missing"] == 1
+        assert T._rejection(unit.text, "Ввод и вывод", RU, kind="toc")
+        assert T._rejection(unit.text, "Ввод и вывод\n\nParallel and serial transfers", RU, kind="toc")
+
+        def translate(target, prompt):
+            assert source_of(prompt) == unit.text
+            return "Ввод и вывод\n\nПараллельная и последовательная передача"
+
+        monkeypatch.setattr(T, "_call_target", translate)
+        assert T.translate_document(doc, RU, [EDGE]).done == 1
+        assert T.translation_completeness(doc, RU)["missing"] == 0
+        rendered = build_latex(doc, RU)
+        assert "Ввод и вывод\\dotfill 52" in rendered
+        assert "Параллельная и последовательная передача" in rendered
+        assert "Parallel and serial transfers" not in rendered
+
+        entry.visual_layout = VisualLayout(bounding_box=NormalizedRect(0.1, 0.2, 0.9, 0.23),
+                                           page_or_screen_index=0)
+        face = {"face": "serif", "size": 10.0, "bold": False, "italic": False}
+        entry.metadata["printed_lines"] = [
+            dict(face, part="title", text="Input and Output �52", box=[0.1, 0.2, 0.9, 0.23], baseline=0.22),
+            dict(face, part="description", text="Parallel and serial transfers",
+                 box=[0.2, 0.24, 0.8, 0.27], baseline=0.26),
+        ]
+        overlay = build_latex(doc, RU, page_aware=True)
+        assert r"\kaeFitTocDescription{126.00mm}{8.91mm}{Параллельная и последовательная передача}" in overlay
+        assert "anchor=base east, inner sep=0pt] at (189.00mm, -65.34mm) {52}" in overlay
+        assert "Parallel and serial transfers" not in overlay
+
     def test_code_goes_through_as_it_is(self):
         """RFC 0021 §2.3: atomic blocks are not translated."""
         assert T.collect_units(book(CodeBlock(code_text="LD A,(HL)\nINC HL"))) == []
@@ -146,6 +209,19 @@ class TestJob:
         T.translate_document(doc, RU, [EDGE])
         assert agent == [("edge", "The accumulator holds the sum.")]
 
+    def test_audit_checks_source_coverage_without_reusing_a_stale_prompt(self, agent):
+        paragraph = para("The accumulator holds the result.")
+        doc = book(paragraph)
+        T.translate_document(doc, RU, [EDGE])
+        doc.metadata["translation_glossary"] = {"accumulator": "аккумулятор"}
+
+        assert T.translation_completeness(doc, RU)["translated"] == 1
+        assert T.translation_completeness(doc, RU, require_current_prompt=True)["translated"] == 0
+        assert T.translate_document(doc, RU, [EDGE]).done == 1
+
+        paragraph.inlines[0].spans[0].text = "The accumulator holds the sum."
+        assert T.translation_completeness(doc, RU)["translated"] == 0
+
     def test_no_reply_records_nothing(self, monkeypatch):
         monkeypatch.setattr(T, "_call_target", lambda target, prompt: None)
         p = para("The accumulator holds the result of every operation.")
@@ -160,6 +236,20 @@ class TestJob:
         assert "translations" not in (p.metadata or {})
         # So the book shows the English it has, not English called Russian.
         assert "accumulator holds" in build_latex(book(p), RU)
+
+    def test_a_short_heading_with_translation_commentary_is_not_saved(self, monkeypatch):
+        paragraph = para("Signal routing")
+        reply = (
+            "Это заголовок раздела документации.\n\n"
+            "Правильное действие: вернуть только перевод.\n"
+            "Signal routing"
+        )
+        monkeypatch.setattr(T, "_call_target", lambda target, prompt: reply)
+
+        stats = T.translate_document(book(paragraph), RU, [EDGE])
+
+        assert stats.failed == 1
+        assert "translations" not in paragraph.metadata
 
     def test_what_one_agent_failed_another_does(self, monkeypatch):
         def call(target, prompt):
@@ -223,6 +313,98 @@ class TestRejection:
 
     def test_quotes_and_a_label_around_the_reply_are_dropped(self):
         assert T._cleaned('Перевод: "Указатель стека."', "The stack pointer.") == "Указатель стека."
+
+    def test_a_translation_instruction_printed_in_the_source_is_preserved(self):
+        original = "Correct action: output only the translation."
+        translated = "Правильное действие: вывести только перевод."
+
+        assert T._rejection(original, translated, RU) is None
+
+
+@pytest.mark.parametrize("old,new", [
+    ("3.5", "4.5"),
+    (r"\\ Напряжение & 3.5", ""),
+    ("Напряжение", ""),
+    ("{lr}", "{ll}"),
+])
+def test_table_translation_must_preserve_contents_and_layout(old, new):
+    original = r"\begin{tabular}{lr} Delay & -10 \\ Voltage & 3.5 \end{tabular}"
+    valid = r"\begin{tabular}{lr} Задержка & -10 \\ Напряжение & 3.5 \end{tabular}"
+    assert T._rejection(original, valid, RU, kind="table_latex") is None
+    assert T._rejection(original, valid.replace(old, new), RU, kind="table_latex")
+
+
+def test_invalid_saved_table_translation_falls_back_to_source():
+    from src.assembler.latex_builder import _render_translated_table
+
+    original = r"\begin{tabular}{lr} Delay & 10 \\ Voltage & 3 \end{tabular}"
+    table = TableBlock(metadata={"latex": original})
+    [unit] = T.collect_units(book(table))
+    invalid = r"\begin{tabular}{lr} Задержка & 20 \end{tabular}"
+    T._record_unit(unit, invalid, RU, T._build_unit_prompt(unit, RU), EDGE)
+    assert not T.is_translated(unit, RU)
+    assert original in _render_translated_table(table, RU)
+
+
+def test_reviewed_units_distinguish_translation_source_and_scan(monkeypatch):
+    source = para("LOOP LD A, (HL)")
+    scan = para("Corrupted OCR")
+    translated = para("Input and output")
+    doc = book(source, scan, translated)
+    choices = {"source": source, "scan": scan, "translation": translated}
+    units = {unit.head.id: unit for unit in T.collect_units(doc)}
+    reviews = {
+        block.id: {"input_hash": T._sha(units[block.id].text), "disposition": choice}
+        for choice, block in choices.items()
+    }
+    reviews[translated.id]["target_text"] = "Ввод и вывод"
+    T.apply_translation_reviews(doc, RU, reviews)
+
+    audit = T.translation_completeness(doc, RU, require_current_prompt=True)
+    assert (audit["translated"], audit["retained_source"], audit["retained_scan"], audit["missing"]) == (1, 1, 1, 0)
+    assert audit["complete"]
+    def crop(block, *, min_size_pt):
+        assert block is scan and min_size_pt == 1.0
+        return "crop.png"
+
+    monkeypatch.setattr("src.assembler.latex_builder._crop_source_figure_png", crop)
+    tex = build_latex(doc, RU)
+    assert "LOOP LD A, (HL)" in tex
+    assert "Ввод и вывод" in tex
+    assert "{crop.png}" in tex
+    assert "Corrupted OCR" not in tex
+
+
+def test_reviewed_table_can_repair_layout_but_keeps_signed_values():
+    original = r"\begin{tabular}{l} Input & -25 \end{tabular}"
+    table = TableBlock(metadata={"latex": original})
+    doc = book(table)
+    text = r"\begin{tabular}{ll} Вход & +25 \end{tabular}"
+    review = {"input_hash": T._sha(original), "disposition": "translation", "target_text": text}
+    with pytest.raises(ValueError, match="changed table values"):
+        T.apply_translation_reviews(doc, RU, {table.id: review})
+    assert T.translation_completeness(doc, RU)["missing"] == 1
+
+    review["target_text"] = text.replace("+25", "-25")
+    T.apply_translation_reviews(doc, RU, {table.id: review})
+
+    assert T.translation_completeness(doc, RU)["translated"] == 1
+    assert review["target_text"] in build_latex(doc, RU)
+
+
+def test_assembly_and_audit_report_unrecognized_pages(monkeypatch):
+    legacy = para("", page=2)
+    legacy.metadata = {"needs_ocr": True}
+    doc = book(legacy)
+    doc.metadata = {"ocr_missing_pages": [2]}
+    audit = T.translation_completeness(doc, RU)
+    assert audit["coverage_pct"] is None
+    assert audit["complete"] is False
+    assert audit["missing_pages"] == [2, 3]
+    monkeypatch.setattr(T, "_generate_pdf", lambda *args, **kwargs: None)
+    result = T.assemble_book(doc, RU, "unused.pdf", "job")
+    assert result["complete"] is False
+    assert result["ocr_missing_pages"] == [2, 3]
 
 
 class TestTargets:
@@ -325,6 +507,77 @@ class TestApi:
 
         again = tc.post(f"/api/v1/jobs/{job_id}/translate/start", json={"target_lang": RU}).json()
         assert again["cached"] == 1
+
+    def test_reloaded_krm_keeps_the_audit_and_cell_translation_cache(self, tmp_path, monkeypatch, agent):
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+
+        from src.adapters.pdf_adapter import PdfSourceAdapter
+        from src.analyzers.pipeline import PipelineRunner
+        from src.api.app import create_app
+
+        paragraph = para("The stack pointer is in-", "cremented by one.")
+        label = para("Supply voltage in standby.")
+        label.visual_layout = None
+        table = TableBlock(grid=[[TableCell(content=[label])]], row_count=1, column_count=1)
+        listing = CodeBlock(code_text="0100 1600 LD D,0 ; Clear D", programming_language="z80",
+                            has_line_numbers=True)
+        doc = book(paragraph, table, listing)
+        doc.metadata["translation_glossary"] = {"voltage": "напряжение"}
+        doc.metadata["toc_folio_note"] = {RU: "Номера печатного издания"}
+
+        monkeypatch.setenv("KAE_DATA_DIR", str(tmp_path / "kae"))
+        monkeypatch.setenv("KAE_SSD_PATH", str(tmp_path / "ssd"))
+        monkeypatch.setenv("KAE_PYJOBKIT_BACKEND", "memory")
+        monkeypatch.setattr(PdfSourceAdapter, "parse", lambda *_: doc)
+        monkeypatch.setattr(PipelineRunner, "execute", lambda *_, **_kwargs: None)
+        monkeypatch.setattr(T, "translation_targets", lambda: [EDGE])
+        with TestClient(create_app()) as tc:
+            upload = tc.post("/api/v1/documents/upload", files={"file": ("example.pdf", b"test", "application/pdf")})
+            assert upload.status_code == 201
+            job_id = upload.json()["job_id"]
+            job = f"/api/v1/jobs/{job_id}"
+            self.wait_done(tc, job_id)
+            assert tc.get(f"{job}/status").json()["status"] == "COMPLETED"
+            start = tc.post(f"{job}/translate/start", json={"target_lang": RU})
+            assert start.status_code == 200
+            self.wait_done(tc, job_id)
+            audit = tc.get(f"{job}/translate/audit").json()
+            assert (audit["translated"], audit["total"]) == (2, 2)
+
+        with TestClient(create_app()) as tc:
+            assert tc.get(f"{job}/translate/audit").json() == audit
+            reloaded_table, reloaded_listing = tc.get(f"{job}/result").json()["containers"][0]["children"][1:]
+            assert reloaded_table["rows"] == [["Supply voltage in standby."]]
+            assert "_grid" not in reloaded_table
+            assert reloaded_listing["programming_language"] == "z80"
+            assert reloaded_listing["has_line_numbers"] is True
+            import json
+            saved = json.loads((tmp_path / "kae" / "docs" / f"{job_id}.json").read_text())
+            assert saved["_translation_metadata"]["toc_folio_note"] == {RU: "Номера печатного издания"}
+            resume = tc.post(f"{job}/translate/start", json={"target_lang": RU}).json()
+            assert (resume["cached"], resume["total_units"]) == (2, 2)
+        assert len(agent) == 2
+
+    def test_audit_assigns_legacy_cells_without_geometry_to_the_table_page(self, tmp_path, monkeypatch):
+        import json
+
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+        from src.api.app import create_app
+
+        monkeypatch.setenv("KAE_DATA_DIR", str(tmp_path))
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        (docs / "table.json").write_text(json.dumps({
+            "containers": [{"type": "ContainerUnit", "children": [{
+                "type": "TableBlock", "page_index": 3, "rows": [["Supply voltage"]],
+            }]}],
+        }))
+        with TestClient(create_app()) as tc:
+            audit = tc.get("/api/v1/jobs/table/translate/audit").json()
+        assert audit["missing_by_page"] == {"4": 1}
+        assert audit["missing_pages"] == [4]
 
     def test_the_book_is_not_assembled_while_it_is_being_translated(self, client, monkeypatch):
         tc, job_id, _ = client

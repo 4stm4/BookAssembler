@@ -117,6 +117,15 @@ class TestDegradation:
         wired.OCRAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())
         assert c.children[0].metadata["needs_ocr"] is True
         assert not c.children[0].is_tombstoned
+        assert doc.metadata["ocr_missing_pages"] == [1]
+
+    def test_empty_structured_reply_is_not_reported_as_recovered(self, wired, monkeypatch):
+        monkeypatch.setattr(wired.OCRAnalyzer, "_ocr_page", lambda *_: "[]")
+        doc, c = _doc([_placeholder(3)])
+        wired.OCRAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())
+        assert len(c.children) == 1
+        assert not c.children[0].is_tombstoned
+        assert doc.metadata["ocr_missing_pages"] == [4]
 
     def test_empty_reply_leaves_the_page_alone(self, wired, monkeypatch):
         monkeypatch.setattr(wired.OCRAnalyzer, "_ocr_page",
@@ -256,6 +265,35 @@ def test_parse_ocr_falls_back_to_plain_text():
 def test_parse_ocr_accepts_a_json_array_in_a_fence():
     answer = '```json\n[{"text": "A", "bbox": [0, 0, 100, 50]}]\n```'
     assert [t for t, _, _ in _parse_ocr(answer, PAGE)] == ["A"]
+
+
+def test_ocr_empty_result_messages_are_not_document_lines():
+    answer = ('{"text":"The page appears blank — no readable text."}\n'
+              'Изображение пустое; читаемый текст отсутствует.\n'
+              'The flag is set if no readable text was found.')
+    assert [text for text, _, _ in _parse_ocr(answer, PAGE)] == [
+        "The flag is set if no readable text was found.",
+    ]
+
+
+def test_truncated_ocr_row_preserves_only_its_complete_text():
+    answer = (
+        '{"text": "First line", "bbox": [10, 20, 210, 40]}\n'
+        r'{"text": "Label \"B\"", "bbox": [110, 200, 300, 21'
+    )
+    first, last = _parse_ocr(answer, PAGE)
+    assert first == ("First line", NormalizedRect(0.01, 0.02, 0.21, 0.04), None)
+    assert last == ('Label "B"', None, None)
+
+
+def test_truncated_ocr_row_without_complete_text_is_not_a_plain_line():
+    assert _parse_ocr('{"text": "Unfinished', PAGE) == []
+
+
+def test_ocr_can_transcribe_a_literal_json_example():
+    answer = r'{"text": "{\"text\": \"example\", \"bbox\": []}", "bbox": [10, 20, 80, 40]}'
+    [(text, _, _)] = _parse_ocr(answer, PAGE)
+    assert text == '{"text": "example", "bbox": []}'
 
 
 def test_rect_is_repaired_not_propagated():

@@ -21,11 +21,12 @@ import DocumentDashboard from './components/DocumentDashboard';
 import SEPSourcesDialog from './components/SEPSourcesDialog';
 import KnowledgeGraphModal from './components/KnowledgeGraphModal';
 import { TranslationStudio } from './components/TranslationStudio';
+import { TrainingDatasets } from './components/TrainingDatasets';
 import kaeApi from './api/client';
 import { KAEJobEvent, TranslationPage, Glossary } from './types';
 
 export const App: React.FC = () => {
-  const [activeView, setActiveView] = useState<'workspace' | 'documents' | 'translation'>('workspace');
+  const [activeView, setActiveView] = useState<'workspace' | 'documents' | 'translation' | 'sft'>('workspace');
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [isSepDialogOpen, setIsSepDialogOpen] = useState<boolean>(false);
   const [graphModalJobId, setGraphModalJobId] = useState<string | null>(null);
@@ -39,9 +40,9 @@ export const App: React.FC = () => {
   const [isAssembling, setIsAssembling] = useState(false);
   const [assembleResult, setAssembleResult] = useState<{ status: string; download_url?: string } | null>(null);
   const [isAgentsOpen, setIsAgentsOpen] = useState(false);
-  const [agentsData, setAgentsData] = useState<Array<{ name: string; host: string; kind?: string; roles?: string[]; api_key_env?: string; models: string[]; active_model: string; available: boolean; runner?: string; runner_url?: string; queue_depth?: number }>>([]);
+  const [agentsData, setAgentsData] = useState<Array<{ name: string; host: string; kind?: string; roles?: string[]; credential_id?: string; models: string[]; active_model: string; available: boolean; runner?: string; runner_url?: string; queue_depth?: number }>>([]);
   const [agentsLoading, setAgentsLoading] = useState(false);
-  const [addAgentForm, setAddAgentForm] = useState<{ name: string; host: string; kind: string; api_key_env: string } | null>(null);
+  const [addAgentForm, setAddAgentForm] = useState<{ name: string; host: string; kind: string; credential_id: string } | null>(null);
 
   // Load KRM pages for translation, grouping blocks by their physical page and
   // pulling any stored translation segment (metadata.translations.ru).
@@ -247,6 +248,13 @@ export const App: React.FC = () => {
           </button>
 
           <button
+            onClick={() => setActiveView('sft')}
+            className={`px-4 py-2 rounded-lg transition-colors ${activeView === 'sft' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:bg-slate-800/50'}`}
+          >
+            Данные для дообучения
+          </button>
+
+          <button
             onClick={() => setIsSepDialogOpen(true)}
             className="px-4 py-2 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 flex items-center space-x-2 transition-all"
           >
@@ -314,6 +322,8 @@ export const App: React.FC = () => {
             activeJobId={activeJobId}
             onJobCreated={(id) => setActiveJobId(id)}
           />
+        ) : activeView === 'sft' ? (
+          <TrainingDatasets documentId={activeJobId} />
         ) : activeView === 'translation' ? (
           activeJobId ? (
             <TranslationStudio
@@ -363,7 +373,7 @@ export const App: React.FC = () => {
                 Менеджер агентов
               </h2>
               <div className="flex items-center gap-2">
-                <button onClick={() => setAddAgentForm({ name: '', host: 'http://', kind: 'ollama', api_key_env: '' })} className="text-slate-400 hover:text-emerald-400 transition-colors" title="Добавить агента">
+                <button onClick={() => setAddAgentForm({ name: '', host: 'http://', kind: 'ollama', credential_id: '' })} className="text-slate-400 hover:text-emerald-400 transition-colors" title="Добавить агента">
                   <Plus className="w-5 h-5" />
                 </button>
                 <button onClick={() => setIsAgentsOpen(false)} className="text-slate-400 hover:text-white">
@@ -436,7 +446,7 @@ export const App: React.FC = () => {
                           <button
                             key={m}
                             onClick={async () => {
-                              await kaeApi.updateAgent(agent.name, agent.host, m, agent.roles, agent.kind, agent.api_key_env);
+                              await kaeApi.updateAgent(agent.name, agent.host, m, agent.roles, agent.kind);
                               setAgentsData(prev => prev.map(a => a.host === agent.host ? { ...a, active_model: m } : a));
                             }}
                             className={`px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer transition-colors ${m === agent.active_model ? 'bg-violet-500/20 text-violet-300 border-violet-500/30' : 'bg-slate-700/50 text-slate-400 border-slate-600/30 hover:border-slate-500'}`}
@@ -455,7 +465,7 @@ export const App: React.FC = () => {
                             key={role}
                             onClick={async () => {
                               const next = on ? (agent.roles || []).filter(r => r !== role) : [...(agent.roles || []), role];
-                              await kaeApi.updateAgent(agent.name, agent.host, agent.active_model, next, agent.kind, agent.api_key_env);
+                              await kaeApi.updateAgent(agent.name, agent.host, agent.active_model, next, agent.kind);
                               setAgentsData(prev => prev.map(a => a.host === agent.host ? { ...a, roles: next } : a));
                             }}
                             className={`px-2 py-0.5 rounded text-[10px] font-mono border transition-colors ${on ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30' : 'bg-slate-800/50 text-slate-500 border-slate-700/40 hover:border-slate-500'}`}
@@ -501,9 +511,9 @@ export const App: React.FC = () => {
                       {addAgentForm.kind === 'openai' && (
                         <input
                           type="text"
-                          placeholder="Переменная окружения с ключом API"
-                          value={addAgentForm.api_key_env}
-                          onChange={e => setAddAgentForm({ ...addAgentForm, api_key_env: e.target.value })}
+                          placeholder="ID ключа из настроек сервера"
+                          value={addAgentForm.credential_id}
+                          onChange={e => setAddAgentForm({ ...addAgentForm, credential_id: e.target.value })}
                           className="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 font-mono focus:outline-none focus:border-violet-500"
                         />
                       )}
@@ -513,7 +523,7 @@ export const App: React.FC = () => {
                         onClick={async () => {
                           if (!addAgentForm.name || !addAgentForm.host) return;
                           try {
-                            await kaeApi.addAgent(addAgentForm.name, addAgentForm.host, addAgentForm.kind, addAgentForm.api_key_env);
+                            await kaeApi.addAgent(addAgentForm.name, addAgentForm.host, addAgentForm.kind, addAgentForm.credential_id);
                             setAddAgentForm(null);
                             const data = await kaeApi.getAgentConfig();
                             setAgentsData(data.agents);

@@ -80,6 +80,8 @@ class AIContextChunk:
 ### 4.1. Манифест чанков (chunks_manifest.json)
 Представляет собой готовую базу объектов для загрузки в векторные хранилища (Chroma, Qdrant, Milvus, Pinecone).
 
+`source_locations` сохраняет привязку каждого исходного блока KRM к странице. Поле `page` содержит индекс страницы с нуля, а `bbox` — нормализованные координаты `[x0, y0, x1, y1]`. Если у блока нет геометрии, `page` и `bbox` имеют значение `null`.
+
 ```json
 {
   "schema_version": "1.0.0",
@@ -91,6 +93,11 @@ class AIContextChunk:
       "chunk_type": "instruction",
       "contextual_text": "[Context: Intel 8086 Manual > Chapter 2. Instruction Set > Section 2.1. Data Transfer] \nInstruction: MOV destination, source\nFlags affected: None. Description: Copies a byte or word from the source operand to the destination operand.",
       "raw_text": "Instruction: MOV destination, source\nFlags affected: None...",
+      "source_krm_ids": ["krm_34a", "krm_35a"],
+      "source_locations": [
+        {"krm_id": "krm_34a", "page": 33, "bbox": [0.12, 0.66, 0.89, 0.78]},
+        {"krm_id": "krm_35a", "page": 34, "bbox": [0.11, 0.14, 0.87, 0.25]}
+      ],
       "breadcrumbs": {
         "document_title": "Intel 8086 Manual",
         "container_path": ["Chapter 2. Instruction Set", "Section 2.1. Data Transfer"],

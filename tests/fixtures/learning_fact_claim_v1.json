@@ -1,0 +1,17 @@
+{
+  "contract_id": "fact-claim",
+  "contract_version": 1,
+  "profile": "negation-evidence-v1",
+  "example_id": "synthetic-fixture",
+  "group_id": "synthetic-fixture",
+  "dataset_id": "fixture",
+  "dataset_version": "fixture-v1",
+  "split": "train",
+  "input": {
+    "facts": [
+      {"subject": "object-a", "predicate": "помечен", "positive": false}
+    ],
+    "claim": {"subject": "object-b", "predicate": "помечен", "positive": false}
+  },
+  "target": {"label": "unknown"}
+}

@@ -53,6 +53,7 @@ class AIKnowledgeExporter:
                 "breadcrumbs": bc_data,
                 "relationships": relationships_data,
                 "source_krm_ids": chunk.source_krm_ids,
+                "source_locations": chunk.source_locations,
                 "metadata": chunk.metadata,
             })
 

@@ -18,15 +18,16 @@ Guarantees:
 """
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import io
 import json
 import logging
 import os
+from tempfile import NamedTemporaryFile
 import threading
 import time
-from typing import Any, AsyncGenerator, BinaryIO, Dict, List, Optional, Union
-from uuid import uuid4
+from typing import Any, AsyncGenerator, BinaryIO, Dict, List, Literal, Optional, Union
+from uuid import UUID, uuid4
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
 
@@ -49,8 +50,10 @@ from src.api.stores import BoundedLRU, DocStore
 from src.jobs.resource_guard import ResourceGuard
 from src.ai_layer.chunker import SemanticChunker
 from src.ai_layer.exporter import AIKnowledgeExporter
+from src.api.sft import sft_router
 from src.eval.retrieval import DatasetGenerator, RetrievalEvaluator
 from src.analyzers import PipelineRunner, create_configured_pipeline
+from src.analyzers.ocr.rules import recover_truncated_ocr_text
 from src.audit.logger import AuditLogger
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
@@ -81,7 +84,10 @@ from src.krm.models import (
     KnowledgeDocument,
     ListBlock,
     ListItemBlock,
+    MathInline,
+    NormalizedRect,
     ParagraphBlock,
+    ProvenanceInfo,
     SidebarBlock,
     TocEntryBlock,
     StyledTextSpan,
@@ -229,9 +235,13 @@ def create_app() -> FastAPI:
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         _load_persisted_docs()
         await pyjobkit_bridge.init()
+        await _restore_pending_jobs()
         pyjobkit_bridge.start_worker()
         try:
-            yield
+            async with AsyncExitStack() as stack:
+                if learning_mcp is not None:
+                    await stack.enter_async_context(learning_mcp.session_manager.run())
+                yield
         finally:
             await pyjobkit_bridge.stop_worker()
 
@@ -334,7 +344,7 @@ def create_app() -> FastAPI:
             out.append(entry)
         return out if len(out) > 1 else []
 
-    def _serialize_document(doc: KnowledgeDocument) -> Dict[str, Any]:
+    def _serialize_document(doc: KnowledgeDocument, *, for_storage: bool = False) -> Dict[str, Any]:
         def _first_page(node: Any) -> Optional[int]:
             """Smallest page index found anywhere in this node's subtree."""
             vl = getattr(node, "visual_layout", None)
@@ -391,8 +401,7 @@ def create_app() -> FastAPI:
 
         def serialize_node(node: Any) -> Dict[str, Any]:
             result = _serialize_body(node)
-            # Uniformly attach real page/bbox/style from visual_layout (RFC 0002),
-            # falling back to subtree's first page so every node keeps a page number.
+            # Store real geometry (RFC 0002). The editor can also use inferred pages.
             _layout_into(result, node)
             # Per-line geometry, for any block whose inlines kept it. A block is
             # one PDF text block, which can span several laid-out lines; without
@@ -402,7 +411,9 @@ def create_app() -> FastAPI:
                 lines = _serialize_lines(node)
                 if lines:
                     result["lines"] = lines
-            if "page_index" not in result:
+            if for_storage and isinstance(node, (ParagraphBlock, UnknownBlock)):
+                result["_inlines"] = [_serialize_inline(inline) for inline in node.inlines]
+            if not for_storage and "page_index" not in result:
                 cp = _first_page(node)
                 if cp is not None:
                     result["page_index"] = cp
@@ -419,6 +430,21 @@ def create_app() -> FastAPI:
                 slim = {k: v for k, v in md.items() if k not in ("tombstone_reason",)}
                 if slim:
                     result["metadata"] = slim
+            return result
+
+        def _serialize_inline(inline: Any) -> Dict[str, Any]:
+            # Joining span strings loses boundaries and dropping line breaks
+            # loses dehyphenation. Both change the source hash on reload.
+            if isinstance(inline, MathInline):
+                result = {"latex_code": inline.latex_code}
+            else:
+                spans = []
+                for span in inline.spans:
+                    item = {"text": span.text}
+                    _layout_into(item, span)
+                    spans.append(item)
+                result = {"spans": spans}
+            _layout_into(result, inline)
             return result
 
         def _serialize_body(node: Any) -> Dict[str, Any]:
@@ -438,9 +464,6 @@ def create_app() -> FastAPI:
                 }
                 if node.semantic_type:
                     result["semantic_type"] = node.semantic_type
-                cp = _first_page(node)
-                if cp is not None:
-                    result["page_index"] = cp
                 return result
             elif isinstance(node, BlankPageBlock):
                 result = {
@@ -511,6 +534,8 @@ def create_app() -> FastAPI:
                     "id": node.id,
                     "type": "CodeBlock",
                     "text": node.code_text or "",
+                    "programming_language": node.programming_language,
+                    "has_line_numbers": node.has_line_numbers,
                     "confidence_score": node.confidence_score,
                 }
             elif isinstance(node, DiagramBlock):
@@ -662,6 +687,14 @@ def create_app() -> FastAPI:
                     "rows": rows,
                     "confidence_score": node.confidence_score,
                 }
+                if for_storage:
+                    result["_grid"] = [[serialize_node(cell) for cell in row] for row in node.grid]
+                    result["_table_shape"] = {
+                        "row_count": node.row_count,
+                        "column_count": node.column_count,
+                        "caption_id": node.caption_id,
+                        "span_map": list(node.span_map.items()),
+                    }
                 vl = getattr(node, "visual_layout", None)
                 if vl:
                     if hasattr(vl, "page_or_screen_index"):
@@ -670,6 +703,22 @@ def create_app() -> FastAPI:
                     if bb:
                         result["bbox"] = [bb.x0, bb.y0, bb.x1, bb.y1]
                 return result
+            elif isinstance(node, TableCell):
+                return {
+                    "id": node.id,
+                    "type": "TableCell",
+                    "content": [
+                        serialize_node(child) for child in node.content
+                        if not getattr(child, "is_tombstoned", False)
+                    ],
+                    "row_span": node.row_span,
+                    "col_span": node.col_span,
+                    "border_top": node.border_top,
+                    "border_right": node.border_right,
+                    "border_bottom": node.border_bottom,
+                    "border_left": node.border_left,
+                    "confidence_score": node.confidence_score,
+                }
             elif isinstance(node, EphemeraBlock):
                 return {
                     "id": node.id,
@@ -736,7 +785,8 @@ def create_app() -> FastAPI:
             serialize_node(c) for c in doc.root_containers
             if not getattr(c, "is_tombstoned", False)
         ]
-        _fill_pages(serialized, [None])
+        if not for_storage:
+            _fill_pages(serialized, [None])
 
         semantic = []
         for su in getattr(doc, "semantic_units", []) or []:
@@ -754,7 +804,7 @@ def create_app() -> FastAPI:
                     entry[attr] = val
             semantic.append(entry)
 
-        return {
+        data = {
             "title": doc.title,
             "source_uri": doc.source_uri,
             "source_type": doc.source_type,
@@ -763,6 +813,15 @@ def create_app() -> FastAPI:
             "containers": serialized,
             "semantic_units": semantic,
         }
+        if for_storage:
+            metadata = doc.metadata or {}
+            data["_translation_metadata"] = {
+                key: metadata[key] for key in (
+                    "translation_glossary", "ocr_missing_pages", "reviewed_index_pages", "toc_folio_note",
+                )
+                if key in metadata
+            }
+        return data
 
     def _rebuild_document(data: Dict[str, Any]) -> KnowledgeDocument:
         def _layout_from(n: Dict[str, Any], pg: int) -> Any:
@@ -797,6 +856,8 @@ def create_app() -> FastAPI:
             §5.4). Rebuilding a paragraph from its joined text alone put every
             line of it in one box: after a restart the editor could no longer
             lay a scanned page's lines over the scan."""
+            if "_inlines" in n:
+                return [_restore_inline(line) for line in n["_inlines"]]
             lines = n.get("lines")
             pg = n.get("page_index")
             if not isinstance(lines, list) or not lines or pg is None:
@@ -808,6 +869,19 @@ def create_app() -> FastAPI:
                 inline.visual_layout = vl
                 out.append(inline)
             return out
+
+        def _restore_inline(line: Dict[str, Any]) -> Any:
+            if "latex_code" in line:
+                inline = MathInline(latex_code=line["latex_code"])
+            else:
+                spans = []
+                for item in line["spans"]:
+                    span = StyledTextSpan(text=item["text"])
+                    _restore_layout(span, item)
+                    spans.append(span)
+                inline = TextLineInline(spans=spans)
+            _restore_layout(inline, line)
+            return inline
 
         def _restore_layout(node: Any, n: Dict[str, Any]) -> None:
             pg = n.get("page_index")
@@ -839,17 +913,32 @@ def create_app() -> FastAPI:
                     c.children.append(rebuild_node(ch))
                 return c
             elif t in ("ParagraphBlock", "UnknownBlock"):
+                inlines = _restore_lines(n)
+                if inlines is None:
+                    inlines = [TextLineInline(spans=[StyledTextSpan(text=n.get("text", ""))])]
                 p = (ParagraphBlock if t == "ParagraphBlock" else UnknownBlock)(
                     confidence_score=n.get("confidence_score", 1.0),
-                    inlines=_restore_lines(n)
-                    or [TextLineInline(spans=[StyledTextSpan(text=n.get("text", ""))])],
+                    inlines=inlines,
                 )
                 p.id = n.get("id", p.id)
                 _restore_layout(p, n)
+                # Old OCR fallback blocks could store a truncated model response
+                # as one line. Its printed geometry and translations were made
+                # from the payload, so discard those derived values on recovery.
+                if (p.metadata.get("ocr_source") == "vision-agent"
+                        and p.metadata.get("ocr_geometry") == "page"
+                        and len(p.inlines) == 1 and len(p.inlines[0].spans) == 1):
+                    span = p.inlines[0].spans[0]
+                    recovered = recover_truncated_ocr_text(span.text)
+                    if recovered is not None:
+                        span.text = recovered
+                        p.metadata = {k: v for k, v in p.metadata.items() if k not in ("printed_lines", "translations")}
                 return p
             elif t == "CodeBlock":
                 cb = CodeBlock(
                     code_text=n.get("text", ""),
+                    programming_language=n.get("programming_language"),
+                    has_line_numbers=n.get("has_line_numbers", False),
                     confidence_score=n.get("confidence_score", 1.0),
                 )
                 cb.id = n.get("id", cb.id)
@@ -873,7 +962,7 @@ def create_app() -> FastAPI:
                 # A title page is drawn line by line — its arrangement is what
                 # makes it one (RFC 0021 §5.4); keep the lines' boxes.
                 restored = _restore_lines(n)
-                if restored:
+                if restored is not None:
                     tp.inlines = restored
                 elif text:
                     tp.inlines = [TextLineInline(spans=[StyledTextSpan(text=text)])]
@@ -980,21 +1069,33 @@ def create_app() -> FastAPI:
                 _restore_layout(lb, n)
                 return lb
             elif t == "TableBlock":
-                grid = []
-                for row in n.get("rows", []):
-                    cells = []
-                    for cell_text in row:
-                        cell = TableCell(
-                            content=[ParagraphBlock(
-                                inlines=[TextLineInline(spans=[StyledTextSpan(text=cell_text)])]
-                            )]
-                        )
-                        cells.append(cell)
-                    grid.append(cells)
-                tb = TableBlock(grid=grid, confidence_score=n.get("confidence_score", 1.0))
+                if "_grid" in n:
+                    grid = [[rebuild_node(cell) for cell in row] for row in n["_grid"]]
+                else:
+                    grid = [[TableCell(content=[ParagraphBlock(
+                        inlines=[TextLineInline(spans=[StyledTextSpan(text=text)])]
+                    )]) for text in row] for row in n.get("rows", [])]
+                shape = n.get("_table_shape") or {}
+                tb = TableBlock(
+                    grid=grid, confidence_score=n.get("confidence_score", 1.0),
+                    row_count=shape.get("row_count", len(grid)),
+                    column_count=shape.get("column_count", max(map(len, grid), default=0)),
+                    caption_id=shape.get("caption_id"),
+                    span_map={tuple(position): tuple(origin) for position, origin in shape.get("span_map", [])},
+                )
                 tb.id = n.get("id", tb.id)
                 _restore_layout(tb, n)
                 return tb
+            elif t == "TableCell":
+                cell = TableCell(
+                    id=n["id"], content=[rebuild_node(child) for child in n.get("content", [])],
+                    row_span=n.get("row_span", 1), col_span=n.get("col_span", 1),
+                    border_top=n.get("border_top", False), border_right=n.get("border_right", False),
+                    border_bottom=n.get("border_bottom", False), border_left=n.get("border_left", False),
+                    confidence_score=n.get("confidence_score", 1.0),
+                )
+                _restore_layout(cell, n)
+                return cell
             elif t == "EphemeraBlock":
                 eb = EphemeraBlock(
                     ephemera_type=n.get("ephemera_type", "header"),
@@ -1048,11 +1149,18 @@ def create_app() -> FastAPI:
             source_uri=data.get("_source_uri", data.get("source_uri", "")),
             source_type=data.get("_source_type", data.get("source_type", "pdf")),
             metadata={
+                **(data.get("_translation_metadata") or {}),
                 "page_count": data.get("page_count", 0),
                 # Without them the editor falls back to drawing every page as A4.
                 **({"page_sizes_pt": data["page_sizes_pt"]} if data.get("page_sizes_pt") else {}),
             },
         )
+        if data.get("_source_sha256"):
+            doc.provenance_info = ProvenanceInfo(
+                adapter_name=data.get("_source_adapter", "pdf"),
+                extraction_timestamp_utc=data.get("_source_extracted_at", ""),
+                source_sha256=data["_source_sha256"],
+            )
         for c in data.get("containers", []):
             doc.root_containers.append(rebuild_node(c))
 
@@ -1084,6 +1192,9 @@ def create_app() -> FastAPI:
             except TypeError:
                 pass
 
+        from src.assembler.translator import discard_translation_commentary
+
+        discard_translation_commentary(doc)
         return doc
 
     _docs_dir = os.path.join(os.environ.get("KAE_DATA_DIR", ".kae"), "docs")
@@ -1118,6 +1229,13 @@ def create_app() -> FastAPI:
     INTERRUPTED = "Обработка прервана перезапуском сервера; загрузите документ заново"
     interrupted_imports: set = set()
 
+    def _mark_import_interrupted(job_id: str) -> None:
+        job_manager.update_status(job_id, JobStatus.FAILED, error=INTERRUPTED)
+        interrupted_imports.add(job_id)
+        progress_store[job_id] = {
+            "step": 0, "total": 1, "stage": INTERRUPTED, "error": INTERRUPTED,
+        }
+
     def _settled_doc(job_id: str) -> KnowledgeDocument:
         """The job's document once its import is over; 409 while it is not.
 
@@ -1142,9 +1260,13 @@ def create_app() -> FastAPI:
 
     def _persist_doc(job_id: str, doc: KnowledgeDocument, analyzed: bool = True) -> None:
         path = os.path.join(_docs_dir, f"{job_id}.json")
-        data = _serialize_document(doc)
+        data = _serialize_document(doc, for_storage=True)
         data["_source_uri"] = doc.source_uri
         data["_source_type"] = doc.source_type
+        if doc.provenance_info and doc.provenance_info.source_sha256:
+            data["_source_sha256"] = doc.provenance_info.source_sha256
+            data["_source_adapter"] = doc.provenance_info.adapter_name
+            data["_source_extracted_at"] = doc.provenance_info.extraction_timestamp_utc
         # False for the adapter's output saved before the pipeline runs: if
         # the server stops before the analyzed one replaces it, the restart
         # must not take it for a finished document (_load_persisted_docs).
@@ -1152,8 +1274,15 @@ def create_app() -> FastAPI:
         job = job_manager.get_job(job_id)
         if job:
             data["_created_at"] = job.created_at
-        with open(path, "w") as f:
-            json.dump(data, f)
+        with NamedTemporaryFile(mode="w", dir=_docs_dir, delete=False) as f:
+            tmp_path = f.name
+            try:
+                json.dump(data, f)
+                f.close()
+                os.replace(tmp_path, path)
+            finally:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
 
     def _load_persisted_docs() -> None:
         """Restore job *records* for every persisted document so /jobs listings
@@ -1176,15 +1305,68 @@ def create_app() -> FastAPI:
                     created_at=data.get("_created_at", ""),
                 )
                 if not analyzed:
-                    job_manager.update_status(job_id, JobStatus.FAILED, error=INTERRUPTED)
-                    interrupted_imports.add(job_id)
-                    progress_store[job_id] = {
-                        "step": 0, "total": 1, "stage": INTERRUPTED, "error": INTERRUPTED,
-                    }
+                    _mark_import_interrupted(job_id)
             except Exception:
                 logging.getLogger(__name__).exception(
                     "Failed to restore job record for '%s'; skipping", job_id
                 )
+
+    def _restore_import_job(payload: Dict[str, Any], created_at: str = "") -> JobRecord:
+        job_id = payload["job_id"]
+        job = job_manager.get_job(job_id)
+        if job is not None and job_id not in interrupted_imports:
+            return job
+        source_uri = payload.get("source_uri")
+        if not source_uri:  # Jobs queued before the source URI was included.
+            if "file_path" in payload:
+                source_uri = "upload://" + os.path.basename(payload["file_path"])
+            else:
+                source_uri = f"sep://{payload['provider_id']}/{payload['file_id'].lstrip('/')}"
+        interrupted_imports.discard(job_id)
+        progress_store[job_id] = {"step": 0, "total": 10, "stage": "В очереди pyjobkit..."}
+        return job_manager.restore_job(
+            job_id, source_uri, "RUNNING", created_at=payload.get("created_at") or created_at,
+        )
+
+    async def _restore_pending_jobs() -> None:
+        for task in await pyjobkit_bridge.pending_jobs("import_upload", "import_sep", "translate"):
+            payload = task["payload"]
+            if task["kind"] == "translate":
+                job_id = payload["job_id"]
+                if (
+                    task["status"] == "queued"
+                    and job_id not in translation_runs
+                    and job_manager.get_job(job_id) is not None
+                ):
+                    translation_runs[job_id] = threading.Event()
+                    translation_task_ids[job_id] = task["id"]
+            else:
+                job = _restore_import_job(payload, task["created_at"])
+                # Running imports have spent their one attempt. The previous
+                # process lost its work, even if its SQLite lease is still valid.
+                if task["status"] == "running" and job.status != JobStatus.COMPLETED:
+                    _mark_import_interrupted(job.job_id)
+
+    async def _queue_import(job: JobRecord, kind: str, **inputs: Any) -> None:
+        job_manager.update_status(job.job_id, JobStatus.RUNNING)
+        progress_store[job.job_id] = {"step": 0, "total": 10, "stage": "В очереди pyjobkit..."}
+        try:
+            await pyjobkit_bridge.submit_kae_job(
+                job_type=kind,
+                payload={
+                    "job_id": job.job_id,
+                    "source_uri": job.source_uri,
+                    "created_at": job.created_at,
+                    **inputs,
+                },
+                priority=80,
+                max_attempts=1,
+                timeout_s=7200,
+                tags=[f"doc:{job.job_id}", "import"],
+            )
+        except Exception as exc:
+            _fail_import(job.job_id, exc)
+            raise
 
     @app.post(
         "/api/v1/documents/upload",
@@ -1232,16 +1414,7 @@ def create_app() -> FastAPI:
             with open(saved_path, "wb") as f:
                 f.write(raw_bytes)
 
-            job_manager.update_status(job.job_id, JobStatus.RUNNING)
-            progress_store[job.job_id] = {"step": 0, "total": 10, "stage": "В очереди pyjobkit..."}
-            await pyjobkit_bridge.submit_kae_job(
-                job_type="import_upload",
-                payload={"job_id": job.job_id, "file_path": saved_path, "ext": ext},
-                priority=80,
-                max_attempts=1,
-                timeout_s=7200,
-                tags=[f"doc:{job.job_id}", "import"],
-            )
+            await _queue_import(job, "import_upload", file_path=saved_path, ext=ext)
 
             return DocumentUploadResponse(
                 job_id=job.job_id,
@@ -1529,6 +1702,10 @@ def create_app() -> FastAPI:
             for item in items
         ]
 
+    def _fail_import(job_id: str, error: Exception) -> None:
+        job_manager.update_status(job_id, JobStatus.FAILED, error=str(error))
+        progress_store[job_id] = {"step": 0, "total": 1, "stage": "error", "error": str(error)}
+
     async def _run_pipeline_background(
         job: Any,
         file_stream: BinaryIO,
@@ -1536,26 +1713,10 @@ def create_app() -> FastAPI:
     ) -> None:
         """Background task: parse file via adapter and run analyzer pipeline."""
         job_id = job.job_id
-        adapter = adapter_registry.get_adapter_for_extension(ext)
-        if not adapter:
-            try:
-                file_stream.close()
-            except Exception:
-                pass
-            doc = KnowledgeDocument(source_uri=job.source_uri)
-            container = ContainerUnit(title="Unsupported Format", level=1)
-            container.children.append(
-                ParagraphBlock(
-                    inlines=[TextLineInline(spans=[StyledTextSpan(text=f"No adapter for .{ext}")])],
-                )
-            )
-            doc.root_containers.append(container)
-            docs_store[job_id] = doc
-            progress_store[job_id] = {"step": 1, "total": 1, "stage": "done", "error": f"No adapter for .{ext}"}
-            job_manager.update_status(job_id, JobStatus.FAILED, error=f"No adapter for .{ext}")
-            return
-
         try:
+            adapter = adapter_registry.get_adapter_for_extension(ext)
+            if not adapter:
+                raise ValueError(f"No adapter for .{ext}")
             # RFC 0019 §3: hold new heavy work when the host is over 85% RAM
             # (parsing + pipeline + LLM can OOM a 3 GB box). Bounded wait, then
             # proceed rather than fail the job.
@@ -1564,13 +1725,6 @@ def create_app() -> FastAPI:
                     "step": 0, "total": 10, "stage": "Ожидание памяти...",
                 }
                 await ResourceGuard.wait_for_memory()
-
-            progress_store[job_id] = {"step": 0, "total": 10, "stage": "Чтение файла..."}
-            await pyjobkit_bridge.publish_event({
-                "event": "job_started", "job_id": job_id,
-                "job_type": "import", "progress": 0.0, "status": "RUNNING",
-                "stage": "Чтение файла...",
-            })
 
             progress_store[job_id] = {"step": 1, "total": 10, "stage": "Парсинг PDF..."}
             loop = asyncio.get_running_loop()
@@ -1625,10 +1779,6 @@ def create_app() -> FastAPI:
 
             job_manager.update_status(job_id, JobStatus.COMPLETED)
             progress_store[job_id] = {"step": 10, "total": 10, "stage": "done"}
-            await pyjobkit_bridge.publish_event({
-                "event": "job_completed", "job_id": job_id,
-                "job_type": "import", "progress": 1.0, "status": "COMPLETED",
-            })
         except Exception as parse_err:
             logging.getLogger(__name__).exception("Import failed for %s", job_id)
             doc = KnowledgeDocument(source_uri=job.source_uri)
@@ -1640,34 +1790,12 @@ def create_app() -> FastAPI:
             )
             doc.root_containers.append(container)
             docs_store[job_id] = doc
-            job_manager.update_status(job_id, JobStatus.FAILED, error=str(parse_err))
-            progress_store[job_id] = {"step": 0, "total": 1, "stage": "error", "error": str(parse_err)}
-            await pyjobkit_bridge.publish_event({
-                "event": "job_failed", "job_id": job_id,
-                "job_type": "import", "progress": 0.0, "status": "FAILED",
-                "error": str(parse_err),
-            })
+            raise
         finally:
             try:
                 file_stream.close()
             except Exception:
                 pass
-
-    async def _process_import_background(
-        job: Any,
-        provider_id: str,
-        file_id: str,
-        ext: str,
-    ) -> None:
-        """Background task: fetch file from SEP provider and process."""
-        job_id = job.job_id
-        try:
-            sep_provider = _resolve_sep_provider(provider_id)
-            file_stream = await sep_provider.get_file_stream(file_id)
-        except Exception as e:
-            job_manager.update_status(job_id, JobStatus.FAILED, error=str(e))
-            return
-        await _run_pipeline_background(job, file_stream, ext)
 
     @app.post(
         "/api/v1/sep/providers/{provider_id}/import",
@@ -1700,21 +1828,8 @@ def create_app() -> FastAPI:
             )
 
         ext = os.path.splitext(body.file_id)[1].lstrip(".")
-        job_manager.update_status(job.job_id, JobStatus.RUNNING)
-        progress_store[job.job_id] = {"step": 0, "total": 10, "stage": "В очереди pyjobkit..."}
-
-        await pyjobkit_bridge.submit_kae_job(
-            job_type="import_sep",
-            payload={
-                "job_id": job.job_id,
-                "provider_id": provider_id,
-                "file_id": body.file_id,
-                "ext": ext,
-            },
-            priority=80,
-            max_attempts=1,
-            timeout_s=7200,
-            tags=[f"doc:{job.job_id}", "import"],
+        await _queue_import(
+            job, "import_sep", provider_id=provider_id, file_id=body.file_id, ext=ext,
         )
 
         return SEPImportResponse(
@@ -1931,6 +2046,8 @@ def create_app() -> FastAPI:
         target_lang: str = "Russian"
         force: bool = False
         async_mode: bool = False
+        page_indices: Optional[List[int]] = None
+        preserve_geometry: bool = False
 
     def _collect_diagrams(doc_obj: KnowledgeDocument) -> List[DiagramBlock]:
         found: List[DiagramBlock] = []
@@ -1945,7 +2062,7 @@ def create_app() -> FastAPI:
         return found
 
     async def _render_diagram_crop_png(
-        job_id: str, doc: KnowledgeDocument, node: DiagramBlock
+        job_id: str, doc: KnowledgeDocument, node: DiagramBlock, *, dpi: int = 150,
     ) -> bytes:
         vl = node.visual_layout
         if vl is None or vl.bounding_box is None:
@@ -1963,7 +2080,7 @@ def create_app() -> FastAPI:
                 pw, ph = page.rect.width, page.rect.height
                 bb = vl.bounding_box
                 clip = fitz.Rect(bb.x0 * pw, bb.y0 * ph, bb.x1 * pw, bb.y1 * ph)
-                return page.get_pixmap(clip=clip, dpi=150).tobytes("png")
+                return page.get_pixmap(clip=clip, dpi=dpi).tobytes("png")
             finally:
                 pdf_doc.close()
 
@@ -1977,21 +2094,35 @@ def create_app() -> FastAPI:
     ) -> Dict[str, Any]:
         """Reconstruct a scanned DiagramBlock into a structured schematic, Mermaid, and vector TikZ."""
         from src.assembler.diagram_reconstructor import (
+            apply_diagram_label_localization,
             apply_diagram_reconstruction,
             reconstruct_diagram,
         )
+        from src.assembler.pinout import is_pinout_caption
 
         doc = _settled_doc(job_id)
         node = _find_node(doc, block_id)
         if node is None or not isinstance(node, DiagramBlock):
             raise HTTPException(status_code=404, detail="Diagram not found")
-        png = await _render_diagram_crop_png(job_id, doc, node)
+        caption = getattr(node, "caption_text", "") or getattr(node, "alt_text", "") or ""
+        dpi = 150 if body.preserve_geometry else 225
+        if not body.preserve_geometry and is_pinout_caption(caption):
+            dpi = 360
+        png = await _render_diagram_crop_png(job_id, doc, node, dpi=dpi)
+        if body.preserve_geometry:
+            from src.assembler.diagram_labels import localize_diagram_labels
+
+            result = await asyncio.to_thread(localize_diagram_labels, node, png, body.target_lang)
+            if result is None:
+                raise HTTPException(status_code=503, detail="Diagram label translation failed")
+            apply_diagram_label_localization(node, body.target_lang, result)
+            _persist_doc(job_id, doc)
+            return {"status": "localized", "block_id": block_id, **result}
         labels = [
             str(lbl.get("text") or "").strip()
             for lbl in (getattr(node, "labels", None) or [])
             if isinstance(lbl, dict) and str(lbl.get("text") or "").strip()
         ]
-        caption = getattr(node, "caption_text", "") or getattr(node, "alt_text", "") or ""
         result = await asyncio.to_thread(
             reconstruct_diagram,
             png,
@@ -1999,14 +2130,19 @@ def create_app() -> FastAPI:
             caption=caption,
             target_lang=body.target_lang,
             force=body.force,
+            review_topology=True,
         )
         if not result:
             raise HTTPException(
                 status_code=503,
                 detail="Vision agent unavailable or could not parse diagram",
             )
+        if result.get("not_a_diagram"):
+            raise HTTPException(status_code=422, detail="The agent found no diagram in this region")
+        if result.get("topology_unverified"):
+            raise HTTPException(status_code=422, detail="The agent could not verify the diagram connections against the scan")
         kg = (graphs_store.get(job_id) or {}).get("kg")
-        apply_diagram_reconstruction(node, result, kg=kg)
+        apply_diagram_reconstruction(node, dict(result, target_lang=body.target_lang), kg=kg)
         _persist_doc(job_id, doc)
         audit_logger.log(
             "DIAGRAM_RECONSTRUCTED",
@@ -2026,23 +2162,26 @@ def create_app() -> FastAPI:
         target_lang: str,
         force: bool,
         ctx: Any = None,
+        page_indices: Optional[List[int]] = None,
+        preserve_geometry: bool = False,
     ) -> Dict[str, Any]:
         from src.assembler.diagram_reconstructor import (
+            apply_diagram_label_localization,
             apply_diagram_reconstruction,
+            has_diagram_translation,
             reconstruct_diagram,
         )
+        from src.assembler.diagram_labels import localize_diagram_labels
 
         doc = _settled_doc(job_id)
         diagrams = _collect_diagrams(doc)
-        if not diagrams:
-            return {"status": "completed", "total": 0, "reconstructed": 0}
-        _diag_keys = (
-            "diagram_model", "diagram_mermaid", "diagram_tikz",
-            "diagram_summary", "diagram_agent_model", "diagram_verified",
-        )
+        if page_indices is not None:
+            pages = set(page_indices)
+            diagrams = [n for n in diagrams if n.visual_layout and n.visual_layout.page_or_screen_index in pages]
         kg = (graphs_store.get(job_id) or {}).get("kg")
-        reconstructed = 0
-        changed = False
+        reconstructed = failed = skipped = not_diagrams = 0
+        localized = labels_translated = 0
+        unsaved = 0
         total = len(diagrams)
         for idx, node in enumerate(diagrams, 1):
             if ctx is not None:
@@ -2050,18 +2189,38 @@ def create_app() -> FastAPI:
                     break
                 await ctx.set_progress(idx / total, message=f"Реконструкция схем: {idx}/{total}")
             vl = getattr(node, "visual_layout", None)
+            metadata = node.metadata or {}
+            already_localized = target_lang in (metadata.get("diagram_label_localizations") or {})
+            if preserve_geometry and (metadata.get("diagram_verified") or (already_localized and not force)):
+                skipped += 1
+                continue
+            if not preserve_geometry and not force and (
+                has_diagram_translation(node, target_lang) or metadata.get("diagram_not_a_diagram")
+            ):
+                skipped += 1
+                continue
             bb = getattr(vl, "bounding_box", None) if vl else None
-            if bb is not None:
+            if bb is not None and not preserve_geometry:
                 bw = float(bb.x1) - float(bb.x0)
                 bh = float(bb.y1) - float(bb.y0)
                 if bw < 0.12 or bh < 0.08 or (bw * bh) < 0.015:
-                    if getattr(node, "metadata", None):
-                        for k in _diag_keys:
-                            if node.metadata.pop(k, None) is not None:
-                                changed = True
+                    skipped += 1
                     continue
             try:
                 png = await _render_diagram_crop_png(job_id, doc, node)
+                if preserve_geometry:
+                    result = await asyncio.to_thread(localize_diagram_labels, node, png, target_lang)
+                    if result is None:
+                        failed += 1
+                        continue
+                    apply_diagram_label_localization(node, target_lang, result)
+                    localized += int(bool(result["labels"]))
+                    labels_translated += len(result["labels"])
+                    unsaved += 1
+                    if unsaved >= 12:
+                        _persist_doc(job_id, doc)
+                        unsaved = 0
+                    continue
                 labels = [
                     str(lbl.get("text") or "").strip()
                     for lbl in (getattr(node, "labels", None) or [])
@@ -2076,24 +2235,36 @@ def create_app() -> FastAPI:
                     target_lang=target_lang,
                     force=force,
                 )
-                if result:
-                    apply_diagram_reconstruction(node, result, kg=kg)
+                if result is None:
+                    failed += 1
+                elif result.get("not_a_diagram"):
+                    not_diagrams += 1
+                    if not metadata.get("diagram_model"):
+                        node.metadata = dict(metadata, diagram_not_a_diagram=True)
+                        unsaved += 1
+                else:
+                    apply_diagram_reconstruction(node, dict(result, target_lang=target_lang), kg=kg)
                     reconstructed += 1
-                    changed = True
-                elif getattr(node, "metadata", None):
-                    for k in _diag_keys:
-                        if node.metadata.pop(k, None) is not None:
-                            changed = True
+                    unsaved += 1
+                if unsaved >= 12:
+                    _persist_doc(job_id, doc)
+                    unsaved = 0
             except Exception:
+                failed += 1
                 logging.getLogger(__name__).exception(
                     "Failed to reconstruct diagram %s for job %s", node.id, job_id
                 )
-        if changed:
+        if unsaved:
             _persist_doc(job_id, doc)
         return {
             "status": "completed",
             "total": total,
             "reconstructed": reconstructed,
+            "failed": failed,
+            "skipped": skipped,
+            "not_diagrams": not_diagrams,
+            "localized": localized,
+            "labels_translated": labels_translated,
         }
 
     @app.post("/api/v1/jobs/{job_id}/diagrams/reconstruct-all")
@@ -2110,6 +2281,8 @@ def create_app() -> FastAPI:
                     "job_id": job_id,
                     "target_lang": body.target_lang,
                     "force": body.force,
+                    "page_indices": body.page_indices,
+                    "preserve_geometry": body.preserve_geometry,
                 },
                 priority=40,
                 max_attempts=2,
@@ -2117,7 +2290,8 @@ def create_app() -> FastAPI:
                 tags=[f"doc:{job_id}", "reconstruct_diagrams"],
             )
             return {"status": "queued", "job_id": job_id, "task_id": task_id}
-        return await _do_reconstruct_all(job_id, body.target_lang, body.force)
+        return await _do_reconstruct_all(job_id, body.target_lang, body.force, page_indices=body.page_indices,
+                                         preserve_geometry=body.preserve_geometry)
 
     async def _render_block_png(job_id: str, doc: KnowledgeDocument, node: Any) -> bytes:
         """Render a block's source page region to PNG bytes (for /infer agents)."""
@@ -2204,6 +2378,65 @@ def create_app() -> FastAPI:
         audit_logger.log("TABLE_RECOGNIZED", "agent", {"job_id": job_id, "block_id": block_id})
         return {"status": "recognized", "block_id": block_id, "latex": latex.strip()}
 
+    class TechnicalRecognitionRequest(BaseModel):
+        page_index: int = Field(ge=0)
+        bbox: tuple[float, float, float, float]
+        kind: Literal["table", "z80_listing"]
+        target_lang: str = Field(default="", max_length=64)
+
+    @app.post("/api/v1/jobs/{job_id}/technical-recognition")
+    async def technical_recognition(job_id: str, body: TechnicalRecognitionRequest) -> Dict[str, Any]:
+        """Read a source region twice and persist it as KRM when its values agree."""
+        import pymupdf as fitz
+
+        from src.assembler.source_review import replace_reviewed_region
+        from src.assembler.technical_recognition import (
+            RecognitionUnavailable,
+            UnverifiedRecognition,
+            recognize_technical_region,
+        )
+
+        try:
+            region = NormalizedRect(*body.bbox)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if not region.width or not region.height:
+            raise HTTPException(422, "Empty source region")
+        doc = _settled_doc(job_id)
+        pdf = await _open_source_pdf(job_id, doc)
+
+        def render() -> bytes:
+            with pdf:
+                if body.page_index >= len(pdf):
+                    raise HTTPException(422, "Source page out of range")
+                page = pdf[body.page_index]
+                w, h = page.rect.width, page.rect.height
+                clip = fitz.Rect(w * region.x0, h * region.y0, w * region.x1, h * region.y1)
+                zoom = min(4.0, 2200 / max(clip.width, clip.height))
+                return page.get_pixmap(clip=clip, matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY).tobytes("png")
+
+        try:
+            png = await asyncio.to_thread(render)
+            replacement = await asyncio.to_thread(recognize_technical_region, png, body.kind, body.target_lang)
+        except UnverifiedRecognition as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except RecognitionUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
+        if _settled_doc(job_id) is not doc:
+            raise HTTPException(409, "Document changed during recognition")
+        try:
+            replace_reviewed_region(
+                doc, body.page_index, region, replacement, replace_source_scan=True,
+                persist=lambda: _persist_doc(job_id, doc),
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        verification = replacement.metadata["technical_recognition"]
+        audit_logger.log("TECHNICAL_REGION_RECOGNIZED", "agent", {
+            "job_id": job_id, "block_id": replacement.id, "page_index": body.page_index, **verification,
+        })
+        return {"status": "verified", "block_id": replacement.id, **verification}
+
     # --- SemanticChunker & Translation Endpoints ---
 
     @app.delete("/api/v1/jobs/{job_id}")
@@ -2222,34 +2455,27 @@ def create_app() -> FastAPI:
             shutil.rmtree(ssd_dir, ignore_errors=True)
         return {"status": "deleted", "job_id": job_id}
 
+    def _build_job_chunks(job_id: str, doc: KnowledgeDocument):
+        graphs = graphs_store.get(job_id, {})
+        return SemanticChunker().build_chunks(doc, graphs.get("rg", ReadingGraph()), graphs.get("kg", KnowledgeGraph()))
+
     @app.get("/api/v1/jobs/{job_id}/chunks")
     async def get_job_chunks(job_id: str) -> Dict[str, Any]:
-        doc = _settled_doc(job_id)
-        graphs = graphs_store.get(job_id, {})
-        rg = graphs.get("rg", ReadingGraph())
-        kg = graphs.get("kg", KnowledgeGraph())
-        chunker = SemanticChunker()
-        chunks = chunker.build_chunks(doc, rg, kg)
-        return AIKnowledgeExporter.export_chunks_manifest(chunks)
+        return AIKnowledgeExporter.export_chunks_manifest(_build_job_chunks(job_id, _settled_doc(job_id)))
 
     @app.get("/api/v1/jobs/{job_id}/dataset")
     async def get_job_dataset(job_id: str, kind: str = "instruction") -> Dict[str, Any]:
-        """Instruction/QA fine-tuning dataset built from the job's chunks (RFC 0018 §3)."""
+        """Legacy chunk-copy export (RFC 0018 §3). Reviewed SFT uses /api/v1/sft/datasets."""
         if kind not in ("instruction", "qa"):
             raise HTTPException(status_code=400, detail="kind must be 'instruction' or 'qa'")
 
-        doc = _settled_doc(job_id)
-
-        graphs = graphs_store.get(job_id, {})
-        chunks = SemanticChunker().build_chunks(
-            doc, graphs.get("rg", ReadingGraph()), graphs.get("kg", KnowledgeGraph())
-        )
+        chunks = _build_job_chunks(job_id, _settled_doc(job_id))
         items = (
             DatasetGenerator.generate_instruction_dataset(chunks)
             if kind == "instruction"
             else DatasetGenerator.generate_qa_dataset(chunks)
         )
-        return {"job_id": job_id, "kind": kind, "count": len(items), "items": items}
+        return {"job_id": job_id, "kind": kind, "mode": "legacy_chunk_copy", "count": len(items), "items": items}
 
     class RetrievalEvalRequest(BaseModel):
         retrieved_ids: List[str]
@@ -2279,6 +2505,7 @@ def create_app() -> FastAPI:
 
     # Running whole-document translations: job id → the event that stops one.
     translation_runs: Dict[str, threading.Event] = {}
+    translation_workers: set[str] = set()
 
     class TranslateRequest(BaseModel):
         source_text: str
@@ -2424,38 +2651,60 @@ def create_app() -> FastAPI:
         if job_id in translation_runs:
             raise HTTPException(status_code=409, detail="Translation is already running")
 
-        from src.assembler.translator import (
-            collect_units, is_translated, translate_document, translation_targets,
-        )
-
-        targets = await asyncio.to_thread(translation_targets)
-        if not targets:
-            raise HTTPException(status_code=503, detail="No reachable translation agent")
-        units = collect_units(doc)
-        cached = sum(1 for u in units if is_translated(u, body.target_lang))
+        from src.assembler.translator import translation_completeness, translation_targets
 
         stop = threading.Event()
         translation_runs[job_id] = stop
-        progress_store[job_id] = {
-            "step": cached,
-            "total": len(units),
-            "stage": f"Перевод: {cached}/{len(units)}",
-        }
-        task_id = await pyjobkit_bridge.submit_kae_job(
-            job_type="translate",
-            payload={"job_id": job_id, "target_lang": body.target_lang},
-            priority=50,
-            max_attempts=1,
-            timeout_s=28800,
-            tags=[f"doc:{job_id}", "translate"],
-        )
-        translation_task_ids[job_id] = task_id
+        try:
+            targets = await asyncio.to_thread(translation_targets)
+            if stop.is_set():
+                raise HTTPException(status_code=409, detail="Translation start cancelled")
+            if not targets:
+                raise HTTPException(status_code=503, detail="No reachable translation agent")
+            audit = translation_completeness(doc, body.target_lang, require_current_prompt=True)
+            total = audit["total"]
+            cached = total - audit["missing"]
+            progress_store[job_id] = {
+                "step": cached,
+                "total": total,
+                "stage": f"Перевод: {cached}/{total}",
+            }
+            task_id = await pyjobkit_bridge.submit_kae_job(
+                job_type="translate",
+                payload={"job_id": job_id, "target_lang": body.target_lang},
+                priority=50,
+                max_attempts=1,
+                timeout_s=28800,
+                tags=[f"doc:{job_id}", "translate"],
+            )
+        except (Exception, asyncio.CancelledError):
+            _clear_translation(job_id, stop)
+            raise
+        if translation_runs.get(job_id) is stop:
+            translation_task_ids[job_id] = task_id
+            if stop.is_set():
+                await _cancel_translation(job_id, stop, task_id)
         return {
-            "status": "started", "task_id": task_id, "total_units": len(units), "cached": cached,
+            "status": "started", "task_id": task_id, "total_units": total, "cached": cached,
             "total_pages": (doc.metadata or {}).get("page_count", 0),
             "agents": sorted({t.name for t in targets}),
             "agent": targets[0].host, "model": targets[0].model,
         }
+
+    def _clear_translation(job_id: str, stop: threading.Event) -> None:
+        if translation_runs.get(job_id) is stop:
+            translation_runs.pop(job_id)
+            translation_task_ids.pop(job_id, None)
+
+    async def _cancel_translation(job_id: str, stop: threading.Event, task_id: Optional[str]) -> bool:
+        stop.set()
+        if task_id is None:
+            return True  # The start request will observe stop before or after enqueue.
+        cancelled = await pyjobkit_bridge.cancel_job(task_id)
+        if task_id not in translation_workers and translation_runs.get(job_id) is stop:
+            _clear_translation(job_id, stop)
+            progress_store[job_id] = {**(progress_store.get(job_id) or {}), "stage": "stopped"}
+        return cancelled
 
     @app.post("/api/v1/jobs/{job_id}/translate/stop")
     async def translate_all_stop(job_id: str) -> Dict[str, Any]:
@@ -2464,10 +2713,8 @@ def create_app() -> FastAPI:
         stop = translation_runs.get(job_id)
         if stop is None:
             raise HTTPException(status_code=404, detail="No translation running")
-        stop.set()
         task_id = translation_task_ids.get(job_id)
-        if task_id:
-            await pyjobkit_bridge.cancel_job(task_id)
+        await _cancel_translation(job_id, stop, task_id)
         return {"status": "stopping", "task_id": task_id}
 
     @app.get("/api/v1/jobs/{job_id}/translate/audit")
@@ -2603,9 +2850,10 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/agents/config")
     async def get_agents_config() -> Dict[str, Any]:
-        from src.agents.router import _token_for_agent
+        from src.agents.router import _token_for_agent, agent_credential_bindings, agent_credential_id
 
         saved = _load_agents_config()
+        bindings = agent_credential_bindings()
         result = []
         for h in saved:
             kind = h.get("kind", "ollama")
@@ -2618,7 +2866,7 @@ def create_app() -> FastAPI:
                 "host": h["host"],
                 "kind": kind,
                 "roles": h.get("roles", []),
-                "api_key_env": h.get("api_key_env", ""),
+                "credential_id": agent_credential_id(h, bindings),
                 "models": models,
                 "active_model": active,
                 "available": available,
@@ -2633,10 +2881,24 @@ def create_app() -> FastAPI:
         active_model: str = ""
         kind: str = "ollama"
         roles: List[str] = Field(default_factory=list)
+        credential_id: Optional[str] = None
+        # Reject obsolete client input explicitly. Environment names belong to
+        # operator configuration, where they can be bound to a specific host.
         api_key_env: Optional[str] = None
+
+    def _validate_agent_credential(body: AgentCreateRequest) -> None:
+        from src.agents.router import agent_credential_bindings, agent_credential_id
+
+        if body.api_key_env is not None:
+            raise HTTPException(422, "Use a server-configured credential_id")
+        if body.credential_id and not agent_credential_id(
+            body.model_dump(), agent_credential_bindings()
+        ):
+            raise HTTPException(422, "Credential is not configured for this agent endpoint")
 
     @app.post("/api/v1/agents/config")
     async def add_agent(body: AgentCreateRequest) -> Dict[str, Any]:
+        _validate_agent_credential(body)
         agents = _load_agents_config()
         if any(a["host"] == body.host for a in agents):
             raise HTTPException(400, "Agent with this host already exists")
@@ -2647,14 +2909,15 @@ def create_app() -> FastAPI:
             "kind": body.kind,
             "roles": body.roles,
         }
-        if body.api_key_env:
-            entry["api_key_env"] = body.api_key_env
+        if body.credential_id:
+            entry["credential_id"] = body.credential_id
         agents.append(entry)
         _save_agents_config(agents)
         return {"status": "added", "name": body.name}
 
     @app.put("/api/v1/agents/config")
     async def update_agent(body: AgentCreateRequest) -> Dict[str, Any]:
+        _validate_agent_credential(body)
         agents = _load_agents_config()
         for a in agents:
             if a["host"] == body.host:
@@ -2662,11 +2925,9 @@ def create_app() -> FastAPI:
                 a["active_model"] = body.active_model
                 a["kind"] = body.kind
                 a["roles"] = body.roles
-                if body.api_key_env is not None:
-                    if body.api_key_env:
-                        a["api_key_env"] = body.api_key_env
-                    else:
-                        a.pop("api_key_env", None)
+                if body.credential_id is not None:
+                    a["credential_id"] = body.credential_id
+                    a.pop("api_key_env", None)
                 _save_agents_config(agents)
                 return {"status": "updated", "name": body.name}
         raise HTTPException(404, "Agent not found")
@@ -3065,38 +3326,28 @@ def create_app() -> FastAPI:
 
     # --- PyJobKit Executor Handlers & Queue Observability Endpoints ---
 
-    async def _pjk_handle_import_upload(
+    async def _pjk_handle_import(
         _task_id: str, payload: Dict[str, Any], ctx: Any,
     ) -> Dict[str, Any]:
-        job_id = str(payload["job_id"])
-        file_path = str(payload["file_path"])
-        ext = str(payload.get("ext") or "")
-        job = job_manager.get_job(job_id)
-        if job is None:
-            return {"status": "skipped", "reason": "job_not_found", "job_id": job_id}
-        await ctx.set_progress(0.05, message="Открытие файла...")
-        file_stream = open(file_path, "rb")
-        await _run_pipeline_background(job, file_stream, ext)
+        job = _restore_import_job(payload)
+        if job.status != JobStatus.COMPLETED:
+            try:
+                if "file_path" in payload:
+                    await ctx.set_progress(0.05, message="Открытие файла...")
+                    file_stream = open(payload["file_path"], "rb")
+                else:
+                    await ctx.set_progress(0.05, message="Загрузка из SEP...")
+                    provider = _resolve_sep_provider(payload["provider_id"])
+                    file_stream = await provider.get_file_stream(payload["file_id"])
+                await _run_pipeline_background(job, file_stream, str(payload.get("ext") or ""))
+            except Exception as exc:
+                _fail_import(job.job_id, exc)
+                raise
         await ctx.set_progress(1.0, message="done")
-        return {"status": job.status.value, "job_id": job_id}
-
-    async def _pjk_handle_import_sep(
-        _task_id: str, payload: Dict[str, Any], ctx: Any,
-    ) -> Dict[str, Any]:
-        job_id = str(payload["job_id"])
-        provider_id = str(payload["provider_id"])
-        file_id = str(payload["file_id"])
-        ext = str(payload.get("ext") or "")
-        job = job_manager.get_job(job_id)
-        if job is None:
-            return {"status": "skipped", "reason": "job_not_found", "job_id": job_id}
-        await ctx.set_progress(0.05, message="Загрузка из SEP...")
-        await _process_import_background(job, provider_id, file_id, ext)
-        await ctx.set_progress(1.0, message="done")
-        return {"status": job.status.value, "job_id": job_id}
+        return {"status": job.status.value, "job_id": job.job_id}
 
     async def _pjk_handle_translate(
-        _task_id: str, payload: Dict[str, Any], ctx: Any,
+        task_id: str, payload: Dict[str, Any], ctx: Any,
     ) -> Dict[str, Any]:
         from src.assembler.translator import (
             translate_document, translation_completeness, translation_targets,
@@ -3104,18 +3355,18 @@ def create_app() -> FastAPI:
 
         job_id = str(payload["job_id"])
         target_lang = str(payload.get("target_lang") or "Russian")
-        doc = _settled_doc(job_id)
+        if translation_task_ids.get(job_id, task_id) != task_id:
+            raise RuntimeError("Translation is already running for this document")
         stop = translation_runs.setdefault(job_id, threading.Event())
+        translation_task_ids[job_id] = task_id
+        try:
+            doc = _settled_doc(job_id)
+        except HTTPException:
+            _clear_translation(job_id, stop)
+            raise
         doc_lock = threading.Lock()
         loop = asyncio.get_running_loop()
         saved_at = [time.monotonic()]
-
-        def _publish(event: Dict[str, Any]) -> None:
-            coro = pyjobkit_bridge.publish_event(event)
-            try:
-                asyncio.run_coroutine_threadsafe(coro, loop)
-            except RuntimeError:
-                coro.close()
 
         def _save() -> None:
             with doc_lock:
@@ -3144,7 +3395,7 @@ def create_app() -> FastAPI:
                     return
                 await asyncio.sleep(1.0)
 
-        def _run_sync() -> Dict[str, Any]:
+        def _run_sync() -> tuple[Dict[str, Any], Dict[str, Any]]:
             current = translation_targets()
             if not current:
                 current = translation_targets(include_fallback=True)
@@ -3175,8 +3426,8 @@ def create_app() -> FastAPI:
                     )
             _save()
             completeness = translation_completeness(doc, target_lang)
-            finished = not stats.left and not stop.is_set()
-            if finished and completeness["missing"] > 0:
+            finished = not stop.is_set()
+            if finished and not completeness["complete"]:
                 pages_preview = ", ".join(map(str, completeness["missing_pages"][:5]))
                 stage = (
                     f"Перевод завершён не полностью: {completeness['translated']}/{completeness['total']}"
@@ -3184,20 +3435,12 @@ def create_app() -> FastAPI:
                 )
             else:
                 stage = "done" if finished else "stopped"
-            progress_store[job_id] = {
+            progress = {
                 "step": stats.processed,
                 "total": stats.total,
                 "stage": stage,
                 "completeness": completeness,
             }
-            _publish({
-                "event": "job_completed" if finished else "job_progress",
-                "job_id": job_id, "job_type": "translate",
-                "status": "COMPLETED" if finished else "STOPPED",
-                "progress": stats.processed / stats.total if stats.total else 1.0,
-                "stats": stats.as_dict(),
-                "completeness": completeness,
-            })
             audit_logger.log("TRANSLATION_REQUESTED", "api", {
                 "job_id": job_id, "target_lang": target_lang, **stats.as_dict(),
                 "coverage_pct": completeness["coverage_pct"],
@@ -3206,15 +3449,40 @@ def create_app() -> FastAPI:
                 "status": "completed" if finished else "stopped",
                 **stats.as_dict(),
                 "completeness": completeness,
-            }
+            }, progress
 
+        def release() -> None:
+            translation_workers.discard(task_id)
+            _clear_translation(job_id, stop)
+
+        def release_after_cancellation(finished: asyncio.Task) -> None:
+            release()
+            if not finished.cancelled():
+                if (error := finished.exception()) is not None:
+                    logging.getLogger(__name__).error("Stopping translation failed: %s", error)
+                else:
+                    _, progress = finished.result()
+                    progress_store[job_id] = {**progress, "stage": "stopped"}
+
+        translation_workers.add(task_id)
         cancel_watcher = asyncio.create_task(_watch_cancel())
+        worker = asyncio.create_task(asyncio.to_thread(_run_sync))
         try:
-            return await asyncio.to_thread(_run_sync)
+            result, progress = await asyncio.shield(worker)
+            release()
+            progress_store[job_id] = progress
+            return result
+        except asyncio.CancelledError:
+            stop.set()
+            # The worker thread still owns the document until it has saved the
+            # units in flight. Its completion callback releases the reservation.
+            worker.add_done_callback(release_after_cancellation)
+            raise
         except Exception as e:
             logging.getLogger(__name__).exception("Translation job failed for %s", job_id)
-            _save()
+            release()
             progress_store[job_id] = {"step": 0, "total": 1, "stage": "error", "error": str(e)}
+            _save()
             raise
         finally:
             cancel_watcher.cancel()
@@ -3222,8 +3490,6 @@ def create_app() -> FastAPI:
                 await cancel_watcher
             except BaseException:
                 pass
-            translation_runs.pop(job_id, None)
-            translation_task_ids.pop(job_id, None)
 
     async def _pjk_handle_reconstruct_diagrams(
         _task_id: str, payload: Dict[str, Any], ctx: Any,
@@ -3233,6 +3499,8 @@ def create_app() -> FastAPI:
             str(payload.get("target_lang") or "Russian"),
             bool(payload.get("force", False)),
             ctx=ctx,
+            page_indices=payload.get("page_indices"),
+            preserve_geometry=bool(payload.get("preserve_geometry")),
         )
 
     async def _pjk_handle_assemble(
@@ -3244,11 +3512,32 @@ def create_app() -> FastAPI:
             ctx=ctx,
         )
 
-    pyjobkit_bridge.register_handler("import_upload", _pjk_handle_import_upload)
-    pyjobkit_bridge.register_handler("import_sep", _pjk_handle_import_sep)
+    pyjobkit_bridge.register_handler("import_upload", _pjk_handle_import)
+    pyjobkit_bridge.register_handler("import_sep", _pjk_handle_import)
     pyjobkit_bridge.register_handler("translate", _pjk_handle_translate)
     pyjobkit_bridge.register_handler("reconstruct_diagrams", _pjk_handle_reconstruct_diagrams)
     pyjobkit_bridge.register_handler("assemble", _pjk_handle_assemble)
+    def learning_imported():
+        books = []
+        for job_id, doc in docs_store.items():
+            if doc.source_type != "pdf":
+                continue
+            job = job_manager.get_job(job_id)
+            status = job.status if job else None
+            state = {JobStatus.COMPLETED: "ready", JobStatus.FAILED: "unavailable",
+                     JobStatus.CANCELLED: "unavailable"}.get(status, "processing")
+            books.append({"book_id": job_id, "title": doc.title or "Untitled",
+                          "sha256": getattr(doc.provenance_info, "source_sha256", None), "state": state})
+        return books
+
+    mcp_token = os.environ.get("KAE_LEARNING_MCP_TOKEN")
+    router, learning_mcp = sft_router(pyjobkit_bridge, _settled_doc, _build_job_chunks, _open_source_pdf,
+                                      learning_imported, enable_mcp=bool(mcp_token))
+    app.include_router(router)
+    if learning_mcp is not None:
+        from src.api.learning_mcp import PrivateLearningTransport
+
+        app.mount("/mcp", PrivateLearningTransport(learning_mcp.streamable_http_app(), mcp_token))
 
     @app.get("/api/v1/pyjobkit/status")
     async def get_pyjobkit_status() -> Dict[str, Any]:
@@ -3266,11 +3555,18 @@ def create_app() -> FastAPI:
     @app.post("/api/v1/pyjobkit/jobs/{task_id}/cancel")
     async def cancel_pyjobkit_job(task_id: str) -> Dict[str, Any]:
         """Cancel a queued or running PyJobKit task."""
-        ok = await pyjobkit_bridge.cancel_job(task_id)
+        try:
+            task_id = str(UUID(task_id))
+        except ValueError:
+            raise HTTPException(status_code=404, detail="PyJobKit task not found") from None
         for doc_id, tid in list(translation_task_ids.items()):
             if tid == task_id and doc_id in translation_runs:
-                translation_runs[doc_id].set()
-        return {"status": "cancel_requested" if ok else "not_found", "task_id": task_id}
+                await _cancel_translation(doc_id, translation_runs[doc_id], task_id)
+                break
+        else:
+            if not await pyjobkit_bridge.cancel_job(task_id):
+                raise HTTPException(status_code=404, detail="PyJobKit task not found")
+        return {"status": "cancel_requested", "task_id": task_id}
 
     # --- PyJobKit Reactive SSE and WebSocket Endpoints ---
 

@@ -53,6 +53,8 @@ def find_vision_host(hosts: Optional[List[str]] = None) -> Optional[str]:
 
 
 def _token_for_host(host: str) -> Optional[str]:
+    from src.agents.router import _token_for_agent
+
     agents_path = os.path.join(
         os.environ.get("KAE_SSD_PATH", "/data/kae"), "agents.json"
     )
@@ -61,11 +63,9 @@ def _token_for_host(host: str) -> Optional[str]:
             with open(agents_path) as f:
                 for a in json.load(f):
                     if a.get("host", "").rstrip("/") == host.rstrip("/"):
-                        if a.get("token"):
-                            return a.get("token")
-                        env_name = str(a.get("api_key_env") or "").strip()
-                        if env_name:
-                            return os.environ.get(env_name) or None
+                        token = _token_for_agent(a)
+                        if token:
+                            return token
         except Exception:
             pass
     return None

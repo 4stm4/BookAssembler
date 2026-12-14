@@ -90,47 +90,37 @@ class OCRAnalyzer(BaseAnalyzer):
             agents = [first] if first[0] else []
         else:
             agents = pick_all("ocr") or pick_all("vision")
+        pdf_path = _resolve_source_path(doc) if agents else None
+        texts: Dict[int, Any] = {}
         if not agents:
-            # Nothing to fall back on: without a text layer there is no text.
-            log.info("OCRAnalyzer: %d page(s) need OCR but no ocr/vision agent — "
-                     "leaving them flagged", len(targets))
-            return
-
-        pdf_path = _resolve_source_path(doc)
-        if not pdf_path:
+            log.info("OCRAnalyzer: no ocr/vision agent for %d page(s)", len(targets))
+        elif not pdf_path:
             log.info("OCRAnalyzer: cannot resolve source PDF — skipping")
-            return
-
-        host, model, kind = agents[0]
-        self._ocr_agents = agents
-        try:
-            texts = self._fetch(targets, pdf_path, host, kind, model)
-        finally:
-            self._ocr_agents = None
+        else:
+            host, model, kind = agents[0]
+            self._ocr_agents = agents
+            try:
+                texts = self._fetch(targets, pdf_path, host, kind, model)
+            finally:
+                self._ocr_agents = None
 
         # Applied in page order, never in completion order (RFC 0009 §5.2).
         recovered = 0
-        missing_pages: List[int] = []
+        attempted_pages = {pg + 1 for node, _ in targets if (pg := page_of(node)) is not None}
+        md = dict(getattr(doc, "metadata", None) or {})
+        missing_pages = set(md.get("ocr_missing_pages") or []) - attempted_pages
         for node, parent in targets:
-            entry = texts.get(id(node))
-            pg_idx = page_of(node)
-            if not entry:
-                if pg_idx is not None:
-                    missing_pages.append(pg_idx + 1)
-                continue
+            entry = texts.get(id(node), "")
             if isinstance(entry, tuple):
                 text, img_size = entry
             else:
                 text, img_size = entry, None
-            if not text or not text.strip():
-                if pg_idx is not None:
-                    missing_pages.append(pg_idx + 1)
-                continue
-            self._replace(node, parent, text, doc.source_uri or "", image_size=img_size)
-            recovered += 1
-        md = dict(getattr(doc, "metadata", None) or {})
+            if text and self._replace(node, parent, text, doc.source_uri or "", image_size=img_size):
+                recovered += 1
+            elif (pg_idx := page_of(node)) is not None:
+                missing_pages.add(pg_idx + 1)
         if missing_pages:
-            md["ocr_missing_pages"] = sorted(set(missing_pages))
+            md["ocr_missing_pages"] = sorted(missing_pages)
             log.warning(
                 "OCRAnalyzer: %d page(s) left unrecovered after rescue pass: %s",
                 len(md["ocr_missing_pages"]),
@@ -245,7 +235,7 @@ class OCRAnalyzer(BaseAnalyzer):
     def _replace(
         self, node: Any, parent: ContainerUnit, text: str, source_uri: str,
         image_size: Optional[Tuple[int, int]] = None,
-    ) -> None:
+    ) -> bool:
         """Tombstone the placeholder and insert the recovered lines in its place."""
         page = page_of(node)
 
@@ -256,7 +246,7 @@ class OCRAnalyzer(BaseAnalyzer):
 
         lines = _parse_ocr(text, page_box, image_size=image_size)
         if not lines:
-            return
+            return False
 
         try:
             at = parent.children.index(node)
@@ -331,3 +321,4 @@ class OCRAnalyzer(BaseAnalyzer):
             node.metadata = {}
         node.metadata["tombstone_reason"] = "replaced_by_ocr"
         node.metadata.pop("needs_ocr", None)
+        return True

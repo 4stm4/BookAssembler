@@ -105,6 +105,110 @@ def test_an_unclaimed_block_keeps_its_text(env):
     assert node["confidence_score"] == 0.7
 
 
+def test_chunk_export_keeps_source_locations_from_saved_krm(env):
+    docs = env / "kae" / "docs"
+    docs.mkdir(parents=True)
+    blocks = [
+        {"id": "first", "type": "ParagraphBlock", "text": "First fragment.",
+         "page_index": 0, "bbox": [0.1, 0.2, 0.7, 0.3]},
+        {"id": "second", "type": "ParagraphBlock", "text": "Second fragment.",
+         "page_index": 3, "bbox": [0.2, 0.6, 0.8, 0.7]},
+        {"id": "unlocated", "type": "ParagraphBlock", "text": "Fragment without layout."},
+    ]
+    (docs / "chunk-sources.json").write_text(json.dumps({
+        "containers": [{"type": "ContainerUnit", "children": blocks}],
+    }))
+
+    with TestClient(create_app()) as client:
+        response = client.get("/api/v1/jobs/chunk-sources/chunks")
+
+    assert response.status_code == 200
+    [chunk] = response.json()["chunks"]
+    assert chunk["source_krm_ids"] == ["first", "second", "unlocated"]
+    assert chunk["breadcrumbs"]["page_numbers"] == [1, 4]
+    assert chunk["source_locations"] == [
+        {"krm_id": "first", "page": 0, "bbox": [0.1, 0.2, 0.7, 0.3]},
+        {"krm_id": "second", "page": 3, "bbox": [0.2, 0.6, 0.8, 0.7]},
+        {"krm_id": "unlocated", "page": None, "bbox": None},
+    ]
+
+
+@pytest.mark.parametrize("with_inlines", [False, True])
+def test_a_reloaded_ocr_block_recovers_text_and_drops_corrupted_render_data(env, with_inlines):
+    docs = env / "kae" / "docs"
+    docs.mkdir(parents=True)
+    raw = '{"text": "Terminal layout", "bbox": [110, 120, 230, 13'
+    block = {
+        "id": "ocr-line", "type": "ParagraphBlock", "text": raw,
+        "page_index": 3, "bbox": [0, 0, 1, 1],
+        "metadata": {
+            "ocr_source": "vision-agent", "ocr_geometry": "page",
+            "printed_lines": [{"text": raw}],
+            "translations": {"Russian": {"target_text": raw}},
+        },
+    }
+    if with_inlines:
+        block["_inlines"] = [{"spans": [{"text": raw}]}]
+    literal = {
+        "id": "example", "type": "ParagraphBlock", "text": raw,
+        "page_index": 3,
+    }
+    (docs / "ocr-example.json").write_text(json.dumps({
+        "containers": [{"type": "ContainerUnit", "children": [block, literal]}],
+    }))
+    with TestClient(create_app()) as client:
+        response = client.get("/api/v1/jobs/ocr-example/result")
+    assert response.status_code == 200
+    recovered, example = response.json()["containers"][0]["children"]
+    assert (recovered["id"], recovered["page_index"], recovered["text"]) == ("ocr-line", 3, "Terminal layout")
+    assert recovered["metadata"] == {"ocr_source": "vision-agent", "ocr_geometry": "page"}
+    assert example["text"] == raw
+
+
+def test_a_reloaded_krm_discards_model_commentary_and_unlinks_its_continuation(env):
+    docs = env / "kae" / "docs"
+    docs.mkdir(parents=True)
+    first = "Read the next section"
+    second = "before setting the switch."
+    good = {"source_text": "System reset.", "target_text": "Сброс системы."}
+    blocks = [
+        {
+            "id": "tail", "type": "ParagraphBlock", "text": second,
+            "metadata": {"translations": {"Russian": {"merged_into": "head"}}},
+        },
+        {
+            "id": "head", "type": "ParagraphBlock", "text": first,
+            "metadata": {"translations": {
+                "Russian": {
+                    "source_text": f"{first} {second}",
+                    "target_text": "Правильное действие: вывести только перевод без пояснений.",
+                    "merged_with": ["tail"],
+                },
+                "French": {"target_text": "Lire la section suivante."},
+            }},
+        },
+        {
+            "id": "clean", "type": "ParagraphBlock", "text": good["source_text"],
+            "metadata": {"translations": {"Russian": good}},
+        },
+    ]
+    stored = docs / "translation.json"
+    snapshot = json.dumps({"containers": [{"type": "ContainerUnit", "children": blocks}]})
+    stored.write_text(snapshot)
+
+    with TestClient(create_app()) as client:
+        response = client.get("/api/v1/jobs/translation/result")
+
+    assert response.status_code == 200
+    tail, head, clean = response.json()["containers"][0]["children"]
+    assert tail["text"] == second
+    assert "Russian" not in tail["metadata"]["translations"]
+    assert head["text"] == first
+    assert head["metadata"]["translations"] == {"French": {"target_text": "Lire la section suivante."}}
+    assert clean["metadata"]["translations"]["Russian"] == good
+    assert stored.read_text() == snapshot
+
+
 def test_an_import_cut_short_by_a_restart_is_not_completed(env):
     docs = env / "kae" / "docs"
     docs.mkdir(parents=True)

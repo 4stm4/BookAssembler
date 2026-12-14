@@ -13,6 +13,18 @@ import {
 
 const API_BASE = '/api/v1';
 
+export interface DiagramPinout {
+  width: number;
+  height: number;
+  body: [number, number, number, number];
+  chip: string;
+  pins: Array<{
+    side: 'left' | 'right'; x: number; y: number; number: string; name: string;
+    direction: 'in' | 'out' | 'inout' | 'unknown'; active_low: boolean;
+  }>;
+  groups: Array<{ side: 'left' | 'right'; x?: number; y0: number; y1: number; label: string }>;
+}
+
 export class KAEApiClient {
   /**
    * Upload a document file or raw text payload to start processing.
@@ -256,9 +268,10 @@ export class KAEApiClient {
       title: string;
       diagram_type: string;
       summary: string;
-      nodes: Array<{ id: string; label: string; kind: string; gate?: string | null }>;
+      nodes: Array<{ id: string; label: string; kind: string; gate?: string | null; members?: string[] }>;
       edges: Array<{ from: string; to: string; label?: string }>;
       signals: Array<{ name: string; direction: string; description: string }>;
+      pinout?: DiagramPinout;
     };
     mermaid: string;
     tikz: string;
@@ -319,17 +332,17 @@ export class KAEApiClient {
     return res.json();
   }
 
-  async getAgentConfig(): Promise<{ agents: Array<{ name: string; host: string; kind?: string; roles?: string[]; api_key_env?: string; models: string[]; active_model: string; available: boolean; runner?: string; runner_url?: string; queue_depth?: number }> }> {
+  async getAgentConfig(): Promise<{ agents: Array<{ name: string; host: string; kind?: string; roles?: string[]; credential_id?: string; models: string[]; active_model: string; available: boolean; runner?: string; runner_url?: string; queue_depth?: number }> }> {
     const res = await fetch(`${API_BASE}/agents/config`);
     if (!res.ok) throw new Error(`Failed to get agent config: ${res.statusText}`);
     return res.json();
   }
 
-  async addAgent(name: string, host: string, kind = 'ollama', api_key_env = ''): Promise<{ status: string }> {
+  async addAgent(name: string, host: string, kind = 'ollama', credential_id = ''): Promise<{ status: string }> {
     const res = await fetch(`${API_BASE}/agents/config`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, host, kind, ...(api_key_env ? { api_key_env } : {}) }),
+      body: JSON.stringify({ name, host, kind, ...(credential_id ? { credential_id } : {}) }),
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: res.statusText }));
@@ -338,11 +351,11 @@ export class KAEApiClient {
     return res.json();
   }
 
-  async updateAgent(name: string, host: string, active_model: string, roles?: string[], kind?: string, api_key_env?: string): Promise<{ status: string }> {
+  async updateAgent(name: string, host: string, active_model: string, roles?: string[], kind?: string, credential_id?: string): Promise<{ status: string }> {
     const res = await fetch(`${API_BASE}/agents/config`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, host, active_model, roles, kind, ...(api_key_env !== undefined ? { api_key_env } : {}) }),
+      body: JSON.stringify({ name, host, active_model, roles, kind, ...(credential_id !== undefined ? { credential_id } : {}) }),
     });
     if (!res.ok) throw new Error(`Failed to update agent: ${res.statusText}`);
     return res.json();

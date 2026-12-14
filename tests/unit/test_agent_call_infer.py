@@ -26,6 +26,19 @@ class _Resp(io.BytesIO):
         return False
 
 
+def test_ollama_gemma_vision_gets_an_image_and_a_non_thinking_request(monkeypatch):
+    def generate(req, timeout=None):
+        assert req.full_url.endswith("/api/generate")
+        body = json.loads(req.data)
+        assert body["think"] is False
+        assert body["images"] == ["cG5n"]
+        return _Resp(b'{"response":"diagram labels"}')
+
+    monkeypatch.setattr(router.urllib.request, "urlopen", generate)
+    assert router.call_infer("http://ollama", "vision", b"png", kind="ollama",
+                             model="gemma4:26b-mlx", prompt="Read labels") == "diagram labels"
+
+
 @pytest.fixture(autouse=True)
 def _no_sleep(monkeypatch):
     monkeypatch.setattr(router.time, "sleep", lambda s: None)
