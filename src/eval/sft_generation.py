@@ -5,6 +5,7 @@ import re
 from dataclasses import asdict
 from difflib import SequenceMatcher
 
+from src.eval.learning_contract import structured_input
 from src.eval.sft_material import contains_quote, digest, words
 from src.eval.sft_models import (
     Approval, Check, DatasetConfig, Example, Generation, LearningUnit, LessonPlan, Material,
@@ -115,6 +116,8 @@ def formal_example(version: str, config: DatasetConfig, plan: CasePlan, sources:
         verification={"facts": [asdict(fact) for fact in facts], "query": asdict(query), "shape": list(plan.shape)},
         terms={"proposition": "пропозиция", "negation": "отрицание"} if config.language == "ru" else {},
     )
+    if plan.family == "device":
+        example.semantic_input = structured_input(example.verification).model_dump(mode="json")
     example.validation_results = validate(example, "", [], config.language)
     finalize_candidate(example)
     if example.review_status == "candidate":

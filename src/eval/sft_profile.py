@@ -1,9 +1,11 @@
 """Controlled tasks for the distinction between refutation and missing evidence."""
 
+from collections import Counter
 from dataclasses import dataclass
 from itertools import product
 from random import Random
 
+from src.eval.sft_material import words
 from src.eval.sft_models import Split, TaskType
 
 
@@ -141,3 +143,32 @@ def render_case(family: str, facts: list[Fact], query: Fact, language: str) -> s
     return (f"{heading}\n{lines}\n\nClaim: {sentence(query)}.\n"
             "Reply with one label: confirmed if the facts establish the claim, refuted if they establish "
             "its negation, or unknown if they establish neither.")
+
+
+
+def shortcut_markers(rows: list[tuple[Split, str, str]]) -> list[str]:
+    leaks = []
+    for split in FAMILIES:
+        part = [(condition, label) for assigned, condition, label in rows if assigned == split]
+        labels = Counter(label for _, label in part)
+        if len(labels) < 2 or min(labels.values()) < 2:
+            continue
+        occurrences: dict[str, Counter] = {}
+        for condition, label in part:
+            for token in set(words(condition)):
+                occurrences.setdefault(token, Counter())[label] += 1
+        for token, counts in occurrences.items():
+            if len(counts) == 1 and counts == Counter({next(iter(counts)): labels[next(iter(counts))]}):
+                leaks.append(f"{split}:{token}")
+    return sorted(leaks)
+
+
+def plan_without_shortcuts(sizes: dict[str, int], seed: int, task_types: list[TaskType], language: str):
+    """Freeze a deterministic plan only after auditing the actual conditions."""
+    for candidate_seed in range(seed, seed+32):
+        plan = [(case, *case_facts(case)) for case in plan_cases(sizes, candidate_seed, task_types)]
+        rows = [(case.split, render_case(case.family, facts, claim, language), case.goal)
+                for case, facts, claim in plan]
+        if not shortcut_markers(rows):
+            return candidate_seed, plan
+    raise ValueError("No controlled plan passed the label-marker test within the planning budget")

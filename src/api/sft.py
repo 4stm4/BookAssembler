@@ -9,14 +9,15 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
 from src.agents.router import configured_ollama_models
+from src.eval.learning_contract import describe_contract, extraction_flags
 from src.eval.retrieval import DatasetGenerator
-from src.eval.sft_export import publish
-from src.eval.sft_material import list_corpus, section_options
+from src.eval.sft_export import publish, publish_semantic
+from src.eval.sft_material import digest, list_corpus, section_options
 from src.eval.sft_models import DatasetConfig, ReviewRequest, Split
 from src.eval.sft_runs import JOB_KIND, RunConflict, RunStore, build_run, review_example, run_dataset, summarize
 
 
-def sft_router(bridge, get_document, get_chunks, open_pdf) -> APIRouter:
+def sft_router(bridge, get_document, get_chunks, open_pdf, list_imported, *, enable_mcp=False):
     router = APIRouter(prefix="/api/v1/sft", tags=["SFT"])
     store = RunStore(Path(os.environ.get("KAE_DATA_DIR", ".kae")) / "sft")
     queue_lock = asyncio.Lock()
@@ -35,6 +36,10 @@ def sft_router(bridge, get_document, get_chunks, open_pdf) -> APIRouter:
     async def enqueue(run_id, *, resume=False):
         async with queue_lock:
             state = require_run(run_id)
+            if state["status"] == "pausing":
+                task = await bridge.get_job_info(state["task_id"]) if state["task_id"] else None
+                if task and str(task.get("status", "")).lower() not in {"cancelled", "failed", "succeeded", "completed", "dead"}:
+                    raise HTTPException(409, "Waiting for the current model request to reach its checkpoint")
             if state["status"] == "completed" or (not resume and state["status"] != "prepared"):
                 return summarize(state)
             if state["status"] in {"queued", "running"} and state["task_id"]:
@@ -46,6 +51,7 @@ def sft_router(bridge, get_document, get_chunks, open_pdf) -> APIRouter:
                 attempt = saved["attempt"]
                 saved["status"], saved["task_id"], saved["error"] = "queued", None, None
                 saved["stage"] = "В очереди"
+                saved.pop("inflight", None)
             try:
                 task_id = await bridge.submit_kae_job(
                     JOB_KIND, {"dataset_id": run_id, "attempt": attempt}, priority=120,
@@ -82,8 +88,15 @@ def sft_router(bridge, get_document, get_chunks, open_pdf) -> APIRouter:
     async def datasets():
         return {"datasets": await asyncio.to_thread(store.list)}
 
-    @router.post("/datasets", status_code=202)
-    async def create_dataset(config: DatasetConfig):
+    async def prepare(config: DatasetConfig, request_id: str | None = None, *, semantic=False):
+        fingerprint = digest(config.model_dump(mode="json"))
+        if request_id is not None:
+            try:
+                existing = await asyncio.to_thread(store.find_request, request_id, fingerprint)
+            except RunConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
+            if existing and store.path(existing).is_file():
+                return (await enqueue(existing)) | {"reused": True}
         if config.model not in configured_ollama_models():
             raise HTTPException(422, "Choose a configured Ollama model")
         sources, materials = [], {}
@@ -104,9 +117,26 @@ def sft_router(bridge, get_document, get_chunks, open_pdf) -> APIRouter:
             sources.append(description)
             for material in selected:
                 materials.setdefault(material.material_id, material)
-        state = build_run(config, sources, list(materials.values()), os.environ.get("KAE_BUILD_REVISION", "unlabelled"))
-        _, created = store.create(state)
+        try:
+            state = await asyncio.to_thread(build_run, config, sources, list(materials.values()),
+                                            os.environ.get("KAE_BUILD_REVISION", "unlabelled"))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if semantic and not state["formal_evidence"]:
+            raise HTTPException(422, "Selected material lacks verified facts about truth conditions and negation")
+        try:
+            if request_id is not None:
+                bound = await asyncio.to_thread(store.bind_request, request_id, fingerprint, state["id"])
+                if bound != state["id"]:
+                    return (await enqueue(bound)) | {"reused": True}
+            _, created = store.create(state)
+        except RunConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
         return (await enqueue(state["id"])) | {"reused": not created}
+
+    @router.post("/datasets", status_code=202)
+    async def create_dataset(config: DatasetConfig):
+        return await prepare(config)
 
     @router.get("/datasets/{run_id}")
     async def dataset(run_id: str):
@@ -132,7 +162,10 @@ def sft_router(bridge, get_document, get_chunks, open_pdf) -> APIRouter:
             require_run(run_id)
             with store.edit(run_id) as state:
                 task_id = None
-                if state["status"] in {"running", "queued"}:
+                if state["status"] == "running" and state.get("inflight"):
+                    state["status"] = "pausing"
+                    state["stage"] = "Остановка после сохранения текущего ответа модели"
+                elif state["status"] in {"running", "queued"}:
                     state["status"] = "cancelled"
                     state["stage"] = "Остановлено с сохранением результата"
                     task_id = state["task_id"]
@@ -175,4 +208,43 @@ def sft_router(bridge, get_document, get_chunks, open_pdf) -> APIRouter:
             raise HTTPException(404, "Export file is unavailable")
         return FileResponse(artifact, media_type="application/zip", filename=f"{run_id}-{version}-{scope}.zip")
 
-    return router
+    @router.get("/contract")
+    async def contract():
+        return describe_contract()
+
+    @router.get("/datasets/{run_id}/extraction")
+    async def extraction(run_id: str):
+        return await asyncio.to_thread(extraction_flags, require_run(run_id))
+
+    @router.post("/datasets/{run_id}/semantic-exports", status_code=201)
+    async def semantic_publish(run_id: str):
+        require_run(run_id)
+        try:
+            return await asyncio.to_thread(publish_semantic, store, run_id)
+        except RunConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    def semantic_artifact(run_id: str, version: str, *, messages=False):
+        state = require_run(run_id)
+        if not re.fullmatch(r"learn-[0-9a-f]{24}", version):
+            raise HTTPException(404, "Unknown semantic version")
+        info = next((item for item in state.get("semantic_exports", []) if item["dataset_version"] == version), None)
+        name = "messages-train.zip" if messages else "semantic-train.zip"
+        artifact = store.path(run_id).parent / version / name
+        if not info or not artifact.is_file():
+            raise HTTPException(404, "Semantic export is unavailable")
+        return info, artifact
+
+    @router.get("/datasets/{run_id}/semantic-exports/{version}")
+    async def semantic_download(run_id: str, version: str):
+        _, artifact = semantic_artifact(run_id, version)
+        return FileResponse(artifact, media_type="application/zip", filename=f"{run_id}-{version}-train.zip")
+
+    server = None
+    if enable_mcp:
+        from src.api.learning_mcp import build_learning_mcp
+
+        server = build_learning_mcp(store=store, corpus=corpus, imported=list_imported, sections=source_sections,
+                                    prepare=prepare, status=dataset, cancel=cancel, resume=resume,
+                                    extraction=extraction, publish=semantic_publish, artifact=semantic_artifact)
+    return router, server

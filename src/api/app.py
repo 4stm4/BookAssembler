@@ -18,7 +18,7 @@ Guarantees:
 """
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import io
 import json
 import logging
@@ -238,7 +238,10 @@ def create_app() -> FastAPI:
         await _restore_pending_jobs()
         pyjobkit_bridge.start_worker()
         try:
-            yield
+            async with AsyncExitStack() as stack:
+                if learning_mcp is not None:
+                    await stack.enter_async_context(learning_mcp.session_manager.run())
+                yield
         finally:
             await pyjobkit_bridge.stop_worker()
 
@@ -3514,7 +3517,27 @@ def create_app() -> FastAPI:
     pyjobkit_bridge.register_handler("translate", _pjk_handle_translate)
     pyjobkit_bridge.register_handler("reconstruct_diagrams", _pjk_handle_reconstruct_diagrams)
     pyjobkit_bridge.register_handler("assemble", _pjk_handle_assemble)
-    app.include_router(sft_router(pyjobkit_bridge, _settled_doc, _build_job_chunks, _open_source_pdf))
+    def learning_imported():
+        books = []
+        for job_id, doc in docs_store.items():
+            if doc.source_type != "pdf":
+                continue
+            job = job_manager.get_job(job_id)
+            status = job.status if job else None
+            state = {JobStatus.COMPLETED: "ready", JobStatus.FAILED: "unavailable",
+                     JobStatus.CANCELLED: "unavailable"}.get(status, "processing")
+            books.append({"book_id": job_id, "title": doc.title or "Untitled",
+                          "sha256": getattr(doc.provenance_info, "source_sha256", None), "state": state})
+        return books
+
+    mcp_token = os.environ.get("KAE_LEARNING_MCP_TOKEN")
+    router, learning_mcp = sft_router(pyjobkit_bridge, _settled_doc, _build_job_chunks, _open_source_pdf,
+                                      learning_imported, enable_mcp=bool(mcp_token))
+    app.include_router(router)
+    if learning_mcp is not None:
+        from src.api.learning_mcp import PrivateLearningTransport
+
+        app.mount("/mcp", PrivateLearningTransport(learning_mcp.streamable_http_app(), mcp_token))
 
     @app.get("/api/v1/pyjobkit/status")
     async def get_pyjobkit_status() -> Dict[str, Any]:

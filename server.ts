@@ -64,6 +64,17 @@ function login(req: IncomingMessage): 'basic' | 'cookie' | null {
   return null;
 }
 
+// The MCP route has its own scoped bearer credential, enforced at the backend.
+if (process.env.KAE_LEARNING_MCP_TOKEN) {
+  app.use(createProxyMiddleware({
+    target: 'http://127.0.0.1:8000',
+    changeOrigin: true,
+    pathFilter: pathname => pathname === '/mcp/learning',
+    timeout: API_TIMEOUT_MS,
+    proxyTimeout: API_TIMEOUT_MS,
+  }) as any);
+}
+
 if (AUTH_PASSWORD) {
   app.use((req, res, next) => {
     const how = login(req);

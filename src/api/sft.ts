@@ -26,6 +26,7 @@ export interface DatasetConfig {
 export interface Dataset {
   id: string;
   created_at: string;
+  task_id: string | null;
   status: string;
   stage: string;
   config: DatasetConfig;
@@ -38,6 +39,7 @@ export interface Dataset {
   failed_units: number;
   duplicate_count: number;
   exports: { id: string }[];
+  semantic_exports: { dataset_version: string; sha256: string }[];
 }
 
 export interface Example {
@@ -86,6 +88,8 @@ export const sftApi = {
   start: (config: DatasetConfig) => request<Dataset>('/datasets', config),
   control: (id: string, action: 'cancel' | 'resume') => request<Dataset>(`/datasets/${id}/${action}`, {}),
   review: (id: string, example: string, body: Review) => request<Example>(`/datasets/${id}/examples/${example}/review`, body),
+  publishSemantic: (id: string) => request<{ dataset_version: string }>(`/datasets/${id}/semantic-exports`, {}),
+  semanticDownload: (id: string, version: string) => `${root}/datasets/${id}/semantic-exports/${version}`,
   publish: (id: string) => request<{ id: string }>(`/datasets/${id}/exports`, {}),
   download: (id: string, version: string, scope: 'evaluator' | 'train-only') =>
     `${root}/datasets/${id}/exports/${version}?scope=${scope}`,

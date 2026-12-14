@@ -72,7 +72,7 @@ export function TrainingDatasets({ documentId }: { documentId: string | null }) 
   const [selected, setSelected] = useState<string>();
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const active = run?.status === 'queued' || run?.status === 'running';
+  const active = run?.status === 'queued' || run?.status === 'running' || run?.status === 'pausing';
   const change = (patch: Partial<DatasetConfig>) => setConfig(prev => ({ ...prev, ...patch }));
   const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -169,15 +169,25 @@ export function TrainingDatasets({ documentId }: { documentId: string | null }) 
           </select>
           {run && <>
             <p role="status" className="text-sm">{statuses[run.status] ?? run.status} · {run.stage} · {run.done}/{run.total} единиц</p>
+            {run.task_id && <p className="break-all font-mono text-xs text-slate-400">Задача {run.task_id}</p>}
+            {run.config.profile && <p className="text-xs text-slate-400">Семантический контракт fact-claim/1</p>}
             <progress className="w-full accent-indigo-500" value={run.done} max={run.total || 1} />
             <div className="grid grid-cols-3 gap-2 text-xs">{splits.map(s => <div key={s} className="rounded-lg bg-slate-950 p-2">{s} <strong className="float-right">{run.accepted_by_split[s] ?? 0}</strong></div>)}</div>
             <p className="text-xs text-slate-400">Кандидаты {run.counts.candidate ?? 0} · На проверке {run.counts.needs_review ?? 0} · Отклонены {run.counts.rejected ?? 0} · Дубликаты {run.duplicate_count}</p>
             {[run.error, ...run.warnings, ...Object.values(errors)].filter(Boolean).map((warning, i) => <p key={i} className="text-xs text-amber-300">{warning}</p>)}
             <div className="flex flex-wrap gap-2">
-              {active ? <button className={button} disabled={busy} onClick={() => void act(async () => { await sftApi.control(run.id, 'cancel'); await inspect(run.id); })}><Square className="size-4" />Остановить</button> :
+              {active ? <button className={button} disabled={busy || run.status === 'pausing'} onClick={() => void act(async () => { await sftApi.control(run.id, 'cancel'); await inspect(run.id); })}><Square className="size-4" />Остановить</button> :
                 run.status !== 'completed' && <button className={button} disabled={busy} onClick={() => void act(async () => { await sftApi.control(run.id, 'resume'); await inspect(run.id); })}><Play className="size-4" />Продолжить</button>}
               <button className={button} disabled={busy || active || !run.counts.accepted} onClick={() => void act(async () => { await sftApi.publish(run.id); await inspect(run.id); })}><Download className="size-4" />Сформировать пакет</button>
             </div>
+            {run.config.profile && <button className={button} disabled={busy || active || !run.accepted_by_split.train}
+              onClick={() => void act(async () => { await sftApi.publishSemantic(run.id); await inspect(run.id); })}>
+              <Download className="size-4" />Опубликовать семантический train
+            </button>}
+            {run.semantic_exports?.map(version => <div key={version.dataset_version} className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-slate-400">{version.dataset_version}</span>
+              <a className={button} href={sftApi.semanticDownload(run.id, version.dataset_version)}>Семантический Train ZIP</a>
+            </div>)}
             {run.exports.map(version => <div key={version.id} className="flex flex-wrap items-center gap-2 text-xs">
               <span className="text-slate-400">{version.id.slice(0, 12)}</span>
               <a className={button} href={sftApi.download(run.id, version.id, 'train-only')}>Train ZIP</a>

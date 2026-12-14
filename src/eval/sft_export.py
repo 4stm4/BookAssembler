@@ -8,8 +8,9 @@ from tempfile import NamedTemporaryFile
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from src.eval.sft_generation import duplicates, validate
-from src.eval.sft_material import canonical_bytes, digest, words
+from src.eval.sft_material import canonical_bytes, digest
 from src.eval.sft_models import Example
+from src.eval.sft_profile import shortcut_markers
 from src.eval.sft_runs import SPLITS, RunConflict, RunStore
 
 
@@ -23,23 +24,6 @@ def _hash(data: bytes) -> str:
 
 def _messages(example: Example) -> dict:
     return {"messages": [{"role": "user", "content": example.input}, {"role": "assistant", "content": example.target}]}
-
-
-def _marker_leaks(examples: list[Example]) -> list[str]:
-    leaks = []
-    for split in SPLITS:
-        formal = [e for e in examples if e.verification and e.split == split]
-        labels = Counter(e.target for e in formal)
-        if len(labels) < 2 or min(labels.values()) < 2:
-            continue
-        occurrences: dict[str, Counter] = {}
-        for e in formal:
-            for token in set(words(e.input)):
-                occurrences.setdefault(token, Counter())[e.target] += 1
-        for token, counts in occurrences.items():
-            if len(counts) == 1 and counts == Counter({next(iter(counts)): labels[next(iter(counts))]}):
-                leaks.append(f"{split}:{token}")
-    return leaks
 
 
 def _quality(state: dict, examples: list[Example]) -> tuple[dict, dict[str, list[Example]]]:
@@ -58,7 +42,7 @@ def _quality(state: dict, examples: list[Example]) -> tuple[dict, dict[str, list
     cross = sorted(set().union(*(groups[a] & groups[b] for a, b in combinations(SPLITS, 2))))
     intersections = [(a.example_id, b.example_id) for a, b in combinations(accepted, 2)
                      if a.split != b.split and duplicates(a, b)]
-    markers = _marker_leaks(accepted)
+    markers = shortcut_markers([(e.split, e.input, e.target) for e in accepted if e.verification])
     if cross or intersections or markers:
         raise RunConflict(f"Split leakage: {len(cross)} groups, {len(intersections)} close pairs, {len(markers)} label markers")
     split_stats = {}
@@ -111,7 +95,7 @@ def _zip(path: Path, files: dict[str, bytes]) -> None:
 
 def publish(store: RunStore, run_id: str) -> dict:
     with store.edit(run_id) as state:
-        if state["status"] in {"queued", "running"}:
+        if state["status"] in {"queued", "running", "pausing"}:
             raise RunConflict("Wait for or pause generation before publishing a snapshot")
         examples = [Example.model_validate(item) for item in state["examples"]]
         quality, splits = _quality(state, examples)
@@ -186,4 +170,97 @@ def publish(store: RunStore, run_id: str) -> dict:
         _zip(directory / "train-only.zip", train_files)
         info = {"id": export_id, "quality": quality}
         state["exports"].append(info)
+        return info
+
+
+def publish_semantic(store: RunStore, run_id: str) -> dict:
+    """Publish a separate immutable semantic snapshot of accepted train rows."""
+    from src.eval.learning_contract import TrainingRecord, adapt_formal, describe_contract, source_key
+    from src.eval.sft_models import PROFILE
+
+    with store.edit(run_id) as state:
+        if state["status"] in {"queued", "running", "pausing"}:
+            raise RunConflict("Pause generation at a checkpoint before publishing")
+        if state["config"]["profile"] != PROFILE:
+            raise RunConflict("The dataset has no supported semantic profile")
+        examples = [Example.model_validate(raw) for raw in state["examples"]]
+        _, splits = _quality(state, examples)
+        pairs = []
+        for example in splits["train"]:
+            if example.family != "device" or not example.verification or example.review.kind != "program":
+                continue
+            if not example.source_refs or not all(ref.anchor_verified and ref.pdf_page for ref in example.source_refs):
+                raise RunConflict("A formal training row has no verified source")
+            try:
+                data = adapt_formal(example, state["config"]["language"])
+            except ValueError as exc:
+                raise RunConflict("A formal training row failed the semantic verifier") from exc
+            pairs.append((example, data))
+        if not pairs:
+            raise RunConflict("No accepted rows match the semantic contract")
+        contract = describe_contract()
+        evidence = {}
+        audit = []
+        for example, _ in pairs:
+            refs = [ref.model_dump(mode="json") for ref in example.source_refs]
+            evidence.update((source_key(ref), ref) for ref in refs)
+            audit.append({
+                "example_id": example.example_id, "sources": refs, "origin_type": example.origin_type,
+                "source_task_id": example.source_task_id,
+                "acceptance": example.review.model_dump(mode="json"),
+                "validation": [check.model_dump(mode="json") for check in example.validation_results],
+                "generation": example.generation_metadata.model_dump(mode="json"),
+            })
+        config = state["config"]
+        settings = {key: config[key] for key in ("seed", "model", "language", "temperature", "max_tokens",
+                                                "material_limit", "candidates_per_unit")}
+        settings["plan_seed"] = state["split_plan"].get("plan_seed", config["seed"])
+        version = "learn-" + digest([run_id, state["code"], settings, contract, audit,
+                                     [(data.model_dump(mode="json"), e.target, _messages(e)) for e, data in pairs]])[:24]
+        previous = next((item for item in state.get("semantic_exports", []) if item["dataset_version"] == version), None)
+        if previous:
+            return previous
+        rows = [TrainingRecord(example_id=example.example_id, group_id=example.group_id, dataset_id=run_id,
+                               dataset_version=version, input=data, target={"label": example.target}).model_dump(mode="json")
+                for example, data in pairs]
+        files = {
+            "contract.json": canonical_bytes(contract)+b"\n", "train.jsonl": _jsonl(rows),
+            "messages.jsonl": _jsonl(_messages(example) for example, _ in pairs),
+            "audit.jsonl": _jsonl(audit),
+            "sidecar.jsonl": _jsonl({"file": "train.jsonl", "line": i, "sha256": _hash(canonical_bytes(row)),
+                                    "example_id": row["example_id"]} for i, row in enumerate(rows, 1)),
+        }
+        manifest = {
+            "dataset_id": run_id, "dataset_version": version, "code": state["code"],
+            "contract_id": contract["contract_id"], "contract_version": contract["contract_version"],
+            "profile": PROFILE, "sizes": {"train": len(rows)},
+            "labels": dict(Counter(example.target for example, _ in pairs)),
+            "independent_groups": len({example.group_id for example, _ in pairs}),
+            "sources": list(evidence.values()), "settings": settings,
+            "files": {path: _hash(body) for path, body in files.items()},
+            "checks": ["independent fact lookup", "verified PDF evidence", "split groups and duplicate audit"],
+        }
+        files["manifest.json"] = canonical_bytes(manifest)+b"\n"
+        directory = store.path(run_id).parent / version
+        directory.mkdir(exist_ok=True)
+        artifact = directory / "semantic-train.zip"
+        _zip(artifact, files)
+        messages = [_messages(example) for example, _ in pairs]
+        legacy_files = {
+            "train.jsonl": files["messages.jsonl"],
+            "sidecar.jsonl": _jsonl({"file": "train.jsonl", "line": i, "sha256": _hash(canonical_bytes(message)),
+                                    "example_id": row["example_id"]}
+                                   for i, (message, row) in enumerate(zip(messages, rows, strict=True), 1)),
+            "README.md": b"# Compatible messages export\n\nUse the user and assistant roles as SFT training data.\n",
+        }
+        legacy_manifest = {"schema_version": state["schema"], "dataset_version": run_id, "export_version": version,
+                           "sizes": manifest["sizes"], "code": state["code"],
+                           "files": {name: _hash(body) for name, body in legacy_files.items()}}
+        legacy_files["manifest.json"] = canonical_bytes(legacy_manifest)+b"\n"
+        legacy_artifact = directory / "messages-train.zip"
+        _zip(legacy_artifact, legacy_files)
+        info = {"dataset_id": run_id, "dataset_version": version, "sha256": _hash(artifact.read_bytes()),
+                "bytes": artifact.stat().st_size, "manifest": manifest,
+                "messages": {"sha256": _hash(legacy_artifact.read_bytes()), "bytes": legacy_artifact.stat().st_size}}
+        state.setdefault("semantic_exports", []).append(info)
         return info

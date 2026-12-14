@@ -138,6 +138,7 @@ class Example(Record):
     terms: dict[str, str] = Field(default_factory=dict)
     unit: LearningUnit | None = None
     verification: dict | None = None
+    semantic_input: dict | None = None
 
 
 class Candidate(Record):

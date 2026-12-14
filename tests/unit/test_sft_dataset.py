@@ -176,3 +176,100 @@ def test_changed_formal_answer_fails_verifier(setup):
                              [SourceRef.model_validate(ref) for ref in state["formal_evidence"]])
     wrong = example.model_copy(update={"target": "refuted" if example.target != "refuted" else "confirmed"})
     assert any(c.name == "answer_correctness" and c.status == "failed" for c in validate(wrong, "", [], "ru"))
+
+
+def test_semantic_train_preserves_typed_inputs_and_closed_split(setup, monkeypatch):
+    from src.eval.learning_contract import FactClaimInput, adapt_formal
+    from src.eval.sft_export import publish_semantic
+    from src.eval.sft_models import Example
+
+    store, state, _, _, _ = setup
+    key = state["id"]
+    monkeypatch.setattr(sft_runs, "generate_configured_text", lambda *args: _reply())
+    asyncio.run(run_dataset(store, key, 1, Context()))
+    first = publish_semantic(store, key)
+    assert publish_semantic(RunStore(store.root), key) == first
+    path = store.path(key).parent / first["dataset_version"] / "semantic-train.zip"
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == first["sha256"]
+    with ZipFile(path) as archive:
+        assert set(archive.namelist()) == {"audit.jsonl", "contract.json", "manifest.json", "messages.jsonl",
+                                          "sidecar.jsonl", "train.jsonl"}
+        manifest = json.loads(archive.read("manifest.json"))
+        assert manifest["sizes"] == {"train": 30}
+        assert manifest["files"] == {name: hashlib.sha256(archive.read(name)).hexdigest()
+                                     for name in archive.namelist() if name != "manifest.json"}
+        rows = [json.loads(line) for line in archive.read("train.jsonl").splitlines()]
+        audit = [json.loads(line) for line in archive.read("audit.jsonl").splitlines()]
+        for row, metadata in zip(rows, audit, strict=True):
+            assert row["split"] == "train"
+            assert set(row["input"]) == {"facts", "claim"}
+            assert type(row["input"]["claim"]["positive"]) is bool
+            assert row["example_id"] == metadata["example_id"]
+            assert metadata["sources"][0]["bbox"] == [.05, .07, .96, .1]
+        assert any(not row["input"]["claim"]["positive"] for row in rows)
+        assert all(row["target"] == {"label": "unknown"} or row["target"]["label"] in ("confirmed", "refuted")
+                   for row in rows)
+        all_bytes = b"".join(archive.read(name) for name in archive.namelist())
+        for raw in store.load(key)["examples"]:
+            if raw["split"] != "train" or raw["review_status"] != "accepted":
+                assert raw["example_id"].encode() not in all_bytes
+    with pytest.raises(ValueError):
+        FactClaimInput.model_validate({"facts": [], "claim": {"subject": "a", "predicate": "заряжен", "positive": 0}})
+    legacy = next(Example.model_validate(e) for e in store.load(key)["examples"] if e["example_id"] == rows[0]["example_id"])
+    legacy.semantic_input = None
+    assert adapt_formal(legacy, "ru").model_dump(mode="json") == rows[0]["input"]
+    legacy.verification["facts"][0]["positive"] = "false"
+    with pytest.raises(ValueError):
+        adapt_formal(legacy, "ru")
+
+
+def test_request_binding_is_durable_and_rejects_changed_intent(setup):
+    store, state, _, _, _ = setup
+    key = state["id"]
+    assert store.bind_request("mcp-fixture", "intent", key) == key
+    reopened = RunStore(store.root)
+    assert reopened.find_request("mcp-fixture", "intent") == key
+    with pytest.raises(RunConflict, match="request ID"):
+        reopened.find_request("mcp-fixture", "changed-intent")
+
+
+def test_pause_preserves_returned_provider_batch(setup, monkeypatch):
+    store, state, _, _, _ = setup
+    key = state["id"]
+    calls = []
+
+    def generate(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            with store.edit(key) as saved:
+                assert saved["inflight"].startswith("book:")
+                saved["status"] = "pausing"
+        return _reply()
+
+    monkeypatch.setattr(sft_runs, "generate_configured_text", generate)
+    assert asyncio.run(run_dataset(store, key, 1, Context()))["status"] == "cancelled"
+    checkpoint = store.load(key)
+    assert len(checkpoint["generation_batches"]) == 1
+    assert "inflight" not in checkpoint
+    with store.edit(key) as saved:
+        saved["status"], saved["attempt"] = "queued", 2
+    assert asyncio.run(run_dataset(store, key, 2, Context()))["status"] == "completed"
+    final = store.load(key)
+    assert len(calls) == len(final["generation_batches"]) == len(final["split_plan"]["free"])
+    assert set(checkpoint["completed"]).issubset(final["completed"])
+
+
+def test_small_plan_checks_label_shortcuts_before_using_the_provider():
+    from src.eval.sft_profile import case_facts, plan_without_shortcuts, render_case, shortcut_markers
+
+    sizes = {"train": 6, "valid": 0, "test": 0}
+    types = ["apply_rule", "insufficient_information"]
+    original = [(item.split, render_case(item.family, *case_facts(item), "ru"), item.goal)
+                for item in plan_cases(sizes, 42, types)]
+    assert shortcut_markers(original)
+    seed, plan = plan_without_shortcuts(sizes, 42, types, "ru")
+    assert seed != 42 and (seed, plan) == plan_without_shortcuts(sizes, 42, types, "ru")
+    assert len(plan) == sizes["train"]
+    assert {c.goal for c, _, _ in plan} == {"confirmed", "refuted", "unknown"}
+    assert not shortcut_markers([(c.split, render_case(c.family, facts, claim, "ru"), c.goal)
+                                 for c, facts, claim in plan])

@@ -18,7 +18,7 @@ from src.agents.router import generate_configured_text
 from src.eval.sft_generation import candidate_prompt, duplicates, finalize_candidate, formal_evidence, formal_example, read_candidates, validate
 from src.eval.sft_material import canonical_bytes, digest, words
 from src.eval.sft_models import Approval, Check, DatasetConfig, Example, Material, PROMPT_VERSION, ReviewRequest, SCHEMA_VERSION, SourceRef
-from src.eval.sft_profile import CasePlan, Fact, case_facts, plan_cases
+from src.eval.sft_profile import CasePlan, Fact, plan_without_shortcuts
 from src.version import KAE_CORE_VERSION
 
 JOB_KIND = "prepare_sft_dataset"
@@ -41,6 +41,27 @@ class RunStore:
         if not re.fullmatch(r"sft-[0-9a-f]{24}", run_id):
             raise FileNotFoundError("Unknown dataset")
         return self.root / run_id / "state.json"
+
+    def find_request(self, request_id: str, fingerprint: str) -> str | None:
+        key = "sft-" + digest(["learning-request", request_id])[:24]
+        binding = self.path(key).parent / "binding.json"
+        if not binding.is_file():
+            return None
+        saved = json.loads(binding.read_bytes())
+        if saved["fingerprint"] != fingerprint:
+            raise RunConflict("The request ID already belongs to another preparation")
+        return saved["run_id"]
+
+    def bind_request(self, request_id: str, fingerprint: str, run_id: str) -> str:
+        key = "sft-" + digest(["learning-request", request_id])[:24]
+        with self._locked(key) as directory:
+            existing = self.find_request(request_id, fingerprint)
+            if existing and self.path(existing).is_file():
+                return existing
+            with NamedTemporaryFile(dir=directory, delete=False) as temp:
+                temp.write(canonical_bytes({"fingerprint": fingerprint, "run_id": run_id}))
+            Path(temp.name).replace(directory / "binding.json")
+            return run_id
 
     def load(self, run_id: str) -> dict:
         return json.loads(self.path(run_id).read_bytes())
@@ -108,9 +129,11 @@ def build_run(config: DatasetConfig, sources: list[dict], materials: list[Materi
     eligible = _short_materials(materials, config.material_limit)
     evidence = formal_evidence(materials) if config.profile else []
     formal = []
+    plan_seed = config.seed
     if evidence:
-        for case in plan_cases(config.split_sizes.model_dump(), config.seed, config.task_types):
-            facts, query = case_facts(case)
+        plan_seed, plan = plan_without_shortcuts(config.split_sizes.model_dump(), config.seed, config.task_types,
+                                                 config.language)
+        for case, facts, query in plan:
             formal.append(asdict(case) | {"facts": [asdict(fact) for fact in facts], "query": asdict(query)})
     # Related units sharing an original KRM block use the same training-only group.
     candidate_groups: list[dict] = []
@@ -142,7 +165,7 @@ def build_run(config: DatasetConfig, sources: list[dict], materials: list[Materi
         "formal_evidence": [ref.model_dump(mode="json") for ref in evidence],
         "split_plan": {"formal": formal, "free": candidate_groups,
                        "grouping": "Structural roles and distractor counts; disjoint formal families; overlapping free sources together",
-                       "seed": config.seed},
+                       "seed": config.seed, "plan_seed": plan_seed},
         "completed": [], "examples": [], "unit_errors": {}, "generation_batches": {}, "exports": [], "review_history": [],
     }
 
@@ -152,11 +175,20 @@ def summarize(state: dict) -> dict:
     statuses = Counter(example["review_status"] for example in examples)
     accepted = [example for example in examples if example["review_status"] == "accepted"]
     plan = state["split_plan"]
+    batches = state.get("generation_batches", {})
+    usage = [batch["usage"] for batch in batches.values() if batch.get("usage")]
+    totals = Counter()
+    for measurement in usage:
+        totals.update(measurement)
     return {key: state[key] for key in ("id", "created_at", "status", "task_id", "config", "sources", "warnings", "error", "exports")} | {
         "done": len(state["completed"]), "total": len(plan["formal"])+len(plan["free"]),
         "stage": state.get("stage", ""),
         "accepted_by_split": {s: sum(e["split"] == s for e in accepted) for s in SPLITS},
         "counts": dict(statuses), "failed_units": len(state["unit_errors"]),
+        "semantic_exports": [{"dataset_version": item["dataset_version"], "sha256": item["sha256"]}
+                             for item in state.get("semantic_exports", [])],
+        "generation_usage": {"known_requests": len(usage), "unknown_requests": len(batches)-len(usage),
+                             "totals": dict(totals) if usage else None},
         "duplicate_count": sum(any(c["name"] == "duplicates" and c["status"] == "failed"
                                    for c in e["validation_results"]) for e in examples),
     }
@@ -169,7 +201,9 @@ def _current(state: dict, attempt: int) -> bool:
 def save_unit(store: RunStore, run_id: str, attempt: int, unit_key: str,
               examples: list[Example], issue: str = "", batch: dict | None = None) -> bool:
     with store.edit(run_id) as state:
-        if not _current(state, attempt):
+        if not _current(state, attempt) and not (
+            state["attempt"] == attempt and state["status"] == "pausing" and state.get("inflight") == unit_key
+        ):
             return False
         if unit_key in state["completed"]:
             return True
@@ -193,6 +227,8 @@ def save_unit(store: RunStore, run_id: str, attempt: int, unit_key: str,
         if batch:
             state.setdefault("generation_batches", {})[unit_key] = batch
         state["completed"].append(unit_key)
+        if state.get("inflight") == unit_key:
+            state.pop("inflight")
     return True
 
 
@@ -213,7 +249,7 @@ async def run_dataset(store: RunStore, run_id: str, attempt: int, ctx) -> dict:
             current = store.load(run_id)
             if await ctx.is_cancelled() or not _current(current, attempt):
                 with store.edit(run_id) as saved:
-                    if _current(saved, attempt):
+                    if _current(saved, attempt) or (saved["attempt"] == attempt and saved["status"] == "pausing"):
                         saved["status"] = "cancelled"
                         saved["stage"] = "Остановлено с сохранением результата"
                 return {"status": "cancelled"}
@@ -235,6 +271,10 @@ async def run_dataset(store: RunStore, run_id: str, attempt: int, ctx) -> dict:
             else:
                 material = materials[item["material_id"]]
                 prompt = candidate_prompt(config, material)
+                with store.edit(run_id) as saved:
+                    if not _current(saved, attempt):
+                        return {"status": "cancelled"}
+                    saved["inflight"] = key
                 reply = await asyncio.to_thread(generate_configured_text, config.model, prompt, config.seed,
                                                 config.temperature, config.max_tokens)
                 batch = {"model": config.model, "provider": "ollama", "prompt_version": PROMPT_VERSION,
@@ -252,12 +292,18 @@ async def run_dataset(store: RunStore, run_id: str, attempt: int, ctx) -> dict:
                 batch["candidate_count"] = len(drafts)
             if await ctx.is_cancelled():
                 with store.edit(run_id) as saved:
-                    if _current(saved, attempt):
+                    if _current(saved, attempt) or (saved["attempt"] == attempt and saved["status"] == "pausing"):
                         saved["status"] = "cancelled"
                         saved["stage"] = "Остановлено с сохранением результата"
                 return {"status": "cancelled"}
             if not save_unit(store, run_id, attempt, key, drafts, issue, batch):
                 return {"status": "cancelled"}
+            if store.load(run_id)["status"] == "pausing":
+                with store.edit(run_id) as saved:
+                    if saved["attempt"] == attempt and saved["status"] == "pausing":
+                        saved["status"] = "cancelled"
+                        saved["stage"] = "Остановлено с сохранением результата"
+                        return {"status": "cancelled"}
         with store.edit(run_id) as saved:
             if _current(saved, attempt):
                 saved["status"] = "completed"
@@ -270,7 +316,8 @@ async def run_dataset(store: RunStore, run_id: str, attempt: int, ctx) -> dict:
         raise
     except Exception as exc:
         with store.edit(run_id) as saved:
-            if _current(saved, attempt):
+            if _current(saved, attempt) or (saved["attempt"] == attempt and saved["status"] == "pausing"):
+                saved.pop("inflight", None)
                 saved["status"] = "failed"
                 saved["stage"] = "Подготовка прервана ошибкой"
                 saved["error"] = str(exc)
