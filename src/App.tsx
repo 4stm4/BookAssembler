@@ -21,11 +21,12 @@ import DocumentDashboard from './components/DocumentDashboard';
 import SEPSourcesDialog from './components/SEPSourcesDialog';
 import KnowledgeGraphModal from './components/KnowledgeGraphModal';
 import { TranslationStudio } from './components/TranslationStudio';
+import { TrainingDatasets } from './components/TrainingDatasets';
 import kaeApi from './api/client';
 import { KAEJobEvent, TranslationPage, Glossary } from './types';
 
 export const App: React.FC = () => {
-  const [activeView, setActiveView] = useState<'workspace' | 'documents' | 'translation'>('workspace');
+  const [activeView, setActiveView] = useState<'workspace' | 'documents' | 'translation' | 'sft'>('workspace');
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [isSepDialogOpen, setIsSepDialogOpen] = useState<boolean>(false);
   const [graphModalJobId, setGraphModalJobId] = useState<string | null>(null);
@@ -247,6 +248,13 @@ export const App: React.FC = () => {
           </button>
 
           <button
+            onClick={() => setActiveView('sft')}
+            className={`px-4 py-2 rounded-lg transition-colors ${activeView === 'sft' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:bg-slate-800/50'}`}
+          >
+            Данные для дообучения
+          </button>
+
+          <button
             onClick={() => setIsSepDialogOpen(true)}
             className="px-4 py-2 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 flex items-center space-x-2 transition-all"
           >
@@ -314,6 +322,8 @@ export const App: React.FC = () => {
             activeJobId={activeJobId}
             onJobCreated={(id) => setActiveJobId(id)}
           />
+        ) : activeView === 'sft' ? (
+          <TrainingDatasets documentId={activeJobId} />
         ) : activeView === 'translation' ? (
           activeJobId ? (
             <TranslationStudio

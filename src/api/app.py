@@ -50,6 +50,7 @@ from src.api.stores import BoundedLRU, DocStore
 from src.jobs.resource_guard import ResourceGuard
 from src.ai_layer.chunker import SemanticChunker
 from src.ai_layer.exporter import AIKnowledgeExporter
+from src.api.sft import sft_router
 from src.eval.retrieval import DatasetGenerator, RetrievalEvaluator
 from src.analyzers import PipelineRunner, create_configured_pipeline
 from src.analyzers.ocr.rules import recover_truncated_ocr_text
@@ -86,6 +87,7 @@ from src.krm.models import (
     MathInline,
     NormalizedRect,
     ParagraphBlock,
+    ProvenanceInfo,
     SidebarBlock,
     TocEntryBlock,
     StyledTextSpan,
@@ -1150,6 +1152,12 @@ def create_app() -> FastAPI:
                 **({"page_sizes_pt": data["page_sizes_pt"]} if data.get("page_sizes_pt") else {}),
             },
         )
+        if data.get("_source_sha256"):
+            doc.provenance_info = ProvenanceInfo(
+                adapter_name=data.get("_source_adapter", "pdf"),
+                extraction_timestamp_utc=data.get("_source_extracted_at", ""),
+                source_sha256=data["_source_sha256"],
+            )
         for c in data.get("containers", []):
             doc.root_containers.append(rebuild_node(c))
 
@@ -1252,6 +1260,10 @@ def create_app() -> FastAPI:
         data = _serialize_document(doc, for_storage=True)
         data["_source_uri"] = doc.source_uri
         data["_source_type"] = doc.source_type
+        if doc.provenance_info and doc.provenance_info.source_sha256:
+            data["_source_sha256"] = doc.provenance_info.source_sha256
+            data["_source_adapter"] = doc.provenance_info.adapter_name
+            data["_source_extracted_at"] = doc.provenance_info.extraction_timestamp_utc
         # False for the adapter's output saved before the pipeline runs: if
         # the server stops before the analyzed one replaces it, the restart
         # must not take it for a finished document (_load_persisted_docs).
@@ -2440,34 +2452,27 @@ def create_app() -> FastAPI:
             shutil.rmtree(ssd_dir, ignore_errors=True)
         return {"status": "deleted", "job_id": job_id}
 
+    def _build_job_chunks(job_id: str, doc: KnowledgeDocument):
+        graphs = graphs_store.get(job_id, {})
+        return SemanticChunker().build_chunks(doc, graphs.get("rg", ReadingGraph()), graphs.get("kg", KnowledgeGraph()))
+
     @app.get("/api/v1/jobs/{job_id}/chunks")
     async def get_job_chunks(job_id: str) -> Dict[str, Any]:
-        doc = _settled_doc(job_id)
-        graphs = graphs_store.get(job_id, {})
-        rg = graphs.get("rg", ReadingGraph())
-        kg = graphs.get("kg", KnowledgeGraph())
-        chunker = SemanticChunker()
-        chunks = chunker.build_chunks(doc, rg, kg)
-        return AIKnowledgeExporter.export_chunks_manifest(chunks)
+        return AIKnowledgeExporter.export_chunks_manifest(_build_job_chunks(job_id, _settled_doc(job_id)))
 
     @app.get("/api/v1/jobs/{job_id}/dataset")
     async def get_job_dataset(job_id: str, kind: str = "instruction") -> Dict[str, Any]:
-        """Instruction/QA fine-tuning dataset built from the job's chunks (RFC 0018 §3)."""
+        """Legacy chunk-copy export (RFC 0018 §3). Reviewed SFT uses /api/v1/sft/datasets."""
         if kind not in ("instruction", "qa"):
             raise HTTPException(status_code=400, detail="kind must be 'instruction' or 'qa'")
 
-        doc = _settled_doc(job_id)
-
-        graphs = graphs_store.get(job_id, {})
-        chunks = SemanticChunker().build_chunks(
-            doc, graphs.get("rg", ReadingGraph()), graphs.get("kg", KnowledgeGraph())
-        )
+        chunks = _build_job_chunks(job_id, _settled_doc(job_id))
         items = (
             DatasetGenerator.generate_instruction_dataset(chunks)
             if kind == "instruction"
             else DatasetGenerator.generate_qa_dataset(chunks)
         )
-        return {"job_id": job_id, "kind": kind, "count": len(items), "items": items}
+        return {"job_id": job_id, "kind": kind, "mode": "legacy_chunk_copy", "count": len(items), "items": items}
 
     class RetrievalEvalRequest(BaseModel):
         retrieved_ids: List[str]
@@ -3509,6 +3514,7 @@ def create_app() -> FastAPI:
     pyjobkit_bridge.register_handler("translate", _pjk_handle_translate)
     pyjobkit_bridge.register_handler("reconstruct_diagrams", _pjk_handle_reconstruct_diagrams)
     pyjobkit_bridge.register_handler("assemble", _pjk_handle_assemble)
+    app.include_router(sft_router(pyjobkit_bridge, _settled_doc, _build_job_chunks, _open_source_pdf))
 
     @app.get("/api/v1/pyjobkit/status")
     async def get_pyjobkit_status() -> Dict[str, Any]:

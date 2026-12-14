@@ -462,6 +462,49 @@ def _post_infer(
     return None, last
 
 
+def _ollama_generate(host: str, body: dict, timeout: int) -> dict:
+    request = urllib.request.Request(
+        f"{host.rstrip('/')}/api/generate", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read())
+
+
+def configured_ollama_models() -> list[str]:
+    """Model names offered by configured Ollama connections, without endpoint credentials."""
+    return list(dict.fromkeys(
+        agent["active_model"] for agent in load_agents()
+        if agent.get("kind") == "ollama" and agent.get("host") and agent.get("active_model")
+    ))
+
+
+def generate_configured_text(model: str, prompt: str, seed: int, temperature: float, max_tokens: int) -> dict:
+    """Generate on the requested configured model, retaining provider usage counters."""
+    for agent in load_agents():
+        if agent.get("kind") != "ollama" or agent.get("active_model") != model or not agent.get("host"):
+            continue
+        host = agent["host"]
+        available, models = _probe_ollama(host)
+        if not available or model not in models:
+            continue
+        request = {"model": model, "prompt": prompt, "stream": False,
+                   "options": {"temperature": temperature, "seed": seed, "num_predict": max_tokens}}
+        if model.casefold().split(":", 1)[0] == "gemma4":
+            request["think"] = False
+        try:
+            reply = _ollama_generate(host, request, 150)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Ollama generation failed for {model}: {type(exc).__name__}") from exc
+        if reply.get("model") and reply["model"] != model:
+            raise RuntimeError(f"Ollama returned a different model from the requested {model}")
+        usage = {key: reply[key] for key in ("prompt_eval_count", "eval_count", "total_duration")
+                 if type(reply.get(key)) is int}
+        return {"text": str(reply.get("response") or ""), "usage": usage or None,
+                "truncated": reply.get("done_reason") == "length"}
+    raise RuntimeError(f"Configured Ollama model is unavailable: {model}")
+
+
 
 def call_infer(
     host: str, task: str, image_png: Optional[bytes] = None,
@@ -520,15 +563,9 @@ def call_infer(
                 # Gemma can exhaust the image task's output budget on thinking
                 # and return an empty transcription in `response`.
                 body["think"] = False
-        payload = json.dumps(body).encode()
         try:
-            req = urllib.request.Request(
-                f"{host}/api/generate", data=payload,
-                headers={"Content-Type": "application/json"},
-            )
             # On an ARM CPU a long text reply takes minutes, not seconds.
-            with urllib.request.urlopen(req, timeout=timeout or 120) as r:
-                return json.loads(r.read()).get("response", "")
+            return _ollama_generate(host, body, timeout or 120).get("response", "")
         except Exception as exc:
             log.warning("ollama vision %s failed: %s", host, exc)
             return None

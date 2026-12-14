@@ -120,8 +120,14 @@ class RetrievalEvaluator:
 
 class DatasetGenerator:
     """
-    Generator converting KRM AIContextChunk instances into QA and Instruction fine-tuning datasets.
+    Prepare source chunks for SFT and serve legacy QA and instruction exports.
     """
+
+    @staticmethod
+    def prepare_sft_material(doc, chunks, selection, pdf):
+        from src.eval.sft_material import prepare_material
+
+        return prepare_material(doc, chunks, selection, pdf)
 
     @staticmethod
     def generate_instruction_dataset(
