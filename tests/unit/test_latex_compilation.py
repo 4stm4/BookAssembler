@@ -5,11 +5,50 @@ from subprocess import CompletedProcess
 import pytest
 
 from src.assembler import latex_builder
+from src.assembler.source_review import preserve_source_region
+from src.assembler.translator import _sha
 from src.krm.models import (
-    CaptionBlock, ContainerUnit, FormulaBlock, KnowledgeDocument, NormalizedRect,
+    CaptionBlock, CodeBlock, ContainerUnit, FormulaBlock, KnowledgeDocument, NormalizedRect,
     ParagraphBlock, StyledTextSpan, StyleDescriptor, TableBlock, TextLineInline,
     VisualLayout,
 )
+
+
+def test_preserving_source_region_hides_damaged_listing_and_keeps_caption(monkeypatch):
+    area = NormalizedRect(0.1, 0.1, 0.9, 0.75)
+    damaged = CodeBlock(code_text="OCR listing", visual_layout=VisualLayout(
+        bounding_box=area, page_or_screen_index=2))
+    caption = CaptionBlock(caption_text="Listing caption", visual_layout=VisualLayout(
+        bounding_box=NormalizedRect(0.1, 0.8, 0.9, 0.85), page_or_screen_index=2))
+    doc = KnowledgeDocument(root_containers=[ContainerUnit(children=[damaged, caption])])
+    scan = preserve_source_region(doc, 2, area)
+    monkeypatch.setattr(latex_builder, "_crop_source_figure_png", lambda *a, **kw: "source.png")
+
+    tex = latex_builder.build_latex(doc, "Russian")
+
+    assert scan.metadata["reviewed_source_region"] == [damaged.id]
+    assert damaged.is_tombstoned and not caption.is_tombstoned
+    assert "source.png" in tex and "Listing caption" in tex
+    assert "OCR listing" not in tex
+
+
+@pytest.mark.parametrize("opcode", ["1600", "1601"])
+def test_reviewed_listing_localizes_comments_without_changing_bytes(opcode):
+    source = "0100 1600 LD D,0 ; Clear D"
+    listing = CodeBlock(programming_language="z80", code_text=source, metadata={
+        "translations": {"Russian": {
+            "target_text": f"0100 {opcode} LD D,0 ; Обнулить D",
+            "lineage": {"input_hash": _sha(source)},
+            "transformation": {"agent_type": "editorial_review"},
+        }},
+    })
+    doc = KnowledgeDocument(root_containers=[ContainerUnit(children=[listing])])
+
+    tex = latex_builder.build_latex(doc, "Russian")
+
+    assert ("Обнулить D" in tex) == (opcode == "1600")
+    assert (source in tex) == (opcode != "1600")
+    assert "0100 1601" not in tex
 
 
 def test_recognized_degree_uses_document_preamble():
@@ -23,6 +62,14 @@ def test_recognized_degree_uses_document_preamble():
     assert table_latex in tex
 
 
+def test_recognized_table_wraps_reviewed_prose_column():
+    table = TableBlock(metadata={"latex": r"\begin{tabular}{|l|l|} Name & Description \end{tabular}",
+                                 "table_column_widths": [None, 0.65]})
+    doc = KnowledgeDocument(root_containers=[ContainerUnit(children=[table])])
+
+    assert r"\begin{tabular}{|l|p{0.650\linewidth}|}" in latex_builder.build_latex(doc, "Russian")
+
+
 @pytest.mark.parametrize("environment", ["tabular", "tabular*", "longtable"])
 def test_recognized_inline_tables_are_fit_to_line_width(environment):
     width = r"{\linewidth}" if environment == "tabular*" else ""
@@ -33,6 +80,7 @@ def test_recognized_inline_tables_are_fit_to_line_width(environment):
     tex = latex_builder.build_latex(document, target_lang="Russian")
 
     assert r"\ifdim\wd\kaeTableBox>\linewidth" in tex
+    assert r"\resizebox*{!}{.94\textheight}{\usebox{\kaeTableBox}}" in tex
     assert table_latex in tex
     assert (f"\\kaeFitTable{{%\n{table_latex}" in tex) == (environment != "longtable")
 

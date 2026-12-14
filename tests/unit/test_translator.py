@@ -15,6 +15,7 @@ from src.assembler.latex_builder import build_latex
 from src.krm.models import (
     CodeBlock,
     ContainerUnit,
+    DiagramBlock,
     KnowledgeDocument,
     NormalizedRect,
     ParagraphBlock,
@@ -66,6 +67,29 @@ def agent(monkeypatch):
 
 def seg(block):
     return block.metadata["translations"][RU]
+
+
+def test_duplicate_heading_after_model_commentary_keeps_the_translation():
+    section = ContainerUnit(title="Example heading")
+    T._record_translation(section, section.title,
+                          "Заголовок\n\nThe translation of the title provided is:\n\nЗаголовок", RU)
+    T.discard_translation_commentary(KnowledgeDocument(root_containers=[section]))
+
+    assert seg(section)["target_text"] == "Заголовок"
+    assert seg(section)["lineage"]["output_hash"] == T._sha("Заголовок")
+
+
+def test_translation_audit_counts_pending_and_language_specific_diagrams():
+    diagram = DiagramBlock(visual_layout=para("", page=2).visual_layout, metadata={
+        "diagram_tikz": r"\begin{tikzpicture}\node {Данные};\end{tikzpicture}",
+        "diagram_target_lang": "Russian",
+    })
+    doc = book(diagram)
+    russian = T.translation_completeness(doc, "ru")
+    english = T.translation_completeness(doc, "English")
+    assert russian["diagrams"]["translated"] == 1 and russian["complete"]
+    assert english["missing"] == 0 and not english["complete"]
+    assert english["diagram_missing_pages"] == [3]
 
 
 class TestSourceText:
@@ -496,8 +520,11 @@ class TestApi:
         label = para("Supply voltage in standby.")
         label.visual_layout = None
         table = TableBlock(grid=[[TableCell(content=[label])]], row_count=1, column_count=1)
-        doc = book(paragraph, table)
+        listing = CodeBlock(code_text="0100 1600 LD D,0 ; Clear D", programming_language="z80",
+                            has_line_numbers=True)
+        doc = book(paragraph, table, listing)
         doc.metadata["translation_glossary"] = {"voltage": "напряжение"}
+        doc.metadata["toc_folio_note"] = {RU: "Номера печатного издания"}
 
         monkeypatch.setenv("KAE_DATA_DIR", str(tmp_path / "kae"))
         monkeypatch.setenv("KAE_SSD_PATH", str(tmp_path / "ssd"))
@@ -520,9 +547,14 @@ class TestApi:
 
         with TestClient(create_app()) as tc:
             assert tc.get(f"{job}/translate/audit").json() == audit
-            reloaded_table = tc.get(f"{job}/result").json()["containers"][0]["children"][1]
+            reloaded_table, reloaded_listing = tc.get(f"{job}/result").json()["containers"][0]["children"][1:]
             assert reloaded_table["rows"] == [["Supply voltage in standby."]]
             assert "_grid" not in reloaded_table
+            assert reloaded_listing["programming_language"] == "z80"
+            assert reloaded_listing["has_line_numbers"] is True
+            import json
+            saved = json.loads((tmp_path / "kae" / "docs" / f"{job_id}.json").read_text())
+            assert saved["_translation_metadata"]["toc_folio_note"] == {RU: "Номера печатного издания"}
             resume = tc.post(f"{job}/translate/start", json={"target_lang": RU}).json()
             assert (resume["cached"], resume["total_units"]) == (2, 2)
         assert len(agent) == 2

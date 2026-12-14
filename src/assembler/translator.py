@@ -32,11 +32,13 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from src.agents.text import generate_text
+from src.analyzers.ocr.rules import is_ocr_no_text_response
 from src.krm.models import (
     BibEntryBlock,
     CalloutBlock,
     CaptionBlock,
     ContainerUnit,
+    DiagramBlock,
     DOCUMENT_CONTAINER,
     FootnoteBlock,
     KnowledgeDocument,
@@ -486,7 +488,7 @@ def collect_units(doc: KnowledgeDocument) -> List[Unit]:
             text = source_text(kind, node)
             if kind == "toc" and (description := toc_description(node)):
                 text = f"{text}\n\n{description}"
-            if not _WORDLIKE.search(text):
+            if not _WORDLIKE.search(text) or is_ocr_no_text_response(text):
                 continue
             unit = Unit(kind, [node], [text], text, page_index=page)
             if units and _continues(units[-1], unit):
@@ -691,6 +693,7 @@ _TRANSLATION_COMMENTARY = re.compile(
     r"^[ \t]*(?:"
     r"правильное действие\s*:\s*(?:вывести|вернуть)\s+только перевод"
     r"|(?:the )?correct action\s*:\s*(?:output|return)\s+only the translation"
+    r"|(?:the )?translation of the (?:title|text) provided is(?=\s*:)"
     r")\b",
     re.I | re.M,
 )
@@ -718,6 +721,13 @@ def discard_translation_commentary(doc: KnowledgeDocument) -> None:
             if head:
                 continuations.append((translations, lang, head))
             elif _has_translation_commentary(segment.get("source_text") or "", segment.get("target_text") or ""):
+                target = segment["target_text"]
+                marker = _TRANSLATION_COMMENTARY.search(target)
+                before, after = target[:marker.start()].strip(), target[marker.end():].strip().lstrip(":").strip()
+                if before and before == after:
+                    segment["target_text"] = before
+                    segment.setdefault("lineage", {})["output_hash"] = _sha(before)
+                    continue
                 del translations[lang]
                 rejected.add((node.id, lang))
     for translations, lang, head in continuations:
@@ -800,7 +810,7 @@ def _rejection(
     original: str, translated: str, target_lang: str, kind: str = "paragraph"
 ) -> Optional[str]:
     """Why the reply is not a translation of `original`, or None."""
-    if not translated:
+    if not translated or is_ocr_no_text_response(translated):
         return "empty reply"
     if _has_translation_commentary(original, translated):
         return "reply contains translation commentary"
@@ -1134,11 +1144,40 @@ def translation_completeness(
     pct = round(100.0 * translated_units / total, 2) if total else 100.0
     md = getattr(doc, "metadata", None) or {}
     ocr_pages = set(md.get("ocr_missing_pages") or [])
+    from src.assembler.diagram_reconstructor import has_diagram_translation
+    from src.assembler.latex_builder import _lookup_translation_segment
+
+    diagrams = {"total": 0, "translated": 0, "verified": 0, "localized": 0, "labels_reviewed": 0,
+                "labels_translated": 0, "excluded": 0, "pending": 0}
+    diagram_missing_pages = set()
+    reviewed_source_regions = 0
     for node in walk(doc):
-        if not getattr(node, "is_tombstoned", False) and (getattr(node, "metadata", None) or {}).get("needs_ocr"):
-            pg = _page(node)
+        if getattr(node, "is_tombstoned", False):
+            continue
+        node_md = getattr(node, "metadata", None) or {}
+        if node_md.get("reviewed_source_region"):
+            reviewed_source_regions += 1
+        pg = _page(node)
+        if node_md.get("needs_ocr"):
             if pg is not None:
                 ocr_pages.add(pg + 1)
+        if isinstance(node, DiagramBlock):
+            diagrams["total"] += 1
+            labels = _lookup_translation_segment(node_md.get("diagram_label_localizations") or {}, target_lang)
+            if labels is not None:
+                diagrams["labels_reviewed"] += 1
+            if labels and labels.get("labels"):
+                diagrams["localized"] += 1
+                diagrams["labels_translated"] += len(labels["labels"])
+            if has_diagram_translation(node, target_lang):
+                diagrams["translated"] += 1
+                diagrams["verified"] += int(bool(node_md.get("diagram_verified")))
+            elif node_md.get("diagram_not_a_diagram"):
+                diagrams["excluded"] += 1
+            else:
+                diagrams["pending"] += 1
+                if pg is not None:
+                    diagram_missing_pages.add(pg + 1)
     return {
         "total": total,
         "translated": translated_units,
@@ -1147,10 +1186,13 @@ def translation_completeness(
         "missing": missing,
         "coverage_pct": pct if not ocr_pages else None,
         "unit_coverage_pct": pct,
-        "complete": missing == 0 and not ocr_pages,
-        "missing_pages": sorted({p for p in missing_by_page if p > 0} | ocr_pages),
+        "complete": missing == 0 and not ocr_pages and diagrams["pending"] == 0,
+        "missing_pages": sorted({p for p in missing_by_page if p > 0} | ocr_pages | diagram_missing_pages),
         "missing_by_page": {str(k): missing_by_page[k] for k in sorted(missing_by_page)},
         "ocr_missing_pages": sorted(ocr_pages),
+        "diagrams": diagrams,
+        "diagram_missing_pages": sorted(diagram_missing_pages),
+        "reviewed_source_regions": reviewed_source_regions,
         "models_used": sorted(models),
     }
 
@@ -1174,6 +1216,9 @@ def assemble_book(doc: KnowledgeDocument, target_lang: str, output_path: str,
         "complete": audit["complete"],
         "missing_pages": audit["missing_pages"],
         "ocr_missing_pages": audit["ocr_missing_pages"],
+        "diagrams": audit["diagrams"],
+        "diagram_missing_pages": audit["diagram_missing_pages"],
+        "reviewed_source_regions": audit["reviewed_source_regions"],
         "models_used": audit["models_used"],
     }
 

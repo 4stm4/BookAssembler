@@ -528,6 +528,8 @@ def create_app() -> FastAPI:
                     "id": node.id,
                     "type": "CodeBlock",
                     "text": node.code_text or "",
+                    "programming_language": node.programming_language,
+                    "has_line_numbers": node.has_line_numbers,
                     "confidence_score": node.confidence_score,
                 }
             elif isinstance(node, DiagramBlock):
@@ -808,7 +810,10 @@ def create_app() -> FastAPI:
         if for_storage:
             metadata = doc.metadata or {}
             data["_translation_metadata"] = {
-                key: metadata[key] for key in ("translation_glossary", "ocr_missing_pages") if key in metadata
+                key: metadata[key] for key in (
+                    "translation_glossary", "ocr_missing_pages", "reviewed_index_pages", "toc_folio_note",
+                )
+                if key in metadata
             }
         return data
 
@@ -926,6 +931,8 @@ def create_app() -> FastAPI:
             elif t == "CodeBlock":
                 cb = CodeBlock(
                     code_text=n.get("text", ""),
+                    programming_language=n.get("programming_language"),
+                    has_line_numbers=n.get("has_line_numbers", False),
                     confidence_score=n.get("confidence_score", 1.0),
                 )
                 cb.id = n.get("id", cb.id)
@@ -2023,6 +2030,8 @@ def create_app() -> FastAPI:
         target_lang: str = "Russian"
         force: bool = False
         async_mode: bool = False
+        page_indices: Optional[List[int]] = None
+        preserve_geometry: bool = False
 
     def _collect_diagrams(doc_obj: KnowledgeDocument) -> List[DiagramBlock]:
         found: List[DiagramBlock] = []
@@ -2078,6 +2087,16 @@ def create_app() -> FastAPI:
         if node is None or not isinstance(node, DiagramBlock):
             raise HTTPException(status_code=404, detail="Diagram not found")
         png = await _render_diagram_crop_png(job_id, doc, node)
+        if body.preserve_geometry:
+            from src.assembler.diagram_labels import localize_diagram_labels
+
+            result = await asyncio.to_thread(localize_diagram_labels, node, png, body.target_lang)
+            if result is None:
+                raise HTTPException(status_code=503, detail="Diagram label translation failed")
+            node.metadata = node.metadata or {}
+            node.metadata.setdefault("diagram_label_localizations", {})[body.target_lang] = result
+            _persist_doc(job_id, doc)
+            return {"status": "localized", "block_id": block_id, **result}
         labels = [
             str(lbl.get("text") or "").strip()
             for lbl in (getattr(node, "labels", None) or [])
@@ -2100,7 +2119,7 @@ def create_app() -> FastAPI:
         if result.get("not_a_diagram"):
             raise HTTPException(status_code=422, detail="The agent found no diagram in this region")
         kg = (graphs_store.get(job_id) or {}).get("kg")
-        apply_diagram_reconstruction(node, result, kg=kg)
+        apply_diagram_reconstruction(node, dict(result, target_lang=body.target_lang), kg=kg)
         _persist_doc(job_id, doc)
         audit_logger.log(
             "DIAGRAM_RECONSTRUCTED",
@@ -2120,16 +2139,25 @@ def create_app() -> FastAPI:
         target_lang: str,
         force: bool,
         ctx: Any = None,
+        page_indices: Optional[List[int]] = None,
+        preserve_geometry: bool = False,
     ) -> Dict[str, Any]:
         from src.assembler.diagram_reconstructor import (
             apply_diagram_reconstruction,
+            has_diagram_translation,
             reconstruct_diagram,
         )
+        from src.assembler.diagram_labels import localize_diagram_labels
 
         doc = _settled_doc(job_id)
         diagrams = _collect_diagrams(doc)
+        if page_indices is not None:
+            pages = set(page_indices)
+            diagrams = [n for n in diagrams if n.visual_layout and n.visual_layout.page_or_screen_index in pages]
         kg = (graphs_store.get(job_id) or {}).get("kg")
         reconstructed = failed = skipped = not_diagrams = 0
+        localized = labels_translated = 0
+        unsaved = 0
         total = len(diagrams)
         for idx, node in enumerate(diagrams, 1):
             if ctx is not None:
@@ -2137,8 +2165,18 @@ def create_app() -> FastAPI:
                     break
                 await ctx.set_progress(idx / total, message=f"Реконструкция схем: {idx}/{total}")
             vl = getattr(node, "visual_layout", None)
+            metadata = node.metadata or {}
+            already_localized = target_lang in (metadata.get("diagram_label_localizations") or {})
+            if preserve_geometry and (metadata.get("diagram_verified") or (already_localized and not force)):
+                skipped += 1
+                continue
+            if not preserve_geometry and not force and (
+                has_diagram_translation(node, target_lang) or metadata.get("diagram_not_a_diagram")
+            ):
+                skipped += 1
+                continue
             bb = getattr(vl, "bounding_box", None) if vl else None
-            if bb is not None:
+            if bb is not None and not preserve_geometry:
                 bw = float(bb.x1) - float(bb.x0)
                 bh = float(bb.y1) - float(bb.y0)
                 if bw < 0.12 or bh < 0.08 or (bw * bh) < 0.015:
@@ -2146,6 +2184,20 @@ def create_app() -> FastAPI:
                     continue
             try:
                 png = await _render_diagram_crop_png(job_id, doc, node)
+                if preserve_geometry:
+                    result = await asyncio.to_thread(localize_diagram_labels, node, png, target_lang)
+                    if result is None:
+                        failed += 1
+                        continue
+                    node.metadata = node.metadata or {}
+                    node.metadata.setdefault("diagram_label_localizations", {})[target_lang] = result
+                    localized += int(bool(result["labels"]))
+                    labels_translated += len(result["labels"])
+                    unsaved += 1
+                    if unsaved >= 12:
+                        _persist_doc(job_id, doc)
+                        unsaved = 0
+                    continue
                 labels = [
                     str(lbl.get("text") or "").strip()
                     for lbl in (getattr(node, "labels", None) or [])
@@ -2164,15 +2216,22 @@ def create_app() -> FastAPI:
                     failed += 1
                 elif result.get("not_a_diagram"):
                     not_diagrams += 1
+                    if not metadata.get("diagram_model"):
+                        node.metadata = dict(metadata, diagram_not_a_diagram=True)
+                        unsaved += 1
                 else:
-                    apply_diagram_reconstruction(node, result, kg=kg)
+                    apply_diagram_reconstruction(node, dict(result, target_lang=target_lang), kg=kg)
                     reconstructed += 1
+                    unsaved += 1
+                if unsaved >= 12:
+                    _persist_doc(job_id, doc)
+                    unsaved = 0
             except Exception:
                 failed += 1
                 logging.getLogger(__name__).exception(
                     "Failed to reconstruct diagram %s for job %s", node.id, job_id
                 )
-        if reconstructed:
+        if unsaved:
             _persist_doc(job_id, doc)
         return {
             "status": "completed",
@@ -2181,6 +2240,8 @@ def create_app() -> FastAPI:
             "failed": failed,
             "skipped": skipped,
             "not_diagrams": not_diagrams,
+            "localized": localized,
+            "labels_translated": labels_translated,
         }
 
     @app.post("/api/v1/jobs/{job_id}/diagrams/reconstruct-all")
@@ -2197,6 +2258,8 @@ def create_app() -> FastAPI:
                     "job_id": job_id,
                     "target_lang": body.target_lang,
                     "force": body.force,
+                    "page_indices": body.page_indices,
+                    "preserve_geometry": body.preserve_geometry,
                 },
                 priority=40,
                 max_attempts=2,
@@ -2204,7 +2267,8 @@ def create_app() -> FastAPI:
                 tags=[f"doc:{job_id}", "reconstruct_diagrams"],
             )
             return {"status": "queued", "job_id": job_id, "task_id": task_id}
-        return await _do_reconstruct_all(job_id, body.target_lang, body.force)
+        return await _do_reconstruct_all(job_id, body.target_lang, body.force, page_indices=body.page_indices,
+                                         preserve_geometry=body.preserve_geometry)
 
     async def _render_block_png(job_id: str, doc: KnowledgeDocument, node: Any) -> bytes:
         """Render a block's source page region to PNG bytes (for /infer agents)."""
@@ -3360,6 +3424,8 @@ def create_app() -> FastAPI:
             str(payload.get("target_lang") or "Russian"),
             bool(payload.get("force", False)),
             ctx=ctx,
+            page_indices=payload.get("page_indices"),
+            preserve_geometry=bool(payload.get("preserve_geometry")),
         )
 
     async def _pjk_handle_assemble(

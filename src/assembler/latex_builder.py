@@ -20,6 +20,7 @@ from contextvars import ContextVar
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.analyzers.ocr.rules import is_ocr_no_text_response
 from src.security.manager import Capability, get_security_manager
 from src.krm.models import (
     AlgorithmBlock,
@@ -60,14 +61,18 @@ _PREAMBLE = r"""\documentclass[11pt]{book}
 \usepackage{amsmath}
 \usepackage{amsthm}
 \usepackage{graphicx}
+\usepackage{fvextra}
 % Recognized tables can contain \degree, including inside math mode.
 \providecommand{\degree}{\ensuremath{{}^{\circ}}}
-% Keep a recognized tabular at its natural width whenever it fits.
+% Fit a recognized tabular within the text area, including very tall indexes.
 \newsavebox{\kaeTableBox}
 \newcommand{\kaeFitTable}[1]{%
   \sbox{\kaeTableBox}{#1}%
   \ifdim\wd\kaeTableBox>\linewidth
-    \resizebox{\linewidth}{!}{\usebox{\kaeTableBox}}%
+    \sbox{\kaeTableBox}{\resizebox{\linewidth}{!}{\usebox{\kaeTableBox}}}%
+  \fi
+  \ifdim\dimexpr\ht\kaeTableBox+\dp\kaeTableBox\relax>.94\textheight
+    \resizebox*{!}{.94\textheight}{\usebox{\kaeTableBox}}%
   \else
     \usebox{\kaeTableBox}%
   \fi}
@@ -86,9 +91,10 @@ _PREAMBLE = r"""\documentclass[11pt]{book}
 % "Division by 0". Such a dimension is left at its own size (scale 1).
 \makeatletter
 \let\kae@Gscale@div\Gscale@div
+\newdimen\kae@scale@denominator
 \def\Gscale@div#1#2#3{%
-  \setlength\dimen@{#3}%
-  \ifdim\dimen@=\z@ \def#1{1}\else \kae@Gscale@div#1{#2}{#3}\fi}
+  \setlength\kae@scale@denominator{#3}%
+  \ifdim\kae@scale@denominator=\z@ \def#1{1}\else \kae@Gscale@div#1{#2}{#3}\fi}
 \makeatother
 \usepackage{array}
 \usepackage{multirow}
@@ -110,7 +116,9 @@ _PREAMBLE = r"""\documentclass[11pt]{book}
 \usepackage{sectsty}
 \setmainfont{DejaVu Serif}
 \newfontfamily\cyrillicfont{DejaVu Serif}
+\newfontfamily\cyrillicfontsf{DejaVu Sans}
 \setmonofont{DejaVu Sans Mono}
+\newfontfamily\cyrillicfonttt{DejaVu Sans Mono}
 % TeX Gyre Termes (fonts-texgyre, installed in the Docker image
 % specifically for this) is a metric-compatible OTF clone of Times -
 % much closer to a scanned source page's own Times-Roman than either
@@ -308,6 +316,13 @@ _LANG_ALIASES: Dict[str, Tuple[str, ...]] = {
 
 _INK_ASSET_DIR: ContextVar[Optional[str]] = ContextVar("_INK_ASSET_DIR", default=None)
 _SOURCE_PDF_PATH: ContextVar[Optional[str]] = ContextVar("_SOURCE_PDF_PATH", default=None)
+_TOC_TARGETS: ContextVar[Dict[str, int]] = ContextVar("_TOC_TARGETS", default={})
+_INDEX_TARGETS: ContextVar[Dict[str, int]] = ContextVar("_INDEX_TARGETS", default={})
+_INDEX_BLOCKS: ContextVar[frozenset[str]] = ContextVar("_INDEX_BLOCKS", default=frozenset())
+_INDEX_REFERENCE_LINE = re.compile(
+    r"(?P<term>\S.*?\s+[—–]\s+)(?P<refs>\d{1,4}(?:\s*[-–]\s*\d{1,4})?"
+    r"(?:\s*,\s*\d{1,4}(?:\s*[-–]\s*\d{1,4})?)*)\s*\.?\s*$"
+)
 
 
 def _lookup_translation_segment(
@@ -377,6 +392,8 @@ def _translated(node: Any, fallback: str, target_lang: str) -> str:
     RFC 0021: the source is never mutated; translations live under
     metadata['translations'][lang]. Rendering picks the translation when available.
     """
+    if is_ocr_no_text_response(fallback or ""):
+        return ""
     if not target_lang:
         return fallback
     md = getattr(node, "metadata", None) or {}
@@ -387,12 +404,29 @@ def _translated(node: Any, fallback: str, target_lang: str) -> str:
         return ""
     if seg and seg.get("target_text"):
         txt = str(seg["target_text"])
+        if is_ocr_no_text_response(txt):
+            return fallback
         if len(fallback) <= 120 and _SELF_CORRECT_OUT.search(txt):
             cleaned = _SELF_CORRECT_OUT.sub("", txt).strip()
             if cleaned:
                 txt = cleaned
         return _short_ru_fallback(txt, target_lang)
     return _short_ru_fallback(fallback, target_lang)
+
+
+def _reviewed_code_listing(node: CodeBlock, target_lang: str) -> str:
+    """Use a reviewed Z80 listing translation only when its instructions match."""
+    from src.assembler.translator import _is_reviewed, _segment, _sha
+
+    if node.programming_language != "z80" or not target_lang:
+        return ""
+    segment = _segment(node, target_lang)
+    if not _is_reviewed(segment) or (segment.get("lineage") or {}).get("input_hash") != _sha(node.code_text or ""):
+        return ""
+    translated = segment.get("target_text") or ""
+    source_lines = [line.split(";", 1)[0] for line in (node.code_text or "").splitlines()]
+    translated_lines = [line.split(";", 1)[0] for line in translated.splitlines()]
+    return translated if source_lines == translated_lines else ""
 
 
 def _toc_entry_text(node: TocEntryBlock, target_lang: str) -> Tuple[str, str]:
@@ -404,6 +438,30 @@ def _toc_entry_text(node: TocEntryBlock, target_lang: str) -> Tuple[str, str]:
         return text, ""
     title, translated_description = split_toc_text(text)
     return title, translated_description or description
+
+
+def _page_link(text: str, page: Optional[int]) -> str:
+    return text if page is None else f"\\hyperlink{{kae-page-{page}}}{{{text}}}"
+
+
+def _toc_link(node: TocEntryBlock, text: str) -> str:
+    return _page_link(text, _TOC_TARGETS.get().get(node.id))
+
+
+def _index_paragraph(text: str, original: str) -> str:
+    targets = _INDEX_TARGETS.get()
+    raw_numbers = set(re.findall(r"\b\d{1,4}\b", original))
+    lines = []
+    for line in text.splitlines():
+        match = _INDEX_REFERENCE_LINE.fullmatch(line.strip())
+        if match and set(re.findall(r"\d+", match["refs"])) <= raw_numbers:
+            refs = [ref.strip() for ref in match["refs"].split(",")]
+            line = _esc(match["term"]) + ", ".join(_page_link(_esc(ref), targets.get(ref)) for ref in refs)
+        else:
+            line = _esc(line)
+        if line:
+            lines.append(line)
+    return r"\par ".join(lines)
 
 
 def build_latex(
@@ -447,7 +505,11 @@ def build_latex(
                 if target_lang
                 else ""
             )
-            return _PREAMBLE + lang_setup + assemble_pages(doc, target_lang) + _POSTAMBLE
+            preamble = _PREAMBLE
+            if target_lang:
+                preamble = preamble.replace(r"\begin{document}",
+                    "\\usepackage[hidelinks,unicode]{hyperref}\n\\usepackage{bookmark}\n\\begin{document}")
+            return preamble + lang_setup + assemble_pages(doc, target_lang) + _POSTAMBLE
         return _build_linear_latex(doc, target_lang)
     finally:
         _SOURCE_PDF_PATH.reset(src_token)
@@ -493,6 +555,8 @@ def render_node(
         return  # RFC 0001 §2.4
     if image := _reviewed_source_scan(node, target_lang):
         width = node.visual_layout.bounding_box.width
+        if (node.metadata or {}).get("reviewed_source_region"):
+            width = 0.96
         body.append(
             "\\begin{center}\n"
             f"\\includegraphics[width={width:.3f}\\linewidth,height=.8\\textheight,keepaspectratio]{{{image}}}\n"
@@ -523,11 +587,11 @@ def render_node(
                     body.append(f"\\bibitem{{{key}}} {raw}\n")
                 body.append("\\end{thebibliography}\n")
                 return
-        if node.title and not target_lang and _printed_lines(node):
+        if title_txt and not target_lang and _printed_lines(node):
             # A heading read off a scanned page's print (HeadingAnalyzer)
             # is set as printed, as its paragraphs are.
             body.append(_printed_block(node, target_lang, column_left))
-        elif node.title and node.semantic_type != DOCUMENT_CONTAINER:
+        elif title_txt and node.semantic_type != DOCUMENT_CONTAINER:
             # the container that stands for the document has no heading of
             # its own: set as one, a scan's page opened with "Chapter 1"
             # and its file's name
@@ -556,9 +620,16 @@ def render_node(
     elif isinstance(node, BlankPageBlock):
         body.append("\\clearpage\n")
     elif isinstance(node, CodeBlock):
-        # Atomic block: verbatim, never reflowed/split (RFC 0007 §5.2).
-        code = node.code_text or ""
-        body.append("\\begin{verbatim}\n" + code + "\n\\end{verbatim}\n")
+        reviewed = _reviewed_code_listing(node, target_lang)
+        code = reviewed or node.code_text or ""
+        # Keep literal characters and original line breaks while allowing a
+        # long OCR line to wrap at the page margin in the translated PDF.
+        if target_lang and r"\end{Verbatim}" not in code:
+            compact = r",fontsize=\footnotesize,baselinestretch=0.84" if reviewed else ""
+            body.append(f"\\begin{{Verbatim}}[breaklines,breakanywhere,breaksymbolleft={{}}{compact}]\n"
+                        + code + "\n\\end{Verbatim}\n")
+        else:
+            body.append("\\begin{verbatim}\n" + code + "\n\\end{verbatim}\n")
     elif isinstance(node, CaptionBlock):
         cap = _esc(_translated(node, node.caption_text or "", target_lang))
         if cap and _printed_lines(node) and _translated(node, node.caption_text, target_lang) == node.caption_text:
@@ -636,7 +707,7 @@ def render_node(
         left = f"{num}~{title}" if num else title
         if page:
             body.append(
-                f"\\noindent {left}\\dotfill {page}\\\\\n"
+                f"\\noindent {_toc_link(node, left)}\\dotfill {_toc_link(node, page)}\\\\\n"
             )
         else:
             body.append(f"\\noindent {left}\\\\\n")
@@ -674,7 +745,7 @@ def render_node(
     elif isinstance(node, FigureBlock) and _figure_ink(node):
         # A figure of a scanned page, drawn from its own ink where it printed
         # (DiagramDetectorAnalyzer) - its caption is a block of its own
-        body.append(_printed_figure(node, column_left))
+        body.append(_printed_figure(node, column_left, target_lang=target_lang))
     elif isinstance(node, FigureBlock):
         # The linear builder has no image pipeline — page-aware assembly renders
         # the source region. Emit a valid framed placeholder with whatever
@@ -706,11 +777,12 @@ def render_node(
             render(child, depth + 1)
         body.append("\\end{minipage}\n")
     elif isinstance(node, IndexEntryBlock):
-        refs = ", ".join(_esc(r) for r in node.page_refs) if node.page_refs else ""
+        refs = ", ".join(_page_link(_esc(r), _INDEX_TARGETS.get().get(r)) for r in node.page_refs)
         body.append(f"\\noindent {_esc(node.term)}\\dotfill {refs}\\\\\n")
     elif isinstance(node, ParagraphBlock):
-        raw_txt = _translated(node, _para_text(node), target_lang)
-        txt = _esc(raw_txt)
+        source_txt = _para_text(node)
+        raw_txt = _translated(node, source_txt, target_lang)
+        txt = _index_paragraph(raw_txt, source_txt) if node.id in _INDEX_BLOCKS.get() else _esc(raw_txt)
         printed = _printed_lines(node)
         if not txt:
             pass
@@ -810,10 +882,10 @@ def _diagram_tikz(block: Any, target_lang: str) -> str:
     """Return reconstructed vector TikZ for a translated DiagramBlock, if any."""
     if not target_lang or not isinstance(block, FigureBlock):
         return ""
-    md = getattr(block, "metadata", None) or {}
-    tikz = str(md.get("diagram_tikz") or "").strip()
-    if "\\begin{tikzpicture}" in tikz and "\\end{tikzpicture}" in tikz:
-        return tikz
+    from src.assembler.diagram_reconstructor import has_diagram_translation
+
+    if has_diagram_translation(block, target_lang):
+        return str(block.metadata["diagram_tikz"]).strip()
     return ""
 
 
@@ -864,7 +936,10 @@ _ESCAPED_TABLE_NEWLINE = re.compile(r"(\\begin\{tabular\}\s*\{[lcr|]+\})\\n(?=[A
 
 
 def _reviewed_source_scan(node: Any, target_lang: str) -> Optional[str]:
-    translations = (getattr(node, "metadata", None) or {}).get("translations") or {}
+    md = getattr(node, "metadata", None) or {}
+    if target_lang and md.get("reviewed_source_region"):
+        return _crop_source_figure_png(node, min_size_pt=1.0)
+    translations = md.get("translations") or {}
     segment = _lookup_translation_segment(translations, target_lang) or {}
     if segment.get("disposition") == "scan":
         # Reviewed fragments may cover only one small printed line.
@@ -884,7 +959,19 @@ def _recognized_table_tex(table: TableBlock, latex: str) -> str:
         if image:
             return rf"\includegraphics[width=\linewidth,height=.8\textheight,keepaspectratio]{{{image}}}"
         safe = _ESCAPED_TABLE_NEWLINE.sub(r"\1" + "\n", safe)
-    return _repair_alignment_columns(safe)
+    safe = _repair_alignment_columns(safe)
+    widths = (table.metadata or {}).get("table_column_widths")
+    match = re.match(r"(\\begin\{tabular\}\s*\{)([lcr|]+)\}", safe)
+    if (match and isinstance(widths, list) and len(widths) == len(match[2].replace("|", ""))
+            and all(w is None or isinstance(w, (int, float)) and 0 < w <= 0.9 for w in widths)
+            and sum(w or 0 for w in widths) <= 0.9):
+        sizes = iter(widths)
+        columns = []
+        for kind in match[2]:
+            width = None if kind == "|" else next(sizes)
+            columns.append(kind if width is None else f"p{{{width:.3f}\\linewidth}}")
+        safe = match[1] + "".join(columns) + "}" + safe[match.end():]
+    return safe
 
 
 def _render_recognized_table(table: TableBlock, latex: str) -> str:
@@ -1272,7 +1359,23 @@ def _figure_ink(block: Any) -> Optional[Dict[str, Any]]:
             if isinstance(block, FigureBlock) else None)
 
 
-def _printed_figure(block: Any, column_left: Optional[float] = None) -> str:
+def _printed_diagram_labels(block: Any, target_lang: str, page_w: float, page_h: float,
+                            origin: Tuple[float, float]) -> str:
+    metadata = getattr(block, "metadata", None) or {}
+    localized = _lookup_translation_segment(metadata.get("diagram_label_localizations") or {}, target_lang) or {}
+    out = []
+    for label in localized.get("labels") or []:
+        x0, y0, x1, y1 = label["box"]
+        width, height = (x1-x0)*page_w, (y1-y0)*page_h
+        x, y = x0*page_w-origin[0], origin[1]-y0*page_h
+        text = _esc(label["text"])
+        out.append(f"\\node[anchor=north west,fill=white,inner sep=0pt,outer sep=0pt] "
+                   f"at ({x:.2f}mm,{y:.2f}mm) "
+                   f"{{\\resizebox*{{{width:.2f}mm}}{{{height:.2f}mm}}{{\\strut\\sffamily {text}}}}};\n")
+    return "".join(out)
+
+
+def _printed_figure(block: Any, column_left: Optional[float] = None, *, target_lang: str = "") -> str:
     """A figure drawn from its own ink (_scan_ink) as a block in the flow,
     as _printed_block sets a paragraph: as wide and tall as it printed,
     as far in from the flow's edge as it printed in from its column's."""
@@ -1284,6 +1387,7 @@ def _printed_figure(block: Any, column_left: Optional[float] = None) -> str:
         "\\par\\noindent\\begin{tikzpicture}\n"
         f"\\useasboundingbox (0,0) rectangle ({x1 - left:.2f}mm,{top - bottom:.2f}mm);\n"
         + _scan_ink(ink, page_w, page_h, (left, top), "")
+        + _printed_diagram_labels(block, target_lang, page_w, page_h, (left, top))
         + "\\end{tikzpicture}\\par\n"
     )
 
@@ -1484,12 +1588,13 @@ def _printed_nodes(block: Any, target_lang: str, page_w: float, page_h: float,
         # line boxed to its printed width.
         pen = "color={rgb,255:red,%d;green,%d;blue,%d}, " % tuple(line["rgb"]) if line.get("rgb") else ""
         for (px, pw, piece, _, bold, italic, scan, letters), ink, face in zip(pieces, inks, faces):
+            linked = isinstance(block, TocEntryBlock) and block.id in _TOC_TARGETS.get() and line["part"] in ("title", "page")
             weight = ("\\bfseries " if bold else "") + ("\\itshape " if italic else "")
             style = f"{colour}{face}\\fontsize{{{size:.2f}}}{{{size * 1.2:.2f}}}\\selectfont {weight}{spread}"
             py = y_mm + skew * (px - x_mm)
             placed = _set_letters(piece, letters, line["face"], bold, italic, size_bp, outline_mm) \
                 if letters and face and not scan else None
-            if placed:
+            if placed and not linked:
                 # each letter where it printed, as wide as its ink
                 start, body = placed
                 out.append(
@@ -1497,7 +1602,7 @@ def _printed_nodes(block: Any, target_lang: str, page_w: float, page_h: float,
                     f"at ({start - origin[0]:.2f}mm, {origin[1] - py:.2f}mm) {{{style}{body}}};\n"
                 )
                 continue
-            if scan:
+            if scan and not linked:
                 # its print's ink, its text over it unseen - for what reads it
                 out.append(_scan_ink(scan, page_w, page_h, origin, pen))
                 out.append(
@@ -1513,6 +1618,8 @@ def _printed_nodes(block: Any, target_lang: str, page_w: float, page_h: float,
                 scale = (pw - 2 * outline_mm) / (inked * size_bp / _BP_PER_MM)
                 px, pw = px + outline_mm - lead * size_bp / _BP_PER_MM * scale, advance * size_bp / _BP_PER_MM * scale
             body = f"\\resizebox{{{pw:.2f}mm}}{{\\height}}{{{_esc(piece)}}}" if pw else _esc(piece)
+            if linked:
+                body = _toc_link(block, body)
             out.append(
                 f"  \\node[anchor=base west, inner sep=0pt, rotate={turn:.3f}] "
                 f"at ({px - origin[0]:.2f}mm, {origin[1] - py:.2f}mm) {{{style}{body}}};\n"

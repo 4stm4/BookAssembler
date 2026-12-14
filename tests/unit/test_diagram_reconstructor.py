@@ -10,6 +10,7 @@ from src.assembler.diagram_reconstructor import (
     normalize_diagram_model,
     reconstruct_diagram,
 )
+from src.assembler.diagram_labels import label_candidates
 from src.assembler.latex_builder import build_latex
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.krm.models import (
@@ -244,6 +245,28 @@ def test_reconstructed_diagram_can_leave_title_to_the_caption(model, has_inline_
 
     assert r"\node {Начало}" in tex
     assert ("External caption" in tex) is has_inline_title
+
+
+def test_label_translation_keeps_source_ink_and_rejects_boxes_crossing_a_wire():
+    runs = [[13, 12, 16], [14, 12, 16], [45, 35, 90]]
+    block = DiagramBlock(
+        labels=[{"text": "Data Flow", "x0": 0.1, "y0": 0.1, "x1": 0.3, "y1": 0.2},
+                {"text": "Crossing wire", "x0": 0.5, "y0": 0.4, "x1": 0.8, "y1": 0.5}],
+        metadata={"printed_ink": {"shape": [100, 100], "box": [0, 0, 1, 1], "runs": runs}},
+    )
+    candidates = label_candidates(block)
+    assert list(candidates) == [0]
+    block.metadata["diagram_label_localizations"] = {"Russian": {"labels": [
+        {"index": 0, "text": "Поток данных", **candidates[0]},
+    ]}}
+    doc = KnowledgeDocument(root_containers=[ContainerUnit(children=[block])])
+
+    translated = build_latex(doc, "Russian")
+    source = build_latex(doc, "")
+
+    assert r"\strut\sffamily Поток данных" in translated
+    assert "Поток данных" not in source
+    assert block.metadata["printed_ink"]["runs"] == runs
 
 
 def test_diagram_vectorizer_router_vision_fallback(monkeypatch):

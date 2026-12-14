@@ -554,6 +554,7 @@ def reconstruct_diagram(
             # Re-derive deterministic Mermaid/TikZ so style improvements take effect immediately.
             cached["mermaid"] = model_to_mermaid(cm)
             cached["tikz"] = model_to_tikz(cm)
+            cached["target_lang"] = target_lang
             return cached
 
     prompt = _build_prompt(clean_labels, caption, target_lang)
@@ -595,6 +596,7 @@ def reconstruct_diagram(
         "tikz": model_to_tikz(normalized),
         "summary": normalized["summary"],
         "agent_model": model or "",
+        "target_lang": target_lang,
         "verified": False,
     }
     _cache_write(key, result)
@@ -670,6 +672,22 @@ def apply_diagram_reconstruction(
     node.metadata["diagram_summary"] = result.get("summary", "")
     node.metadata["diagram_agent_model"] = result.get("agent_model", "")
     node.metadata["diagram_verified"] = bool(result.get("verified", False))
+    if result.get("target_lang"):
+        node.metadata["diagram_target_lang"] = result["target_lang"]
+    node.metadata.pop("diagram_not_a_diagram", None)
 
     if kg is not None:
         sync_diagram_model_to_kg(node, result["model"], kg)
+
+
+def has_diagram_translation(node: Any, target_lang: str) -> bool:
+    from src.assembler.latex_builder import _lookup_translation_segment
+
+    metadata = getattr(node, "metadata", None) or {}
+    if _lookup_translation_segment(metadata.get("diagram_label_localizations") or {}, target_lang) is not None:
+        return False
+    tikz = str(metadata.get("diagram_tikz") or "")
+    if r"\begin{tikzpicture}" not in tikz or r"\end{tikzpicture}" not in tikz:
+        return False
+    lang = metadata.get("diagram_target_lang")
+    return not lang or bool(_lookup_translation_segment({lang: {"present": True}}, target_lang))

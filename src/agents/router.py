@@ -516,6 +516,10 @@ def call_infer(
         }
         if b64 is not None:
             body["images"] = [b64]
+            if model and model.casefold().split(":", 1)[0] == "gemma4":
+                # Gemma can exhaust the image task's output budget on thinking
+                # and return an empty transcription in `response`.
+                body["think"] = False
         payload = json.dumps(body).encode()
         try:
             req = urllib.request.Request(

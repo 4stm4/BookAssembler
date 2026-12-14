@@ -18,6 +18,18 @@ from src.krm.models import (
 _OCR_TEXT_FIELD = re.compile(r'\{\s*"text"\s*:\s*')
 _OCR_BBOX_FIELD = re.compile(r'\s*,\s*"bbox"\s*:\s*\[')
 _JSON_DECODER = json.JSONDecoder()
+_NO_TEXT_RESPONSE = re.compile(
+    r"\s*(?:(?:страница|изображение)(?:\s+кажется)?\s+пуст(?:ая|ой|ое|ым)"
+    r"\s*[,.;—–-]?\s*)?(?:нет читаемого текста|читаемый текст отсутствует)\.?\s*"
+    r"|\s*(?:(?:the )?(?:page|image) (?:is|appears) (?:blank|empty)\s*[.,;:—–-]?\s*)?"
+    r"(?:no (?:readable|legible|visible) text(?: (?:is )?(?:present|found|detected))?)\.?\s*",
+    re.I,
+)
+
+
+def is_ocr_no_text_response(text: str) -> bool:
+    """Distinguish a model's empty-result message from transcribed text."""
+    return _NO_TEXT_RESPONSE.fullmatch(text) is not None
 
 
 def recover_truncated_ocr_text(record: str) -> Optional[str]:
@@ -152,10 +164,10 @@ def _parse_ocr(
     for row in rows:
         if isinstance(row, dict):
             line = str(row.get("text") or "").strip()
-            if line:
+            if line and not is_ocr_no_text_response(line):
                 out.append((line, _rect_from(row.get("bbox"), page_box, scale=scale),
                             _style_from(row)))
-        elif isinstance(row, str) and row.strip():
+        elif isinstance(row, str) and row.strip() and not is_ocr_no_text_response(row):
             out.append((row.strip(), None, None))
     return out
 

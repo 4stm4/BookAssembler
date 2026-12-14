@@ -52,6 +52,39 @@ def _paras(slot):
     return [b for b in slot.blocks if isinstance(b, ParagraphBlock)]
 
 
+def test_reconstructed_contents_links_to_source_page_destination():
+    entry = TocEntryBlock(entry_text="Registers", target_page=3, page_label="12",
+                         visual_layout=_para("", page=0).visual_layout)
+    missing = TocEntryBlock(entry_text="Missing", target_page=4, page_label="13",
+                           visual_layout=_para("", page=0, y0=0.2, y1=0.3).visual_layout)
+    doc = _doc(ContainerUnit(children=[entry, missing, _para("Target", page=3)]))
+    doc.metadata = {"toc_folio_note": {"Russian": "Номера печатного издания"}}
+
+    tex = assemble_pages(doc, target_lang="Russian")
+
+    assert r"\bookmark[dest=kae-page-3,level=0]{Registers}" in tex
+    assert r"\hyperlink{kae-page-3}{Registers ... 12}" in tex
+    assert r"\hypertarget{kae-page-3}{}" in tex
+    assert "kae-page-4" not in tex
+    assert tex.count("Номера печатного издания") == 1
+
+
+def test_reviewed_index_links_only_references_found_in_original_text():
+    first = TocEntryBlock(entry_text="Registers", target_page=3, page_label="13",
+                          visual_layout=_para("", page=0).visual_layout)
+    second = TocEntryBlock(entry_text="Flags", target_page=4, page_label="14",
+                           visual_layout=_para("", page=0, y0=0.2, y1=0.3).visual_layout)
+    index = _para("Working register — 13", page=2)
+    index.metadata = {"translations": {"Russian": {"target_text": "Регистр — 13"}}}
+    doc = _doc(ContainerUnit(children=[first, second, index, _para("Target", page=3),
+                                        _para("Other target", page=4)]))
+    doc.metadata = {"reviewed_index_pages": [2]}
+
+    assert r"Регистр — \hyperlink{kae-page-3}{13}" in assemble_pages(doc, "Russian")
+    index.metadata["translations"]["Russian"]["target_text"] = "Регистр — 14"
+    assert r"Регистр — \hyperlink" not in assemble_pages(doc, "Russian")
+
+
 class TestGroupByPage:
     def test_groups_blocks_by_page(self):
         c = ContainerUnit(title="ch1", children=[

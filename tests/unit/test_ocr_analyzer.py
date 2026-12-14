@@ -267,6 +267,15 @@ def test_parse_ocr_accepts_a_json_array_in_a_fence():
     assert [t for t, _, _ in _parse_ocr(answer, PAGE)] == ["A"]
 
 
+def test_ocr_empty_result_messages_are_not_document_lines():
+    answer = ('{"text":"The page appears blank — no readable text."}\n'
+              'Изображение пустое; читаемый текст отсутствует.\n'
+              'The flag is set if no readable text was found.')
+    assert [text for text, _, _ in _parse_ocr(answer, PAGE)] == [
+        "The flag is set if no readable text was found.",
+    ]
+
+
 def test_truncated_ocr_row_preserves_only_its_complete_text():
     answer = (
         '{"text": "First line", "bbox": [10, 20, 210, 40]}\n'
