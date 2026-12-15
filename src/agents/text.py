@@ -36,16 +36,20 @@ def _edge_generate(prompt: str, host: Optional[str] = None,
                    model: Optional[str] = None,
                    timeout: Optional[int] = None) -> Optional[str]:
     """Generate on the edge cluster's ollama."""
-    payload = json.dumps({
-        "model": model or EDGE_MODEL,
+    model_name = model or EDGE_MODEL
+    body = {
+        "model": model_name,
         "prompt": prompt,
         "stream": False,
         # RFC 0012 §3.1: deterministic LLM calls.
         "options": {"temperature": 0.0, "seed": 42, "num_predict": EDGE_NUM_PREDICT},
         "keep_alive": "10m",
-    }).encode()
+    }
+    if model_name.casefold().split(":", 1)[0] == "gemma4":
+        # Return usable text before reasoning can consume the output budget.
+        body["think"] = False
     req = urllib.request.Request(
-        f"{host or EDGE_URL}/api/generate", data=payload,
+        f"{host or EDGE_URL}/api/generate", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
     try:

@@ -383,7 +383,7 @@ def _assemble_slots(pages: Dict[int, PageSlot], target_lang: str, destinations: 
                   layout, len(slot.blocks),
                   ", ".join(sorted({type(b).__name__ for b in slot.blocks})))
         if layout == "blank":
-            parts.append(anchor + ("\\null\n" if anchor else "") + "\\clearpage\n")
+            parts.append(anchor + "\\thispagestyle{empty}\n\\null\n\\clearpage\n")
         elif layout == "positional" and not (
             target_lang
             and (

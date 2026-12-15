@@ -559,10 +559,9 @@ def call_infer(
         }
         if b64 is not None:
             body["images"] = [b64]
-            if model and model.casefold().split(":", 1)[0] == "gemma4":
-                # Gemma can exhaust the image task's output budget on thinking
-                # and return an empty transcription in `response`.
-                body["think"] = False
+        if model and model.casefold().split(":", 1)[0] == "gemma4":
+            # Thinking can use the full budget and leave an empty response.
+            body["think"] = False
         try:
             # On an ARM CPU a long text reply takes minutes, not seconds.
             return _ollama_generate(host, body, timeout or 120).get("response", "")

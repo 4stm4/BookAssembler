@@ -8,7 +8,8 @@ from src.assembler import latex_builder
 from src.assembler.source_review import preserve_source_region
 from src.assembler.translator import _sha
 from src.krm.models import (
-    CaptionBlock, CodeBlock, ContainerUnit, FormulaBlock, KnowledgeDocument, NormalizedRect,
+    CaptionBlock, CodeBlock, ContainerUnit, FormulaBlock, KnowledgeDocument, ListBlock,
+    ListItemBlock, NormalizedRect,
     ParagraphBlock, StyledTextSpan, StyleDescriptor, TableBlock, TextLineInline,
     VisualLayout,
 )
@@ -61,6 +62,30 @@ def test_recognized_degree_uses_document_preamble():
     assert r"\providecommand{\degree}{\ensuremath{{}^{\circ}}}" in tex
     assert table_latex in tex
 
+
+@pytest.mark.parametrize(("style", "label"), [("alpha", r"\alph*)"), ("roman", r"\roman*.")])
+def test_custom_enumeration_loads_its_package(style, label):
+    paragraph = ParagraphBlock(inlines=[TextLineInline(spans=[StyledTextSpan(text="Пункт списка")])])
+    items = ListBlock(list_style=style, items=[ListItemBlock(content=[paragraph])])
+    doc = KnowledgeDocument(root_containers=[ContainerUnit(children=[items])])
+
+    tex = latex_builder.build_latex(doc, "Russian")
+
+    assert r"\usepackage{enumitem}" in tex
+    assert rf"\begin{{enumerate}}[label={label}]" in tex
+
+
+@pytest.mark.parametrize("page_aware", [False, True])
+def test_missing_math_and_han_glyphs_get_a_printable_font(page_aware):
+    paragraph = ParagraphBlock(inlines=[TextLineInline(spans=[StyledTextSpan(text="⟦𝑥⟧ ∅ 伯")])])
+    doc = KnowledgeDocument(root_containers=[ContainerUnit(children=[paragraph])])
+
+    tex = latex_builder.build_latex(doc, "Russian", page_aware=page_aware)
+
+    assert r"\newfontfamily\kaeUnicodeMathFont{Latin Modern Math}" in tex
+    assert r"\newfontfamily\kaeCjkFont{Noto Serif CJK SC}" in tex
+    assert r"\newunicodechar{𝑥}{\kaeUnicodeGlyph{\kaeUnicodeMathFont}{1D465}}" in tex
+    assert r"\newunicodechar{伯}{\kaeUnicodeGlyph{\kaeCjkFont}{4F2F}}" in tex
 
 def test_recognized_table_wraps_reviewed_prose_column():
     table = TableBlock(metadata={"latex": r"\begin{tabular}{|l|l|} Name & Description \end{tabular}",

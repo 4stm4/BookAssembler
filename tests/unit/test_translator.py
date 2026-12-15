@@ -17,6 +17,8 @@ from src.krm.models import (
     ContainerUnit,
     DiagramBlock,
     KnowledgeDocument,
+    ListBlock,
+    ListItemBlock,
     NormalizedRect,
     ParagraphBlock,
     StyledTextSpan,
@@ -24,6 +26,7 @@ from src.krm.models import (
     TableCell,
     TextLineInline,
     TocEntryBlock,
+    UnknownBlock,
     VisualLayout,
 )
 
@@ -77,6 +80,15 @@ def test_duplicate_heading_after_model_commentary_keeps_the_translation():
 
     assert seg(section)["target_text"] == "Заголовок"
     assert seg(section)["lineage"]["output_hash"] == T._sha("Заголовок")
+
+
+def test_glossed_examples_keep_the_data_and_translate_the_free_meaning():
+    source = '(12) qayna=mi yesterday=direct ‘They came back yesterday.’ [Author 2003, ex. 12]'
+    translated = '(12) qayna=mi yesterday=direct «Они вернулись вчера.» [Author 2003, ex. 12]'
+    assert T._rejection(source, translated, RU) is None
+    assert T._rejection(source, source, RU) == "reply is not in the target language"
+    assert T._rejection(source, translated.replace("qayna=mi", "qayna=ma"), RU) == "reply is not in the target language"
+    assert T._rejection(source, translated.replace("2003", "2004"), RU) == "reply is not in the target language"
 
 
 def test_translation_audit_counts_pending_and_language_specific_diagrams():
@@ -174,7 +186,17 @@ class TestUnits:
         overlay = build_latex(doc, RU, page_aware=True)
         assert r"\kaeFitTocDescription{126.00mm}{8.91mm}{Параллельная и последовательная передача}" in overlay
         assert "anchor=base east, inner sep=0pt] at (189.00mm, -65.34mm) {52}" in overlay
+        assert r"\kaeFitTocTitle{161.77mm}{Ввод и вывод}" in overlay
         assert "Parallel and serial transfers" not in overlay
+
+    def test_unclassified_list_text_remains_translatable_and_keeps_its_marker(self, agent):
+        item_content = UnknownBlock(inlines=para("An unclassified sentence in a list.").inlines)
+        listing = ListBlock(list_style="alpha", items=[ListItemBlock(marker="b.", content=[item_content])])
+        doc = book(listing)
+
+        assert T.translate_document(doc, RU, [EDGE]).done == 1
+        tex = build_latex(doc, RU)
+        assert r"\item[b.]" in tex and seg(item_content)["target_text"] in tex
 
     def test_code_goes_through_as_it_is(self):
         """RFC 0021 §2.3: atomic blocks are not translated."""
@@ -268,6 +290,38 @@ class TestJob:
         # Five failures in a row and the only worker is gone; the units are
         # left for the next start, not given up on.
         assert (stats.done, stats.failed, stats.left) == (0, 0, 3)
+
+    def test_rejected_translations_do_not_retire_a_responsive_agent(self, monkeypatch):
+        rejected = [para(f"Reference entry number {i}.") for i in range(T.RETIRE_AFTER)]
+        valid = para("The next paragraph has a valid Russian translation.")
+
+        def call(target, prompt):
+            source = source_of(prompt)
+            return source if source.startswith("Reference") else russian(source)
+
+        monkeypatch.setattr(T, "_call_target", call)
+        stats = T.translate_document(book(*rejected, valid), RU, [EDGE])
+
+        assert (stats.done, stats.failed, stats.left) == (1, len(rejected), 0)
+        assert seg(valid)["target_text"]
+        assert all("translations" not in block.metadata for block in rejected)
+
+    def test_rejected_reply_uses_a_different_prompt_and_keeps_its_cache(self, monkeypatch):
+        paragraph = para("The meaning of the perfective form depends on context.")
+        doc = book(paragraph)
+        prompts = []
+
+        def call(target, prompt):
+            prompts.append(prompt)
+            source = source_of(prompt)
+            return source if len(prompts) == 1 else russian(source)
+
+        monkeypatch.setattr(T, "_call_target", call)
+        assert T.translate_document(doc, RU, [EDGE]).done == 1
+        assert len(prompts) == 2 and prompts[0] != prompts[1]
+        assert seg(paragraph)["transformation"]["prompt_hash"] == T._sha(prompts[1])
+        assert T.translate_document(doc, RU, [EDGE]).cached == 1
+        assert len(prompts) == 2
 
     def test_a_stopped_job_leaves_the_rest_for_the_next_start(self, agent):
         stop = threading.Event()
@@ -507,6 +561,28 @@ class TestApi:
 
         again = tc.post(f"/api/v1/jobs/{job_id}/translate/start", json={"target_lang": RU}).json()
         assert again["cached"] == 1
+
+    def test_source_retention_review_is_audited_and_persisted(self, client):
+        import json
+
+        tc, job_id, path = client
+        prefix = f"/api/v1/jobs/{job_id}/translate"
+        unit, = tc.get(f"{prefix}/pending").json()["units"]
+        assert unit["page"] == 4
+        assert unit["source_text"] == "The stack pointer must be incremented by one."
+
+        review = {"input_hash": "stale", "disposition": "source"}
+        body = {"target_lang": RU, "reviews": {unit["node_id"]: review}}
+        assert tc.post(f"{prefix}/review", json=body).status_code == 409
+
+        review["input_hash"] = unit["input_hash"]
+        result = tc.post(f"{prefix}/review", json=body)
+        assert result.status_code == 200
+        audit = result.json()
+        assert audit["complete"] and audit["retained_source"] == 1 and audit["translated"] == 0
+        assert tc.get(f"{prefix}/pending").json()["units"] == []
+        stored = json.loads(path.read_text())["containers"][0]["children"][0]
+        assert stored["metadata"]["translations"][RU]["disposition"] == "source"
 
     def test_reloaded_krm_keeps_the_audit_and_cell_translation_cache(self, tmp_path, monkeypatch, agent):
         pytest.importorskip("fastapi")

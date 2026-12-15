@@ -294,7 +294,7 @@ def _box_grid(np, pymupdf, page) -> Optional[BoxGrid]:
         cell.size = _ink_size(np, dark, cell, z, near)
         cell.baselines = _baselines(np, dark, cell, z, near) if cell.words else []
         ink = _label_ink(dark, cell, z, near)
-        cell.italic = bool(cell.words) and ink.any() and _slant(np, ink) >= _ITALIC_SLANT
+        cell.italic = bool(cell.words and ink.any() and _slant(np, ink) >= _ITALIC_SLANT)
         # Stroke widths at twice the zoom: at three a stroke is three
         # pixels or four, and regular and bold differ by about one.
         inset = _CLUSTER_PT

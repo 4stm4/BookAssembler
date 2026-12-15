@@ -58,3 +58,32 @@ def test_published_consumer_fixture_matches_the_contract():
     info = row.input
     assert compute_verdict([Fact(p.subject, p.predicate, p.positive) for p in info.facts],
                            Fact(info.claim.subject, info.claim.predicate, info.claim.positive)) == row.target.label
+
+
+def test_catalog_prefers_the_complete_import_of_the_same_pdf(monkeypatch, tmp_path):
+    import json
+
+    monkeypatch.setenv("KAE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("KAE_PYJOBKIT_BACKEND", "memory")
+    monkeypatch.setenv("KAE_LEARNING_MCP_TOKEN", "fixture-learning-credential")
+    monkeypatch.delenv("KAE_SFT_CORPUS_DIR", raising=False)
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for job, pages in (("a-full", 3), ("z-pilot", 1)):
+        saved = {"title": "Shared book", "_source_type": "pdf", "_source_uri": "upload://shared.pdf",
+                 "_source_sha256": "a" * 64, "page_count": 3, "page_sizes_pt": [[100, 100]] * pages,
+                 "containers": [{"id": "chapter", "type": "ContainerUnit", "children": [
+                     {"id": str(i), "type": "ParagraphBlock", "text": f"Physical page {i + 1}.",
+                      "page_index": i, "bbox": [0.1, 0.1, 0.9, 0.2]} for i in range(pages)
+                 ]}]}
+        (docs / f"{job}.json").write_text(json.dumps(saved))
+
+    with TestClient(create_app(), base_url="http://localhost") as client:
+        response = client.post("/mcp/learning", headers={"Authorization": "Bearer fixture-learning-credential",
+                               "Accept": "application/json, text/event-stream"},
+                               json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                     "params": {"name": "books_search"}})
+        result = response.json()["result"]
+        assert not result.get("isError"), result
+        book, = result["structuredContent"]["books"]
+        assert (book["book_id"], book["state"], book["prepared_pdf_pages"]) == ("a-full", "ready", 3)

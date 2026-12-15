@@ -78,3 +78,21 @@ class TestDeterminism:
         agent_text._edge_generate("prompt")
         assert seen["options"]["temperature"] == 0.0
         assert seen["options"]["seed"] == 42
+
+    @pytest.mark.parametrize("model", ["gemma4:26b-mlx", "granite4.2:3b"])
+    def test_explicit_ollama_translation_disables_gemma_thinking(self, monkeypatch, model):
+        import io
+        import json
+
+        def respond(request, timeout):
+            body = json.loads(request.data)
+            assert body["model"] == model
+            if model == "gemma4:26b-mlx":
+                assert body["think"] is False
+            else:
+                assert "think" not in body
+            return io.BytesIO(b'{"response":"translation"}')
+
+        monkeypatch.setattr(agent_text.urllib.request, "urlopen", respond)
+        assert agent_text.generate_text("Translate", task="translate", host="http://ollama",
+                                        model=model) == "translation"

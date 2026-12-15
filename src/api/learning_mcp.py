@@ -115,8 +115,11 @@ def build_learning_mcp(*, store, corpus, imported, sections, prepare, status, ca
         for book in imported():
             key = book["sha256"] or book["book_id"]
             previous = entries.get(key, {})
-            if previous.get("state") == "ready" and book["state"] != "ready":
-                continue
+            if previous.get("state") == "ready":
+                if book["state"] != "ready" or (previous["prepared_pdf_pages"], previous["book_id"]) >= (
+                    book["prepared_pdf_pages"], book["book_id"]
+                ):
+                    continue
             entries[key] = previous | book | {"title": previous.get("title") or book["title"]}
         terms = query.casefold().split()
         results = []

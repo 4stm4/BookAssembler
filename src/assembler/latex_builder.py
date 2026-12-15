@@ -47,6 +47,7 @@ from src.krm.models import (
     TextLineInline,
     TitlePageBlock,
     TocEntryBlock,
+    UnknownBlock,
     VisualLayout,
 )
 from src.krm.traversal import walk
@@ -61,6 +62,7 @@ _PREAMBLE = r"""\documentclass[11pt]{book}
 \setotherlanguage{english}
 \usepackage{amsmath}
 \usepackage{amsthm}
+\usepackage{enumitem}
 \usepackage{graphicx}
 \usepackage{fvextra}
 % Recognized tables can contain \degree, including inside math mode.
@@ -79,6 +81,11 @@ _PREAMBLE = r"""\documentclass[11pt]{book}
   \fi}
 % Wrap a translated contents description in the source description's area.
 \newsavebox{\kaeTocBox}
+\newcommand{\kaeFitTocTitle}[2]{%
+  \sbox{\kaeTocBox}{#2}%
+  \ifdim\wd\kaeTocBox>#1\relax
+    \resizebox{#1}{!}{\usebox{\kaeTocBox}}%
+  \else\usebox{\kaeTocBox}\fi}
 \newcommand{\kaeFitTocDescription}[3]{%
   \sbox{\kaeTocBox}{\parbox{#1}{\raggedright #3}}%
   \ifdim\dimexpr\ht\kaeTocBox+\dp\kaeTocBox\relax>#2%
@@ -166,6 +173,36 @@ _PREAMBLE = r"""\documentclass[11pt]{book}
 """
 
 _POSTAMBLE = "\n\\end{document}\n"
+
+_GLYPH_FALLBACKS = (
+    ("kaeUnicodeMathFont", "Latin Modern Math", re.compile(r"[∅∶⊈⟦⟧\U0001d400-\U0001d7ff]")),
+    ("kaeCjkFont", "Noto Serif CJK SC", re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")),
+)
+
+
+def _document_with_glyph_fallbacks(preamble: str, body: str) -> str:
+    """Use the fallback fonts only for glyphs that appear in this document."""
+    definitions = []
+    for command, font, pattern in _GLYPH_FALLBACKS:
+        glyphs = sorted(set(pattern.findall(body)))
+        if not glyphs:
+            continue
+        definitions.append(rf"\newfontfamily\{command}{{{font}}}")
+        definitions.extend(
+            rf"\newunicodechar{{{glyph}}}{{\kaeUnicodeGlyph{{\{command}}}{{{ord(glyph):X}}}}}"
+            for glyph in glyphs
+        )
+    if definitions:
+        setup = (
+            r"\usepackage{newunicodechar}" "\n"
+            r"\DeclareRobustCommand{\kaeUnicodeGlyph}[2]{%" "\n"
+            r'  \ifmmode\text{#1\char"#2\relax}\else{#1\char"#2\relax}\fi}' "\n"
+        )
+        preamble = preamble.replace(
+            r"\begin{document}", setup + "\n".join(definitions) + "\n" + r"\begin{document}", 1,
+        )
+    return preamble + body + _POSTAMBLE
+
 
 _SPECIAL = {
     "\\": r"\textbackslash{}",
@@ -267,7 +304,7 @@ def _prepare_display_math(latex: str) -> str:
     return latex
 
 
-def _para_text(block: ParagraphBlock) -> str:
+def _para_text(block: ParagraphBlock | UnknownBlock) -> str:
     parts: List[str] = []
     for inline in (block.inlines or []):
         for span in getattr(inline, "spans", []):
@@ -521,7 +558,7 @@ def build_latex(
             if target_lang:
                 preamble = preamble.replace(r"\begin{document}",
                     "\\usepackage[hidelinks,unicode]{hyperref}\n\\usepackage{bookmark}\n\\begin{document}")
-            return preamble + lang_setup + assemble_pages(doc, target_lang) + _POSTAMBLE
+            return _document_with_glyph_fallbacks(preamble, lang_setup + assemble_pages(doc, target_lang))
         return _build_linear_latex(doc, target_lang)
     finally:
         _SOURCE_PDF_PATH.reset(src_token)
@@ -538,7 +575,7 @@ def _build_linear_latex(doc: KnowledgeDocument, target_lang: str) -> str:
     for container in doc.root_containers:
         render_node(body, container, target_lang)
 
-    return _PREAMBLE + "".join(body) + _POSTAMBLE
+    return _document_with_glyph_fallbacks(_PREAMBLE, "".join(body))
 
 
 def render_node(
@@ -728,7 +765,7 @@ def render_node(
             body.append(f"\\noindent{{\\small {_esc(description)}\\par}}\n")
     elif isinstance(node, ListBlock) and _printed_lines(node) and all(
         _translated(p, _para_text(p), target_lang) == _para_text(p)
-        for it in node.items for p in it.content if isinstance(p, ParagraphBlock)
+        for it in node.items for p in it.content if isinstance(p, (ParagraphBlock, UnknownBlock))
     ):
         # A list of a scanned page is set by its items' printed lines, as
         # its paragraphs are; translated, it is set as a list
@@ -740,14 +777,19 @@ def render_node(
             opts = "[label=\\alph*)]"
         elif node.list_style == "roman":
             opts = "[label=\\roman*.]"
-        body.append(f"\\begin{{{env}}}{opts}\n")
+        entries = []
         for it in node.items:
             if getattr(it, "is_tombstoned", False):
                 continue
-            body.append("\\item ")
+            item = []
             for child in it.content:
-                render(child, depth + 1)
-        body.append(f"\\end{{{env}}}\n")
+                render_node(item, child, target_lang, depth + 1)
+            if item:
+                marker = (it.marker or "").strip()
+                label = f"[{_esc(marker)}]" if env == "enumerate" and re.fullmatch(r"[a-zA-Z0-9]+[.)]", marker) else ""
+                entries.append(f"\\item{label} " + "".join(item))
+        if entries:
+            body.extend([f"\\begin{{{env}}}{opts}\n", *entries, f"\\end{{{env}}}\n"])
     elif isinstance(node, TableBlock):
         if target_lang:
             body.append(_render_translated_table(node, target_lang))
@@ -792,7 +834,7 @@ def render_node(
     elif isinstance(node, IndexEntryBlock):
         refs = ", ".join(_page_link(_esc(r), _INDEX_TARGETS.get().get(r)) for r in node.page_refs)
         body.append(f"\\noindent {_esc(node.term)}\\dotfill {refs}\\\\\n")
-    elif isinstance(node, ParagraphBlock):
+    elif isinstance(node, (ParagraphBlock, UnknownBlock)):
         source_txt = _para_text(node)
         raw_txt = _translated(node, source_txt, target_lang)
         txt = _index_paragraph(raw_txt, source_txt) if node.id in _INDEX_BLOCKS.get() else _esc(raw_txt)
@@ -1523,8 +1565,8 @@ def _printed_nodes(block: Any, target_lang: str, page_w: float, page_h: float,
     the face, weight, slant, size and colour read off it, as heavy as the
     print (FakeBold); each word boxed to where and how wide it printed -
     its face's advances and spaces are not the print's. An underline is
-    drawn where the print's runs. A translated title is set once, where
-    the title starts, at its own width. Coordinates are in mm from origin
+    drawn where the print's runs. A translated contents title is set once
+    and fits to the space before its page number. Coordinates are in mm from origin
     (x, y down) - the page's corner on a page rebuilt where it was printed,
     a block's own corner where the block stands in the flow."""
     source = block.title if isinstance(block, ContainerUnit) else getattr(block, "entry_text", "")
@@ -1540,6 +1582,8 @@ def _printed_nodes(block: Any, target_lang: str, page_w: float, page_h: float,
     title_done = False
     description_done = False
     out: List[str] = []
+    folio_left_mm = min((line["box"][0] * page_w for line in printed_lines if line["part"] == "page"),
+                        default=page_w - 15.0)
     if (isinstance(block, TocEntryBlock) and translated != source and block.page_label
             and not any(line["part"] == "page" for line in printed_lines)):
         # Some scans include the page label in the same OCR line as the title.
@@ -1551,6 +1595,8 @@ def _printed_nodes(block: Any, target_lang: str, page_w: float, page_h: float,
             x = line["box"][2] * page_w - origin[0]
             y = origin[1] - line["baseline"] * page_h
             weight = r"\bfseries " if line["bold"] else ""
+            label_width_mm = len(block.page_label) * line["size"] * 0.6 / _BP_PER_MM
+            folio_left_mm = x + origin[0] - label_width_mm
             out.append(f"  \\node[anchor=base east, inner sep=0pt] at ({x:.2f}mm, {y:.2f}mm) "
                        f"{{{weight}{_esc(block.page_label)}}};\n")
             break
@@ -1636,6 +1682,9 @@ def _printed_nodes(block: Any, target_lang: str, page_w: float, page_h: float,
                 scale = (pw - 2 * outline_mm) / (inked * size_bp / _BP_PER_MM)
                 px, pw = px + outline_mm - lead * size_bp / _BP_PER_MM * scale, advance * size_bp / _BP_PER_MM * scale
             body = f"\\resizebox{{{pw:.2f}mm}}{{\\height}}{{{_esc(piece)}}}" if pw else _esc(piece)
+            if isinstance(block, TocEntryBlock) and not fit and line["part"] == "title":
+                available_mm = max(1.0, folio_left_mm - px - 2.0)
+                body = f"\\kaeFitTocTitle{{{available_mm:.2f}mm}}{{{body}}}"
             if linked:
                 body = _toc_link(block, body)
             out.append(

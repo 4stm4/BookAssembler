@@ -226,3 +226,38 @@ def test_an_import_cut_short_by_a_restart_is_not_completed(env):
         listed = {d["job_id"]: d["status"] for d in client.get("/api/v1/documents").json()}
         assert listed["job-cut"] == "FAILED"
         assert client.delete("/api/v1/jobs/job-cut").status_code == 200
+
+
+def test_import_persists_numpy_table_flags_as_json_booleans(env, monkeypatch):
+    import numpy as np
+
+    from src.adapters.pdf_adapter import PdfSourceAdapter
+    from src.krm.models import ContainerUnit, KnowledgeDocument, NormalizedRect, StyleDescriptor, TableBlock, TableCell, VisualLayout
+
+    def parse(self, stream, source_uri, options=None):
+        return KnowledgeDocument(title="Measurements", source_uri=source_uri, source_type="pdf",
+                                 root_containers=[ContainerUnit()])
+
+    def analyze(self, doc, reading_graph, knowledge_graph, *, on_progress=None):
+        layout = VisualLayout(bounding_box=NormalizedRect(0.1, 0.1, 0.9, 0.2),
+                              style=StyleDescriptor(is_italic=np.bool_(False)))
+        cell = TableCell(visual_layout=layout,
+                         metadata={"line_bold": [[np.bool_(True), np.bool_(False)]]})
+        doc.root_containers[0].children.append(TableBlock(row_count=1, column_count=1, grid=[[cell]]))
+
+    monkeypatch.setattr(PdfSourceAdapter, "parse", parse)
+    monkeypatch.setattr(PipelineRunner, "execute", analyze)
+    monkeypatch.setenv("KAE_PYJOBKIT_BACKEND", "memory")
+    with TestClient(create_app()) as client:
+        response = client.post("/api/v1/documents/upload",
+                               files={"file": ("fixture.pdf", b"adapter fixture", "application/pdf")})
+        assert response.status_code == 201
+        job = response.json()["job_id"]
+        progress = _wait(client, job, lambda p: p["status"] in ("COMPLETED", "FAILED"))
+        assert progress["status"] == "COMPLETED", progress
+
+    path = env / "kae" / "docs" / f"{job}.json"
+    table, = json.loads(path.read_bytes())["containers"][0]["children"]
+    cell = table["_grid"][0][0]
+    assert cell["style"]["is_italic"] is False
+    assert cell["metadata"]["line_bold"] == [[True, False]]

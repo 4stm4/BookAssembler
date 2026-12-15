@@ -22,3 +22,4 @@ texlive-lang-cyrillic=2022.20230122-1
 texlive-fonts-recommended=2022.20230122-3
 fonts-dejavu=2.37-6
 fonts-texgyre=20180621-6
+fonts-noto-cjk=1:20220127+repack1-1

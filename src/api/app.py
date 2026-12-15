@@ -221,6 +221,17 @@ class SEPImportResponse(BaseModel):
     source_uri: str
 
 
+def _krm_json_scalar(value: object) -> bool | int | float | str:
+    """Represent NumPy measurements in saved KRM as native JSON scalars."""
+    import numpy as np
+
+    if isinstance(value, np.generic):
+        scalar = value.item()
+        if type(scalar) in (bool, int, float, str):
+            return scalar
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 # --- Global Application State & Factory ---
 
 def create_app() -> FastAPI:
@@ -1277,7 +1288,7 @@ def create_app() -> FastAPI:
         with NamedTemporaryFile(mode="w", dir=_docs_dir, delete=False) as f:
             tmp_path = f.name
             try:
-                json.dump(data, f)
+                json.dump(data, f, default=_krm_json_scalar)
                 f.close()
                 os.replace(tmp_path, path)
             finally:
@@ -2724,6 +2735,45 @@ def create_app() -> FastAPI:
         from src.assembler.translator import translation_completeness
         return translation_completeness(doc, target_lang)
 
+    class TranslationReview(BaseModel):
+        input_hash: str
+        disposition: Literal["translation", "source", "scan"]
+        target_text: str = ""
+
+    class TranslationReviewRequest(BaseModel):
+        target_lang: str = "Russian"
+        reviews: Dict[str, TranslationReview]
+
+    @app.get("/api/v1/jobs/{job_id}/translate/pending")
+    async def translate_pending(job_id: str, target_lang: str = "Russian") -> Dict[str, Any]:
+        from src.assembler.translator import pending_translation_reviews
+
+        return {"units": pending_translation_reviews(_settled_doc(job_id), target_lang)}
+
+    @app.post("/api/v1/jobs/{job_id}/translate/review")
+    async def translate_review(job_id: str, body: TranslationReviewRequest) -> Dict[str, Any]:
+        from copy import deepcopy
+
+        from src.assembler.translator import apply_translation_reviews, translation_completeness
+
+        doc = _settled_doc(job_id)
+        if job_id in translation_runs:
+            raise HTTPException(status_code=409, detail="Translation is still running")
+        reviews = {node_id: review.model_dump() for node_id, review in body.reviews.items()}
+        if reviews:
+            updated = deepcopy(doc)
+            try:
+                apply_translation_reviews(updated, body.target_lang, reviews)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            _persist_doc(job_id, updated)
+            docs_store[job_id] = updated
+            audit_logger.log("TRANSLATION_REVIEWED", "api", {
+                "job_id": job_id, "target_lang": body.target_lang, "review_count": len(reviews),
+            })
+            doc = updated
+        return translation_completeness(doc, body.target_lang)
+
     @app.get("/api/v1/jobs/{job_id}/download/translated")
     async def download_translated(job_id: str):
         import glob
@@ -3527,7 +3577,8 @@ def create_app() -> FastAPI:
             state = {JobStatus.COMPLETED: "ready", JobStatus.FAILED: "unavailable",
                      JobStatus.CANCELLED: "unavailable"}.get(status, "processing")
             books.append({"book_id": job_id, "title": doc.title or "Untitled",
-                          "sha256": getattr(doc.provenance_info, "source_sha256", None), "state": state})
+                          "sha256": getattr(doc.provenance_info, "source_sha256", None), "state": state,
+                          "prepared_pdf_pages": len((doc.metadata or {}).get("page_sizes_pt") or [])})
         return books
 
     mcp_token = os.environ.get("KAE_LEARNING_MCP_TOKEN")

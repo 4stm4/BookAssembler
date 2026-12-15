@@ -48,6 +48,7 @@ from src.krm.models import (
     TableBlock,
     TitlePageBlock,
     TocEntryBlock,
+    UnknownBlock,
 )
 from src.krm.traversal import walk
 
@@ -66,7 +67,7 @@ GPU_WORKERS = int(os.environ.get("KAE_TRANSLATE_GPU_WORKERS", "2"))
 # few hundred tokens; a decode that starts repeating itself stops here.
 GPU_MAX_TOKENS = int(os.environ.get("KAE_TRANSLATE_MAX_TOKENS", "1536"))
 MAX_ATTEMPTS = 3
-# An agent that failed this many units in a row is down, not unlucky.
+# Retire an unreachable agent after this many consecutive missing responses.
 RETIRE_AFTER = 5
 
 
@@ -192,6 +193,7 @@ def _build_translate_prompt(
     *,
     glossary: Optional[Dict[str, str]] = None,
     protected_terms: Optional[List[str]] = None,
+    retry: bool = False,
 ) -> str:
     extra = ""
     if glossary:
@@ -202,6 +204,18 @@ def _build_translate_prompt(
             "Protected technical terms (keep verbatim, do not translate): "
             + ", ".join(protected_terms)
             + "\n\n"
+        )
+    if retry:
+        return (
+            f"Translate the academic text below into {target_lang}.\n"
+            "Translate the prose, titles, labels, gloss meanings, and free translations. "
+            "Preserve example words in their original language, grammatical gloss codes, "
+            "register names, processor names, program code, numbers, symbols, and identifiers. "
+            "Keep citations identifiable. Render names "
+            f"using {target_lang} conventions where appropriate.\n"
+            f"Output only the complete {target_lang} translation with the source formatting.\n\n"
+            f"{extra}"
+            f"Text:\n{text}"
         )
     return (
         f"You are translating a technical book on computers and programming into {target_lang}.\n"
@@ -257,13 +271,14 @@ def _build_unit_prompt(
     *,
     glossary: Optional[Dict[str, str]] = None,
     protected_terms: Optional[List[str]] = None,
+    retry: bool = False,
 ) -> str:
     if unit.kind == "table_latex":
         return _build_table_latex_prompt(
             unit.text, target_lang, glossary=glossary, protected_terms=protected_terms
         )
     prompt = _build_translate_prompt(
-        unit.text, target_lang, glossary=glossary, protected_terms=protected_terms
+        unit.text, target_lang, glossary=glossary, protected_terms=protected_terms, retry=retry,
     )
     if unit.kind == "toc" and split_toc_text(unit.text)[1]:
         return ("This contents entry has a title and a description. Translate both. "
@@ -297,7 +312,7 @@ def extract_book_glossary(
     counts: Counter[str] = Counter()
     for container in getattr(doc, "root_containers", None) or []:
         for kind, node, _ in _walk(container):
-            if kind == "table_latex":
+            if kind in ("table_latex", "unknown_text"):
                 continue
             txt = source_text(kind, node)
             for tok in _BOOK_TERM_RE.findall(txt):
@@ -388,6 +403,8 @@ def _walk(node: Any) -> Iterator[Tuple[str, Any, Optional[int]]]:
             yield from _walk(child)
     elif isinstance(node, ParagraphBlock):
         yield "paragraph", node, page
+    elif isinstance(node, UnknownBlock):
+        yield "unknown_text", node, page
     elif isinstance(node, TocEntryBlock):
         yield "toc", node, page
     elif isinstance(node, CaptionBlock):
@@ -613,14 +630,29 @@ def is_translated(
     segment = _segment(unit.head, target_lang)
     if _is_reviewed(segment):
         return True
+    saved_prompt = (segment.get("transformation") or {}).get("prompt_hash")
     prompt = _build_unit_prompt(
         unit, target_lang, glossary=glossary, protected_terms=protected_terms
     )
-    return (segment.get("transformation") or {}).get("prompt_hash") == _sha(prompt)
+    if saved_prompt == _sha(prompt):
+        return True
+    return saved_prompt == _sha(_build_unit_prompt(
+        unit, target_lang, glossary=glossary, protected_terms=protected_terms, retry=True,
+    ))
 
 
 def _is_reviewed(segment: Dict[str, Any]) -> bool:
     return (segment.get("transformation") or {}).get("agent_type") == "editorial_review"
+
+
+def pending_translation_reviews(doc: KnowledgeDocument, target_lang: str) -> List[Dict[str, Any]]:
+    """Identify unresolved units by their current source hash for editorial review."""
+    return [
+        {"node_id": unit.head.id, "kind": unit.kind, "input_hash": _sha(unit.text),
+         "page": unit.page_index + 1 if unit.page_index is not None else None,
+         "source_text": unit.text}
+        for unit in collect_units(doc) if not _covers_source(unit, target_lang)
+    ]
 
 
 def apply_translation_reviews(
@@ -682,6 +714,12 @@ _CJK = re.compile(r"[぀-ヿ㐀-鿿가-힯]")
 # Prose words: mnemonics and register names are shorter than five letters.
 _PROSE_WORD = re.compile(r"[^\W\d_]{5,}")
 _QUOTES = (('"', '"'), ("«", "»"), ("“", "”"))
+_GLOSSED_QUOTE = re.compile(
+    r"(?P<gloss>[^‘“«\n]+?)\s*[‘“«](?P<meaning>[^\n]+)[’”»]\s*(?P<citation>\[[^\[\]\n]+\])?"
+)
+_GLOSS_TAG = re.compile(
+    r"[-=](?:[123]\.[a-z]+|abs|acc|dat|neg|fut|past|prog|top|report|direct)(?!\w)", re.I
+)
 
 
 _SELF_CORRECT = re.compile(
@@ -806,6 +844,23 @@ def _reviewed_table_preserves_values(original: str, translated: str) -> bool:
     )
 
 
+def _translated_glossed_quote(original: str, translated: str, target_lang: str) -> bool:
+    """Translate the free meaning of an example while keeping its interlinear data."""
+    source = _GLOSSED_QUOTE.fullmatch(original)
+    target = _GLOSSED_QUOTE.fullmatch(translated)
+    if source is None or target is None:
+        return False
+    gloss = source["gloss"]
+    return (
+        len(gloss.split()) <= 12
+        and _GLOSS_TAG.search(gloss) is not None
+        and gloss == target["gloss"]
+        and source["citation"] == target["citation"]
+        and _CYRILLIC.search(target["meaning"]) is not None
+        and _rejection(source["meaning"], target["meaning"], target_lang, kind="example_meaning") is None
+    )
+
+
 def _rejection(
     original: str, translated: str, target_lang: str, kind: str = "paragraph"
 ) -> Optional[str]:
@@ -836,7 +891,8 @@ def _rejection(
             words = _PROSE_WORD.findall(translated)
             cyr = sum(len(w) for w in words if _CYRILLIC.search(w))
             if cyr < 0.5 * max(1, sum(map(len, words))):
-                return "reply is not in the target language"
+                if kind != "paragraph" or not _translated_glossed_quote(original, translated, target_lang):
+                    return "reply is not in the target language"
     if len(original) >= 40 and not 0.4 <= len(translated) / len(original) <= 3.5:
         return "reply length out of proportion"
     return None
@@ -1032,9 +1088,9 @@ def translate_document(
 
     def work(target: Target) -> None:
         mkey = _model_key(target)
-        failures = 0
+        missing_replies = 0
         try:
-            while not stop.is_set() and failures < RETIRE_AFTER:
+            while not stop.is_set() and missing_replies < RETIRE_AFTER:
                 rem = cooldown_remaining(target.host, target.model)
                 if rem > 0:
                     stop.wait(min(rem, 15.0))
@@ -1051,23 +1107,25 @@ def translate_document(
                     continue
                 try:
                     prompt = _build_unit_prompt(
-                        unit, target_lang, glossary=book_glossary, protected_terms=protected_terms
+                        unit, target_lang, glossary=book_glossary, protected_terms=protected_terms,
+                        retry=unit.attempts > 0,
                     )
                     try:
                         reply = _call_target(target, prompt)
                     except Exception:  # one agent's fault must not end the job
                         log.exception("translate: %s raised", target.name)
                         reply = None
+                    # A response that fails validation is local to the unit.
+                    # It says nothing about the agent's availability.
+                    missing_replies = missing_replies + 1 if reply is None else 0
                     translated = _cleaned(reply or "", unit.text)
                     why = _rejection(unit.text, translated, target_lang, kind=unit.kind) if reply else "no reply"
                     if why is None:
                         with lock:
                             _record_unit(unit, translated, target_lang, prompt, target)
-                        failures = 0
                         with guard:
                             stats.done += 1
                     else:
-                        failures += 1
                         unit.attempts += 1
                         unit.failed_models.add(mkey)
                         log.warning("translate: %s (%s), page %s, attempt %d/%d: %s",
@@ -1086,9 +1144,9 @@ def translate_document(
                         on_progress(stats)
                     except Exception:
                         log.exception("translate: progress callback failed")
-            if failures >= RETIRE_AFTER:
-                log.warning("translate: %s (%s) failed %d units in a row, leaving the job",
-                            target.name, target.model, failures)
+            if missing_replies >= RETIRE_AFTER:
+                log.warning("translate: %s (%s) gave no response %d times in a row, leaving the job",
+                            target.name, target.model, missing_replies)
         finally:
             with guard:
                 alive_models[mkey] = max(0, alive_models.get(mkey, 1) - 1)

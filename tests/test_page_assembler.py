@@ -389,7 +389,7 @@ class TestPositionalPageKeepsStructure:
 
 
 class TestBlankPageKeepsContent:
-    def test_blank_only_page_emits_clearpage(self):
+    def test_blank_only_page_ships_even_without_a_link_destination(self):
         bp = BlankPageBlock(
             visual_layout=VisualLayout(
                 bounding_box=NormalizedRect(0.0, 0.0, 1.0, 1.0),
@@ -398,7 +398,7 @@ class TestBlankPageKeepsContent:
         )
         c = ContainerUnit(children=[bp])
         out = assemble_pages(_doc(c))
-        assert "\\clearpage" in out
+        assert "\\thispagestyle{empty}\n\\null\n\\clearpage" in out
 
     def test_blank_page_with_other_content_does_not_discard_it(self):
         """Regression: role=blank emitted only \\clearpage, dropping every
