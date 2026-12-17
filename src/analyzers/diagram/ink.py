@@ -239,5 +239,11 @@ def printed_ink(np, ink: Any, x0: float, y0: float, page_pt: Tuple[float, float]
     pw, ph = page_pt
     left, top = x0 + cols[0] / FIGURE_ZOOM, y0 + rows[0] / FIGURE_ZOOM
     right, bottom = x0 + (cols[-1] + 1) / FIGURE_ZOOM, y0 + (rows[-1] + 1) / FIGURE_ZOOM
-    return {"box": [left / pw, top / ph, right / pw, bottom / ph], "shape": list(ink.shape),
+    # Raster dimensions round up to full pixels; the last pixel can straddle
+    # an exact PDF page edge.
+    box = [float(max(0.0, left / pw)), float(max(0.0, top / ph)),
+           float(min(1.0, right / pw)), float(min(1.0, bottom / ph))]
+    if box[0] >= box[2] or box[1] >= box[3]:
+        return None
+    return {"box": box, "shape": list(ink.shape),
             "runs": _runs_of(np, ink), "page_pt": [pw, ph]}

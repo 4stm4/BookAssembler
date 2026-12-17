@@ -786,7 +786,9 @@ def render_node(
                 render_node(item, child, target_lang, depth + 1)
             if item:
                 marker = (it.marker or "").strip()
-                label = f"[{_esc(marker)}]" if env == "enumerate" and re.fullmatch(r"[a-zA-Z0-9]+[.)]", marker) else ""
+                automatic = not opts and marker == f"{len(entries) + 1}."
+                label = (f"[{_esc(marker)}]" if env == "enumerate" and not automatic
+                         and re.fullmatch(r"[a-zA-Z0-9]+[.)]", marker) else "")
                 entries.append(f"\\item{label} " + "".join(item))
         if entries:
             body.extend([f"\\begin{{{env}}}{opts}\n", *entries, f"\\end{{{env}}}\n"])

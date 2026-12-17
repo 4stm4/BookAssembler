@@ -29,7 +29,8 @@ RUN apt-get update && grep -v '^#' /tmp/tex-packages.txt | \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Graphviz (`dot`) for overlap-free vector block-diagram / flowchart PDF rendering.
-RUN apt-get update && apt-get install -y --no-install-recommends graphviz && \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    graphviz djvulibre-bin tesseract-ocr tesseract-ocr-rus && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

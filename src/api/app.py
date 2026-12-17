@@ -51,6 +51,7 @@ from src.jobs.resource_guard import ResourceGuard
 from src.ai_layer.chunker import SemanticChunker
 from src.ai_layer.exporter import AIKnowledgeExporter
 from src.api.sft import sft_router
+from src.api.corpora import corpus_router
 from src.eval.retrieval import DatasetGenerator, RetrievalEvaluator
 from src.analyzers import PipelineRunner, create_configured_pipeline
 from src.analyzers.ocr.rules import recover_truncated_ocr_text
@@ -247,6 +248,7 @@ def create_app() -> FastAPI:
         _load_persisted_docs()
         await pyjobkit_bridge.init()
         await _restore_pending_jobs()
+        await recover_corpora()
         pyjobkit_bridge.start_worker()
         try:
             async with AsyncExitStack() as stack:
@@ -3585,6 +3587,11 @@ def create_app() -> FastAPI:
     router, learning_mcp = sft_router(pyjobkit_bridge, _settled_doc, _build_job_chunks, _open_source_pdf,
                                       learning_imported, enable_mcp=bool(mcp_token))
     app.include_router(router)
+    def _serialize_corpus_page(doc: KnowledgeDocument) -> dict:
+        return json.loads(json.dumps(_serialize_document(doc, for_storage=True), default=_krm_json_scalar))
+
+    corpora, recover_corpora = corpus_router(pyjobkit_bridge, _serialize_corpus_page)
+    app.include_router(corpora)
     if learning_mcp is not None:
         from src.api.learning_mcp import PrivateLearningTransport
 

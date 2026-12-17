@@ -22,11 +22,12 @@ import SEPSourcesDialog from './components/SEPSourcesDialog';
 import KnowledgeGraphModal from './components/KnowledgeGraphModal';
 import { TranslationStudio } from './components/TranslationStudio';
 import { TrainingDatasets } from './components/TrainingDatasets';
+import { TrainingCorpora } from './components/TrainingCorpora';
 import kaeApi from './api/client';
 import { KAEJobEvent, TranslationPage, Glossary } from './types';
 
 export const App: React.FC = () => {
-  const [activeView, setActiveView] = useState<'workspace' | 'documents' | 'translation' | 'sft'>('workspace');
+  const [activeView, setActiveView] = useState<'workspace' | 'documents' | 'translation' | 'sft' | 'corpora'>('workspace');
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [isSepDialogOpen, setIsSepDialogOpen] = useState<boolean>(false);
   const [graphModalJobId, setGraphModalJobId] = useState<string | null>(null);
@@ -253,6 +254,13 @@ export const App: React.FC = () => {
           >
             Данные для дообучения
           </button>
+          <button
+            onClick={() => setActiveView('corpora')}
+            className={'px-4 py-2 rounded-lg transition-colors ' +
+              (activeView === 'corpora' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:bg-slate-800/50')}
+          >
+            Корпуса
+          </button>
 
           <button
             onClick={() => setIsSepDialogOpen(true)}
@@ -324,6 +332,8 @@ export const App: React.FC = () => {
           />
         ) : activeView === 'sft' ? (
           <TrainingDatasets documentId={activeJobId} />
+        ) : activeView === 'corpora' ? (
+          <TrainingCorpora />
         ) : activeView === 'translation' ? (
           activeJobId ? (
             <TranslationStudio

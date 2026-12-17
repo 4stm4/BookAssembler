@@ -204,6 +204,35 @@ def _detect_heading_threshold(all_sizes: List[float]) -> float:
 
 
 
+def _split_disjoint_text_runs(blocks):
+    """Separate neighbouring positioned runs when MuPDF places them in one block."""
+    for block in blocks:
+        if block.get("type") != 0:
+            yield block
+            continue
+        fragments = []
+        for line in block.get("lines", []):
+            groups = []
+            for span in sorted((span for span in line["spans"] if span.get("text", "").strip()),
+                               key=lambda value: value["bbox"][0]):
+                if not groups or span["bbox"][0] - groups[-1][-1]["bbox"][2] > 3 * span["size"]:
+                    groups.append([])
+                groups[-1].append(span)
+            for group in groups:
+                box = (min(span["bbox"][0] for span in group), min(span["bbox"][1] for span in group),
+                       max(span["bbox"][2] for span in group), max(span["bbox"][3] for span in group))
+                fragments.append({**line, "spans": line["spans"] if len(groups) == 1 else group, "bbox": box})
+        if any(
+            min(a[3], b[3]) > max(a[1], b[1]) and max(a[0], b[0]) - min(a[2], b[2]) > 24
+            for i, left in enumerate(fragments) for right in fragments[i + 1:]
+            for a, b in [(left["bbox"], right["bbox"])]
+        ):
+            for fragment in fragments:
+                yield {**block, "lines": [fragment], "bbox": fragment["bbox"]}
+        else:
+            yield block
+
+
 class PdfSourceAdapter(BaseSourceAdapter):
 
     def __init__(self, capabilities: Optional[AdapterCapabilities] = None) -> None:
@@ -319,7 +348,10 @@ class PdfSourceAdapter(BaseSourceAdapter):
                     # only the 2nd+ occurrence needs disambiguating.
                     return n if n > 0 else None
 
-                for block in page_dict.get("blocks", []):
+                blocks = page_dict.get("blocks", [])
+                if opts.get("separate_positioned_runs"):
+                    blocks = _split_disjoint_text_runs(blocks)
+                for block in blocks:
                     btype = block.get("type", 0)
                     bbox = block.get("bbox", (0, 0, pw, ph))
 

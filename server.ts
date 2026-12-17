@@ -18,6 +18,7 @@ dotenv.config();
 
 const app = express();
 const PORT = 3000;
+const API_TARGET = process.env.KAE_BACKEND_URL || 'http://127.0.0.1:8000';
 
 // The longest request the API serves: the book's assembly runs XeLaTeX
 // twice, each pass allowed 30 minutes (latex_builder.compile_xelatex), with
@@ -67,7 +68,7 @@ function login(req: IncomingMessage): 'basic' | 'cookie' | null {
 // The MCP route has its own scoped bearer credential, enforced at the backend.
 if (process.env.KAE_LEARNING_MCP_TOKEN) {
   app.use(createProxyMiddleware({
-    target: 'http://127.0.0.1:8000',
+    target: API_TARGET,
     changeOrigin: true,
     pathFilter: pathname => pathname === '/mcp/learning',
     timeout: API_TIMEOUT_MS,
@@ -93,7 +94,7 @@ if (AUTH_PASSWORD) {
 }
 
 const apiProxy = createProxyMiddleware({
-  target: 'http://127.0.0.1:8000',
+  target: API_TARGET,
   changeOrigin: true,
   pathFilter: '/api/v1/',
   timeout: API_TIMEOUT_MS,

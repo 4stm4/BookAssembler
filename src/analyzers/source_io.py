@@ -13,6 +13,8 @@ and block types, not how source paths resolve or how pixmaps get encoded.
 """
 
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Optional
 
 from src.artifacts.store import sha256_file
@@ -23,6 +25,17 @@ from src.krm.models import KnowledgeDocument
 # visual tokens. Raise only against a timing measurement on the target GPU.
 DEFAULT_JPEG_QUALITY = int(os.environ.get("KAE_VISION_JPEG_QUALITY", "30"))
 DEFAULT_JPEG_MAX_DIM = int(os.environ.get("KAE_VISION_MAX_DIM", "512"))
+_page_source: ContextVar[tuple[str, str] | None] = ContextVar("kae_page_source", default=None)
+
+
+@contextmanager
+def bound_page_source(uri: str, path: str):
+    """Keep stable logical source IDs while analyzers read a local page view."""
+    token = _page_source.set((uri, path))
+    try:
+        yield
+    finally:
+        _page_source.reset(token)
 
 
 def pixmap_to_jpeg(
@@ -53,6 +66,9 @@ def resolve_source_path(doc: KnowledgeDocument) -> Optional[str]:
     SEP root; also file:// and absolute paths.
     """
     uri = doc.source_uri or ""
+    binding = _page_source.get()
+    if binding and binding[0] == uri:
+        return binding[1]
     if uri.startswith("file://"):
         p = uri[len("file://"):]
         return p if os.path.exists(p) else None

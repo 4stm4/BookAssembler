@@ -1,0 +1,105 @@
+import concurrent.futures
+
+import pytest
+
+from src.corpus.inventory import copy_occurrence, inventory
+from src.corpus.storage import Conflict, Store
+
+
+def test_T02_T03_matching_names_have_no_effect_on_source_identity(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    first = root / "Первый.pdf"
+    first.write_bytes(b"%PDF-1.7 path inventory fixture")
+    one = inventory({"library": root})
+    (root / "Копия.pdf").write_bytes(first.read_bytes())
+    two = inventory({"library": root}, one)
+    assert two["counts"]["paths"] == 2 and two["counts"]["unique_blobs"] == 1
+    assert two["diff"]["added"] == [("library", "Копия.pdf")]
+    source = next(row for row in two["paths"] if row["relative_path"] == first.name)
+    first.write_bytes(b"%PDF-1.7 changed byte sequence")
+    with pytest.raises(ValueError, match="SOURCE_CHANGED"):
+        copy_occurrence(root, source, tmp_path / "copy.pdf")
+    three = inventory({"library": root}, two)
+    assert three["counts"]["unique_blobs"] == 2
+    assert three["diff"]["changed"] == [("library", "Первый.pdf")]
+
+
+def test_T10_T11_T12_durable_checkpoints_and_late_result_fencing(tmp_path):
+    store = Store(tmp_path)
+    record, _ = store.create("run", {"request_id": "pilot"})
+    key = record["id"]
+    store.update(key, "run", lambda record: record.update(status="running"))
+    failed = {"status": "failed", "failures": [["OCRAnalyzer", "fixture failure"]], "units": []}
+    good = {"status": "accepted", "failures": [], "units": []}
+    assert store.checkpoint(key, 1, "document", 0, failed, "failed-run")
+    assert store.checkpoint(key, 1, "document", 1, good, "good-run")
+    assert store.cached_page("failed-run") is None
+    store.update(key, "run", lambda record: record.update(status="paused", attempt=2))
+    assert not store.checkpoint(key, 1, "document", 0, good)
+    reopened = Store(tmp_path)
+    assert [page["status"] for _, _, page in reopened.pages(key)] == ["failed", "accepted"]
+    reopened.update(key, "run", lambda record: record.update(status="running"))
+    assert reopened.checkpoint(key, 2, "document", 0, good, "good-retry")
+    assert [row["status"] for row in reopened.attempt_history(key)] == ["failed", "accepted", "accepted"]
+    assert [page["status"] for _, _, page in reopened.pages(key)] == ["accepted", "accepted"]
+    assert reopened.cached_page("good-run") == good
+    reopened.update(key, "run", lambda record: record.update(status="cancelled", attempt=3))
+    assert not reopened.checkpoint(key, 2, "document", 2, good)
+
+
+def test_T13_idempotency_is_transactional_after_process_reopen(tmp_path):
+    store = Store(tmp_path)
+    config = {"request_id": "unique", "profile_id": "clm_v1"}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = [pool.submit(store.create, "run", config) for _ in range(2)]
+        results = [task.result(timeout=10) for task in tasks]
+    assert {record["id"] for record, _ in results} == {results[0][0]["id"]}
+    assert sum(created for _, created in results) == 1
+    with pytest.raises(Conflict, match="REQUEST_ID_REUSED"):
+        Store(tmp_path).create("run", {**config, "profile_id": "mlm_v1"})
+
+
+def test_T14_stale_review_rejected_after_real_revision_change(tmp_path):
+    store = Store(tmp_path)
+    key = store.create("run", {"request_id": "review"})[0]["id"]
+    store.update(key, "run", lambda record: record.update(status="running"))
+    assert store.checkpoint(key, 1, "doc", 0, {
+        "status": "accepted", "failures": [], "units": [{"unit_id": "original", "text": "не равно"}],
+    })
+    store.update(key, "run", lambda record: record.update(status="ready", quality={"status": "ready"}))
+    revised = store.review(key, 0, "original", lambda row, page, run: row.update(text="не равняется"))
+    assert revised["revision"] == 1 and "quality" not in revised
+    with pytest.raises(Conflict, match="REVISION_CHANGED"):
+        store.review(key, 0, "original", lambda row, page, run: row.update(text="равняется"))
+    assert list(store.pages(key))[0][2]["units"][0]["text"] == "не равняется"
+
+
+def test_T17_published_family_cannot_move_or_be_renamed(tmp_path):
+    store = Store(tmp_path)
+    with store.transaction() as db:
+        store.freeze_splits(db, [{"family_id": "edition-family", "split": "test", "member_ids": ["hash"]}], "release-1")
+    assert store.split_bindings([{"sha256": "hash", "family_id": "edition-family"}], {}) == {
+        "edition-family": "test",
+    }
+    with pytest.raises(Conflict, match="GROUP_LEAK"):
+        store.split_bindings([{"sha256": "hash", "family_id": "edition-family"}], {"edition-family": "train"})
+    with pytest.raises(Conflict, match="FROZEN_SOURCE_FAMILY"):
+        store.split_bindings([{"sha256": "hash", "family_id": "different"}], {"different": "train"})
+
+
+def test_manual_page_review_distinguishes_an_illustration_from_analyzer_failure(tmp_path):
+    store = Store(tmp_path)
+    key = store.create("run", {"request_id": "page-review"})[0]["id"]
+    store.update(key, "run", lambda row: row.update(status="running"))
+    failure = {"status": "failed", "failures": [["Diagram", "crash"]], "units": [], "ocr": []}
+    unreadable = {"status": "failed", "failures": [], "units": [], "ocr": [{"status": "unreadable"}]}
+    assert store.checkpoint(key, 1, "document", 0, failure)
+    assert store.checkpoint(key, 1, "document", 1, unreadable)
+    store.update(key, "run", lambda row: row.update(status="blocked", quality={"status": "blocked"}))
+    decision = {"disposition": "visual_only", "reviewer": "fixture-operator", "reason": "Known illustration"}
+    with pytest.raises(Conflict, match="PAGE_REQUIRES_REPROCESSING"):
+        store.review_page(key, 0, "document", 0, decision)
+    updated = store.review_page(key, 0, "document", 1, decision)
+    assert updated["status"] == "reviewing" and updated["revision"] == 1 and "quality" not in updated
+    assert [body["status"] for _, _, body in store.pages(key)] == ["failed", "visual_only"]

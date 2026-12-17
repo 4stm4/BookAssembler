@@ -25,7 +25,11 @@ jobs:
       - name: Unit and contract tests
         env:
           PYTHONPATH: .
-        run: pytest tests/unit tests/contract -q --asyncio-mode=auto
+        run: pytest tests/unit tests/contract -q --asyncio-mode=auto --junitxml=unit-contract.xml
+
+      - name: Verify RFC 0023 vector coverage
+        if: always()
+        run: python bin/check-training-corpus-vectors.py unit-contract.xml
 
   e2e:
     # The reference tests (TESTS_STOPLIST.md) and the other end-to-end tests:
@@ -59,6 +63,7 @@ jobs:
           apt-get update
           grep -v '^#' tex-packages.txt | xargs apt-get install -y --no-install-recommends \
             -o Dir::Cache::Archives="$HOME/tex-debs" -o Acquire::Retries=3
+          apt-get install -y --no-install-recommends djvulibre-bin tesseract-ocr tesseract-ocr-rus
           rm -f ~/tex-debs/lock
 
       - name: Install dependencies

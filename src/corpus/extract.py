@@ -1,0 +1,347 @@
+"""One checkpointable physical page through the existing KRM analyzers."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+from collections import defaultdict
+from pathlib import Path
+
+import pymupdf as fitz
+
+from src.adapters.djvu_adapter import djvu_page_count, djvu_render_pdf, hidden_blocks
+from src.adapters.pdf_adapter import PdfSourceAdapter
+from src.analyzers import create_default_pipeline
+from src.analyzers.access import block_text, lines, page_of
+from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
+from src.analyzers.ocr import OCRAnalyzer
+from src.analyzers.ocr.rules import _needs_ocr
+from src.analyzers.paragraph.rules import lines_of
+from src.analyzers.pipeline import PipelineRunner
+from src.analyzers.source_io import bound_page_source, resolve_source_path
+from src.corpus.inventory import digest
+from src.corpus.text import nfc, normalize_block
+from src.graph.knowledge_graph import KnowledgeGraph
+from src.graph.reading_graph import ReadingGraph
+from src.krm.identity import derive_source_id
+from src.krm.models import (BlankPageBlock, CaptionBlock, CodeBlock, ContainerUnit, EphemeraBlock,
+                            FigureBlock, FormulaBlock, NormalizedRect, ParagraphBlock, StyledTextSpan,
+                            TableBlock, TableCell, TextLineInline, UnknownBlock, VisualLayout)
+from src.krm.traversal import walk
+
+LOCAL_ANALYZERS_EXCLUDED = {
+    "PageAgentAnalyzer", "LLMRefinementAnalyzer", "VisionFallbackAnalyzer", "EntityExtractorAnalyzer",
+    "ProperNounExtractorAnalyzer", "CitationLinkerAnalyzer",
+}
+FIGURE_DEPENDENCY = re.compile(r"\b(?:по (?:рисунк|чертеж)|на (?:рисунк|чертеж)|см\.\s*рис\.|см\.\s*чертеж)", re.I)
+
+
+def physical_count(path: Path, fmt: str) -> int:
+    if fmt == "djvu":
+        return djvu_page_count(path)
+    with fitz.open(str(path)) as pdf:
+        if not len(pdf) or pdf.needs_pass:
+            raise ValueError("DOCUMENT_UNREADABLE")
+        return len(pdf)
+
+
+def page_view(path: Path, fmt: str, index: int, target: Path) -> dict:
+    if fmt == "djvu":
+        djvu_render_pdf(path, index, target)
+        return {"rotation": 0, "coordinate_origin": "djvu-bottom-left"}
+    with fitz.open(str(path)) as source, fitz.open() as view:
+        rotation, label = source[index].rotation, source[index].get_label()
+        view.insert_pdf(source, from_page=index, to_page=index, links=False, annots=False)
+        if rotation:
+            view[0].remove_rotation()
+        view.save(str(target), garbage=3, deflate=True)
+    return {"rotation": rotation, "printed_label": label or None, "coordinate_origin": "pdf-top-left"}
+
+
+def _tesseract(path: str, page: int, region=None) -> tuple[str, dict]:
+    with fitz.open(path) as pdf:
+        source = pdf[page]
+        scale = min(3.4, 2500 / max(source.rect.width, source.rect.height))
+        clip = None if region is None else fitz.Rect(
+            region.x0 * source.rect.width, region.y0 * source.rect.height,
+            region.x1 * source.rect.width, region.y1 * source.rect.height,
+        )
+        image = source.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip,
+                                  colorspace=fitz.csGRAY, alpha=False)
+    raw = image.samples
+    ink = sum(value < 96 for value in raw[::4])
+    png = image.tobytes("png")
+    details = {"image_sha256": hashlib.sha256(png).hexdigest(), "width": image.width, "height": image.height,
+               "backend": "tesseract", "language": "rus+eng"}
+    if region is not None:
+        details["region"] = [region.x0, region.y0, region.x1, region.y1]
+    if not ink:
+        details["status"] = "blank"
+        return "", details
+    try:
+        result = subprocess.run(["tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm", "3", "tsv"],
+                                input=png, capture_output=True, timeout=90, check=True,
+                                env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+    except OSError as exc:
+        return "", {**details, "status": "unavailable", "error": type(exc).__name__}
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+        return "", {**details, "status": "error", "error": type(exc).__name__}
+    lines: dict[tuple, list[dict]] = defaultdict(list)
+    for row in csv.DictReader(io.StringIO(result.stdout.decode("utf-8")), delimiter="\t",
+                              quoting=csv.QUOTE_NONE):
+        if row.get("level") == "5" and (row.get("text") or "").strip():
+            lines[tuple(row[key] for key in ("block_num", "par_num", "line_num"))].append(row)
+    recognized = []
+    for entries in lines.values():
+        boxes = [(int(row["left"]), int(row["top"]), int(row["width"]), int(row["height"])) for row in entries]
+        recognized.append({
+            "text": " ".join(row["text"] for row in entries),
+            "bbox": [round(1000 * min(box[0] for box in boxes) / image.width),
+                     round(1000 * min(box[1] for box in boxes) / image.height),
+                     round(1000 * max(box[0] + box[2] for box in boxes) / image.width),
+                     round(1000 * max(box[1] + box[3] for box in boxes) / image.height)],
+        })
+    details["status"] = "recognized" if recognized else "unreadable"
+    details["raw_lines"] = recognized
+    return "\n".join(json.dumps(line, ensure_ascii=False) for line in recognized), details
+
+
+class CorpusOCR(OCRAnalyzer):
+    """Use the existing OCR-to-KRM writer with a local OCR provider."""
+
+    def run(self, doc, rg, kg, context=None):
+        path = resolve_source_path(doc)
+        if not path:
+            raise ValueError("SOURCE_VIEW_MISSING")
+        attempts = []
+        for parent in [node for node in walk(doc) if isinstance(node, ContainerUnit)]:
+            for node in list(parent.children):
+                if node.is_tombstoned or not _needs_ocr(node) or page_of(node) is None:
+                    continue
+                index = page_of(node)
+                region = getattr(node.visual_layout, "bounding_box", None)
+                reply, details = _tesseract(path, index, region)
+                attempts.append(details)
+                if details["status"] == "blank":
+                    node.is_tombstoned = True
+                elif reply:
+                    self._replace(node, parent, reply, doc.source_uri or "")
+                else:
+                    doc.metadata["ocr_missing_pages"] = [index + 1]
+        if attempts:
+            doc.metadata["corpus_ocr_attempts"] = attempts
+
+
+class CorpusRuledTables(BaseAnalyzer):
+    """Recover simple native ruled grids that the KRM table analyzer left as prose."""
+
+    def __init__(self):
+        super().__init__(AnalyzerManifest(
+            name="CorpusRuledTables", version="1.0.0", description="Recover ruled PDF grids",
+            depends_on=["TableDetectorAnalyzer"],
+            krm_permissions={KRMPermission.READ, KRMPermission.INSERT,
+                             KRMPermission.MUTATE_ATTRIBUTES, KRMPermission.TOMBSTONE},
+        ))
+
+    def run(self, doc, rg, kg, context=None):
+        path = resolve_source_path(doc)
+        if not path:
+            return
+        with fitz.open(path) as view:
+            page = view[0]
+            existing = [node.visual_layout.bounding_box for node in walk(doc)
+                        if isinstance(node, TableBlock) and node.visual_layout and not node.is_tombstoned]
+
+            def normalized(box):
+                values = [max(0.0, min(1.0, coordinate / size))
+                          for coordinate, size in zip(box, (page.rect.width, page.rect.height) * 2, strict=True)]
+                return NormalizedRect(*values)
+
+            for table in page.find_tables(strategy="lines_strict").tables:
+                values = table.extract()
+                if table.row_count < 2 or table.col_count < 2 or sum(bool(text) for row in values for text in row) < 4:
+                    continue
+                bounds = normalized(table.bbox)
+                if any(box.x0 < bounds.x1 and box.x1 > bounds.x0 and box.y0 < bounds.y1 and box.y1 > bounds.y0
+                       for box in existing):
+                    continue
+                root = doc.root_containers[0]
+                covered = []
+                for container in (node for node in walk(doc) if isinstance(node, ContainerUnit)):
+                    for node in container.children:
+                        rect = getattr(getattr(node, "visual_layout", None), "bounding_box", None)
+                        if (isinstance(node, (ParagraphBlock, UnknownBlock)) and not node.is_tombstoned and rect
+                                and bounds.x0 <= rect.x0 <= rect.x1 <= bounds.x1
+                                and bounds.y0 <= rect.y0 <= rect.y1 <= bounds.y1):
+                            covered.append((container, node))
+                if not covered:
+                    continue
+                parent, first = covered[0]
+                grid = []
+                for row, content in zip(table.rows, values, strict=True):
+                    cells = []
+                    for cell, text in zip(row.cells, content, strict=True):
+                        if cell is not None:
+                            layout = VisualLayout(normalized(cell))
+                            cells.append(TableCell(visual_layout=layout, content=[
+                                ParagraphBlock(inlines=[TextLineInline(spans=[StyledTextSpan(text=text or "")])]),
+                            ]))
+                    grid.append(cells)
+                block = TableBlock(
+                    id=derive_source_id("corpus-ruled-table", doc.source_uri, 0, bounds, repr(values)),
+                    parent_container_id=parent.id or root.id, visual_layout=VisualLayout(bounds),
+                    row_count=table.row_count, column_count=table.col_count, grid=grid,
+                    metadata={"extraction_method": "pdf_vector_table"},
+                )
+                parent.children.insert(parent.children.index(first), block)
+                for _, node in covered:
+                    node.is_tombstoned = True
+                    node.metadata = {**(node.metadata or {}), "tombstone_reason": "merged_into_ruled_table"}
+
+
+def _node_text(node) -> tuple[str, str]:
+    if isinstance(node, ContainerUnit):
+        return ("heading", node.title or "") if node.level > 1 else ("container", "")
+    if isinstance(node, FormulaBlock):
+        return "formula", node.latex_expression
+    if isinstance(node, TableBlock):
+        return "table", "\n".join("\t".join(
+            " ".join(block_text(part) for part in cell.content) for cell in row
+        ) for row in node.grid)
+    if isinstance(node, CodeBlock):
+        return "code", node.code_text
+    if isinstance(node, FigureBlock):
+        return "visual", ""
+    if isinstance(node, EphemeraBlock):
+        return "ephemera", node.repeated_text
+    if isinstance(node, BlankPageBlock):
+        return "blank", ""
+    if isinstance(node, CaptionBlock):
+        return "caption", block_text(node) or getattr(node, "caption_text", "")
+    if isinstance(node, (ParagraphBlock, UnknownBlock)):
+        raw = "\n".join(lines(node))
+        designation = (node.metadata or {}).get("semantic_decorator")
+        if designation in {"definition", "theorem", "proof", "example", "remark"}:
+            return designation, raw
+        for role, pattern in (
+            ("exercise", r"упражнение|вставьте|исправьте"),
+            ("problem", r"задача|условие"),
+            ("answer", r"ответ|ответы"),
+            ("solution", r"решение"),
+            ("rule", r"правило"),
+        ):
+            if re.match(r"^\s*(?:" + pattern + r")\b", raw, re.I):
+                return role, raw
+        return "prose", raw
+    return "structure", ""
+
+
+def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, serialize) -> dict:
+    transform = page_view(source, fmt, index, view)
+    uri = f"urn:sha256:{sha}#page={index}"
+    with view.open("rb") as stream:
+        doc = PdfSourceAdapter().parse(stream, uri, {"max_pages": 1, "separate_positioned_runs": True})
+    if fmt == "djvu":
+        root = doc.root_containers[0]
+        embedded = hidden_blocks(source, index, uri, root.id)
+        for block in embedded:
+            for node in walk(block):
+                if node.visual_layout:
+                    node.visual_layout.page_or_screen_index = 0
+        if embedded and all("\ufffd" not in block_text(block) for block in embedded):
+            root.children = embedded
+    for node in walk(doc):
+        if isinstance(node, UnknownBlock):
+            value = block_text(node)
+            if not value or "\ufffd" in value:
+                node.metadata = {**(node.metadata or {}), "needs_ocr": True}
+    before = {node.id: _node_text(node)[1] for node in walk(doc)}
+    analyzers = [CorpusOCR() if isinstance(analyzer, OCRAnalyzer) else analyzer
+                 for analyzer in create_default_pipeline() if analyzer.manifest.name not in LOCAL_ANALYZERS_EXCLUDED]
+    if fmt == "pdf":
+        analyzers.insert(-1, CorpusRuledTables())
+    pipeline = PipelineRunner(analyzers)
+    rg = ReadingGraph()
+    with bound_page_source(uri, str(view)):
+        pipeline.execute(doc, rg, KnowledgeGraph())
+    attempts = doc.metadata.get("corpus_ocr_attempts") or []
+    blocked = bool(pipeline.failures or doc.metadata.get("ocr_missing_pages"))
+    failure_reason = "OCR_UNREADABLE"
+    if pipeline.failures:
+        failure_reason = "ANALYZER_FAILED"
+    elif any(attempt["status"] in {"unavailable", "error"} for attempt in attempts):
+        failure_reason = "OCR_PROVIDER_FAILED"
+    snapshot = digest([sha, index, "kae.corpus.krm.v2"])
+    rows = []
+    reading = dict.fromkeys(key for head in rg.heads() for key in rg.get_sequence(head))
+    ranks = {key: ordinal for ordinal, key in enumerate(reading)}
+    nodes = list(walk(doc))
+    table_children = {part.id for table in nodes if isinstance(table, TableBlock) and not table.is_tombstoned
+                      for row in table.grid for cell in row for part in walk(cell)}
+    structural = (ContainerUnit, ParagraphBlock, UnknownBlock, CodeBlock, FormulaBlock,
+                  TableBlock, FigureBlock, EphemeraBlock, CaptionBlock, BlankPageBlock)
+    for node in sorted(nodes, key=lambda node: ranks.get(node.id, len(ranks))):
+        if not isinstance(node, structural) or node.is_tombstoned or node.id in table_children:
+            continue
+        role, text = _node_text(node)
+        value = nfc(text or "")
+        rect = getattr(getattr(node, "visual_layout", None), "bounding_box", None)
+        line_geometry = (lines_of(node) if isinstance(node, (ParagraphBlock, UnknownBlock)) else [])
+        if rect is None and line_geometry:
+            rect = NormalizedRect(min(line.x0 for line, _ in line_geometry), min(line.y0 for line, _ in line_geometry),
+                                  max(line.x1 for line, _ in line_geometry), max(line.y1 for line, _ in line_geometry))
+        box = [round(getattr(rect, key) * 1_000_000) for key in ("x0", "y0", "x1", "y1")] if rect else None
+        if not value or role in {"visual", "ephemera", "blank", "container", "structure"}:
+            reason = {"visual": "VISUAL_ONLY", "ephemera": "EPHEMERA", "blank": "BLANK"}.get(role, "NO_TEXT")
+        elif not box or not (box[0] < box[2] and box[1] < box[3]):
+            reason = "SOURCE_GEOMETRY_MISSING"
+        elif "\ufffd" in value or "\x00" in value:
+            reason = "DAMAGED_TEXT"
+        elif FIGURE_DEPENDENCY.search(value):
+            reason = "FIGURE_REQUIRED"
+        elif blocked:
+            reason = failure_reason
+        else:
+            reason = None
+        if role in {"container", "structure"} and not box:
+            continue
+        clean = normalize_block(value, soft_lines=role not in {"table", "formula", "code", "exercise", "problem"})
+        method = ("tesseract" if (node.metadata or {}).get("ocr_source") else
+                  (node.metadata or {}).get("extraction_method", "pdf_text_layer" if fmt == "pdf" else "djvu_hidden_text"))
+        ref = {"source_sha256": sha, "snapshot_krm_id": snapshot, "krm_id": node.id,
+               "page_index": index, "bbox": box,
+               "source_span": [0, len(value)], "output_span": [0, len(clean)], "extraction_method": method}
+        row = {
+            "unit_id": digest(["kae.corpus.unit.v1", sha, index, box, value, clean, role]),
+            "source_text": nfc(before.get(node.id, value)), "krm_text": value,
+            "text": clean, "role": role, "refs": [ref], "review_state": "pending",
+            "reason": reason,
+            "line_geometry": [{"bbox": [box.x0, box.y0, box.x1, box.y1], "text": source_line}
+                              for box, source_line in line_geometry],
+            "transforms": [{"rule": "nfc_soft_lines" if value != clean else "nfc", "version": 1}],
+        }
+        if isinstance(node, TableBlock):
+            row["table"] = [[{"row_span": cell.row_span, "column_span": cell.col_span,
+                              "text": " ".join(block_text(part) for part in cell.content)}
+                             for cell in line] for line in node.grid]
+        rows.append(row)
+    count = sum(row["reason"] is None for row in rows)
+    if blocked:
+        status = "failed"
+    elif count == 0 and (any(a["status"] == "blank" for a in attempts) or
+                         not rows or all(row["reason"] in {"BLANK", "NO_TEXT"} for row in rows)):
+        status = "blank"
+    elif count == 0 and any(row["reason"] == "VISUAL_ONLY" for row in rows):
+        status = "visual_only"
+    elif count == 0:
+        status = "quarantine"
+    else:
+        status = "partial" if count < len(rows) else "accepted"
+    return {"page_index": index, "status": status, "transform": transform,
+            "snapshot_krm_id": snapshot, "units": rows, "ocr": attempts, "failures": pipeline.failures,
+            "krm": serialize(doc), "reading_graph": rg.to_json_dict()}
