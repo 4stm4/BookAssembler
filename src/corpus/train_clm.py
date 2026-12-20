@@ -7,13 +7,13 @@ from collections import deque
 from contextlib import ExitStack
 import json
 import math
-import os
 from pathlib import Path
 import re
-import tempfile
 
 import numpy as np
 
+from src.corpus.clm_checkpoint import (LEGACY_SCHEMA, RELEASE_FIELDS, SCHEMA, load_checkpoint,
+                                       save_checkpoint, weights_hash)
 from src.corpus.reader import DICTIONARY_OFFSET, InvalidPackage, open_verified_package
 
 
@@ -97,10 +97,73 @@ def run_epoch(model, package, split, config, expected_positions, *, learning_rat
     return {"loss": total_loss / positions, "loss_positions": positions, "batches": steps}
 
 
+def train_unigram(package, config, expected_positions):
+    counts = np.zeros(config["vocabulary_size"], dtype=np.int64)
+    for _, targets in batches(package, "train", config["context_size"], config["batch_size"]):
+        np.add.at(counts, targets, 1)
+    if int(counts.sum()) != expected_positions:
+        raise InvalidPackage("TRAINING_POSITION_COUNT")
+    return counts
+
+
+def receipt_hash(checksum):
+    if not isinstance(checksum, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", checksum):
+        raise ValueError("Expected a SHA-256 checksum from the release receipt")
+    return checksum.lower()
+
+
+def progress():
+    return {"batches": 0, "loss_positions": 0, "loss_sum": 0.0}
+
+
+def selection_entry(weights, epoch, validation_loss):
+    return {"epoch": epoch, "validation_loss": validation_loss, "weights_sha256": weights_hash(weights)}
+
+
+def restore(path, model, report, tokenizer, full_batches):
+    saved, saved_tokenizer, weights, best, unigram, _ = load_checkpoint(path)
+    if saved["schema"] == LEGACY_SCHEMA and isinstance(saved.get("validation_sha256"), str):
+        saved["validation_sha256"] = saved["validation_sha256"].lower()
+    binding = ("snapshot_id", "config", "train_sha256", "validation_sha256", "content_tokens",
+               "loss_positions_per_epoch")
+    if any(saved.get(key) != report[key] for key in binding) or saved_tokenizer != tokenizer:
+        raise ValueError("CHECKPOINT_RUN_MISMATCH")
+    completed = saved["epochs"]
+    positions = report["loss_positions_per_epoch"]
+    if any(row["epoch"] != index or row["train"]["batches"] != full_batches
+           or row["train"]["loss_positions"] != positions
+           for index, row in enumerate(completed, 1)):
+        raise ValueError("INVALID_CHECKPOINT_PROGRESS")
+    report.update(epochs=completed, initial_validation=saved["initial_validation"])
+    if saved["schema"] == LEGACY_SCHEMA:
+        # Version 1 saved only the final weights of the completed run.
+        if completed and report["validation_sha256"] is not None:
+            best = {key: value.copy() for key, value in weights.items()}
+            report["selection"] = selection_entry(best, len(completed), completed[-1]["validation"]["loss"])
+        report["optimizer"]["steps"] = len(completed) * full_batches
+    else:
+        if saved.get("release") != report["release"]:
+            raise ValueError("CHECKPOINT_RUN_MISMATCH")
+        state = saved["progress"]
+        cursor = state["batches"]
+        if (type(cursor) is not int or not 0 <= cursor < full_batches
+                or state["loss_positions"] != cursor * report["config"]["batch_size"]
+                or not math.isfinite(state["loss_sum"]) or state["loss_sum"] < 0
+                or (cursor == 0 and state["loss_sum"] != 0)
+                or saved["optimizer"] != {"name": "sgd", "steps": len(completed) * full_batches + cursor}):
+            raise ValueError("INVALID_CHECKPOINT_PROGRESS")
+        report.update(progress=state, optimizer=saved["optimizer"], selection=saved["selection"])
+    if saved["trained_positions"] != len(completed) * positions + report["progress"]["loss_positions"]:
+        raise ValueError("INVALID_CHECKPOINT_PROGRESS")
+    model.parameters = weights
+    return best, unigram
+
+
 def train(train_path: Path, train_sha256: str, output: Path, *, validation_path: Path | None = None,
           validation_sha256: str | None = None, epochs: int = 1, batch_size: int = 64,
           context_size: int | None = None, embedding_size: int = 32, hidden_size: int = 64,
-          learning_rate: float = 0.1, seed: int = 42) -> dict:
+          learning_rate: float = 0.1, seed: int = 42, resume: Path | None = None,
+          checkpoint_every_batches: int | None = None, stop_after_batches: int | None = None) -> dict:
     for name, value in (("epochs", epochs), ("batch_size", batch_size),
                         ("embedding_size", embedding_size), ("hidden_size", hidden_size)):
         if type(value) is not int or value < 1:
@@ -109,15 +172,19 @@ def train(train_path: Path, train_sha256: str, output: Path, *, validation_path:
         raise ValueError("Use a nonnegative seed and a finite positive learning rate")
     if (validation_path is None) != (validation_sha256 is None):
         raise ValueError("Provide both the validation archive and its receipt checksum")
-    for checksum in (train_sha256, validation_sha256) if validation_path is not None else (train_sha256,):
-        if not isinstance(checksum, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", checksum):
-            raise ValueError("Expected a SHA-256 checksum from the release receipt")
+    for name, value in (("checkpoint_every_batches", checkpoint_every_batches),
+                        ("stop_after_batches", stop_after_batches)):
+        if value is not None and (type(value) is not int or value < 1):
+            raise ValueError(f"{name} must be a positive integer")
+    train_sha256 = receipt_hash(train_sha256)
+    if validation_sha256 is not None:
+        validation_sha256 = receipt_hash(validation_sha256)
     if output.exists():
         raise FileExistsError(output)
 
     with ExitStack() as stack:
         corpus, receipt = stack.enter_context(open_verified_package(
-            train_path, receipt_sha256=train_sha256.lower(), expected_scope="train-only"
+            train_path, receipt_sha256=train_sha256, expected_scope="train-only"
         ))
         manifest = json.loads(corpus.read("manifest.json"))
         if manifest["profile_id"] != "clm_v1" or manifest["shift"] != "pre_shifted":
@@ -135,44 +202,84 @@ def train(train_path: Path, train_sha256: str, output: Path, *, validation_path:
         valid = None
         if validation_path is not None:
             valid, validation_receipt = stack.enter_context(open_verified_package(
-                validation_path, receipt_sha256=validation_sha256.lower(), expected_scope="validation"
+                validation_path, receipt_sha256=validation_sha256, expected_scope="validation"
             ))
             valid_manifest = json.loads(valid.read("manifest.json"))
-            for key in ("snapshot_id", "profile_id", "recipe_sha256", "split_plan_sha256",
-                        "tokenizer_sha256", "shift", "window"):
+            for key in RELEASE_FIELDS:
                 if valid_manifest[key] != manifest[key]:
                     raise InvalidPackage("VALIDATION_RELEASE_MISMATCH")
 
         model = CausalModel(config["vocabulary_size"], context_size, embedding_size, hidden_size, seed)
-        initial = None
-        if valid is not None:
-            initial = run_epoch(model, valid, "valid", config, validation_receipt["loss_positions"])
-        history = []
-        for epoch in range(1, epochs + 1):
-            result = run_epoch(model, corpus, "train", config, receipt["loss_positions"], learning_rate=learning_rate)
-            entry = {"epoch": epoch, "train": result}
-            if valid is not None:
-                entry["validation"] = run_epoch(model, valid, "valid", config, validation_receipt["loss_positions"])
-            history.append(entry)
+        positions = receipt["loss_positions"]
+        full_batches = (positions + batch_size - 1) // batch_size
+        report = {
+            "schema": SCHEMA, "snapshot_id": receipt["snapshot_id"], "config": config,
+            "release": {key: manifest[key] for key in RELEASE_FIELDS},
+            "train_sha256": train_sha256, "validation_sha256": validation_sha256,
+            "content_tokens": receipt["tokens"], "loss_positions_per_epoch": positions,
+            "trained_positions": 0, "optimizer": {"name": "sgd", "steps": 0},
+            "progress": progress(), "initial_validation": None, "epochs": [], "selection": None,
+        }
+        best = unigram = None
+        if resume is not None:
+            try:
+                best, unigram = restore(resume, model, report, tokenizer, full_batches)
+            except (KeyError, TypeError, IndexError, AttributeError) as exc:
+                raise ValueError("INVALID_CHECKPOINT") from exc
+        elif valid is not None:
+            report["initial_validation"] = run_epoch(model, valid, "valid", config, validation_receipt["loss_positions"])
+        history = report["epochs"]
+        if len(history) > epochs or (len(history) == epochs and report["progress"]["batches"]):
+            raise ValueError("CHECKPOINT_BEYOND_TARGET_EPOCH")
+        if unigram is None:
+            unigram = train_unigram(corpus, config, positions)
 
-    if not all(np.isfinite(weight).all() for weight in model.parameters.values()):
-        raise ValueError("NONFINITE_MODEL_WEIGHTS")
-    report = {
-        "schema": "kae.clm.numpy_mlp.v1", "snapshot_id": receipt["snapshot_id"], "config": config,
-        "train_sha256": train_sha256.lower(), "validation_sha256": validation_sha256,
-        "content_tokens": receipt["tokens"], "loss_positions_per_epoch": receipt["loss_positions"],
-        "trained_positions": sum(row["train"]["loss_positions"] for row in history),
-        "initial_validation": initial, "epochs": history,
-    }
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".clm-", dir=output.parent) as work:
-        temporary = Path(work) / "weights.npz"
-        with temporary.open("wb") as stream:
-            np.savez_compressed(stream, **model.parameters,
-                                metadata=json.dumps(report, allow_nan=False), tokenizer=json.dumps(tokenizer))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(temporary, output)
+        saved_step = None
+
+        def save():
+            nonlocal saved_step
+            step = report["optimizer"]["steps"]
+            if saved_step == step:
+                return
+            report["trained_positions"] = len(history) * positions + report["progress"]["loss_positions"]
+            save_checkpoint(output, report, tokenizer, model.parameters, best, unigram, replace=saved_step is not None)
+            saved_step = step
+
+        steps = 0
+        while len(history) < epochs:
+            epoch = len(history) + 1
+            partial = report["progress"]
+            start_batch = partial["batches"]
+            for number, (inputs, targets) in enumerate(batches(corpus, "train", context_size, batch_size), 1):
+                if number <= start_batch:
+                    continue
+                partial["loss_sum"] += model.loss(inputs, targets, learning_rate=learning_rate) * len(targets)
+                partial["loss_positions"] += len(targets)
+                partial["batches"] = number
+                steps += 1
+                report["optimizer"]["steps"] += 1
+                if number == full_batches:
+                    if partial["loss_positions"] != positions:
+                        raise InvalidPackage("TRAINING_POSITION_COUNT")
+                    entry = {"epoch": epoch, "train": {
+                        "loss": partial["loss_sum"] / positions, "loss_positions": positions, "batches": number,
+                    }}
+                    if valid is not None:
+                        validation = run_epoch(model, valid, "valid", config, validation_receipt["loss_positions"])
+                        entry["validation"] = validation
+                        if report["selection"] is None or validation["loss"] < report["selection"]["validation_loss"]:
+                            best = {key: value.copy() for key, value in model.parameters.items()}
+                            report["selection"] = selection_entry(best, epoch, validation["loss"])
+                    history.append(entry)
+                    report["progress"] = progress()
+                if steps == stop_after_batches:
+                    save()
+                    return report
+                if checkpoint_every_batches and steps % checkpoint_every_batches == 0:
+                    save()
+            if len(history) != epoch:
+                raise InvalidPackage("TRAINING_POSITION_COUNT")
+        save()
     return report
 
 
@@ -190,6 +297,9 @@ def main():
     parser.add_argument("--hidden-size", type=int, default=64)
     parser.add_argument("--learning-rate", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--resume", type=Path, help="Continue from this checkpoint into a new output file")
+    parser.add_argument("--checkpoint-every-batches", type=int)
+    parser.add_argument("--stop-after-batches", type=int, help="Stop at a batch boundary after saving progress")
     args = parser.parse_args()
     options = vars(args)
     train_path = options.pop("train")

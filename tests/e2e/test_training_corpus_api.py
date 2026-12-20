@@ -1,8 +1,10 @@
 """Offline source bytes through the corpus HTTP API and real PyJobKit."""
 
+import hashlib
 import json
 import shutil
 import subprocess
+import sys
 import time
 import zipfile
 from io import BytesIO
@@ -428,6 +430,41 @@ def test_T01_T16_T22_T23_release_requires_every_control_page(tmp_path, monkeypat
             previous_packages = snapshots
 
             if concurrency == 1:
+                # Train and evaluate only the bytes delivered by the three role-scoped routes.
+                receipt = material["files"]
+                partial = tmp_path / "interrupted.npz"
+                completed = tmp_path / "completed.npz"
+                command = [
+                    sys.executable, "-m", "src.corpus.train_clm",
+                    "--train", str(tmp_path / "train-only-1.zip"), "--train-sha256", receipt["train-only"]["sha256"],
+                    "--validation", str(tmp_path / "validation-1.zip"), "--validation-sha256", receipt["validation"]["sha256"],
+                    "--epochs", "2", "--batch-size", "128", "--embedding-size", "4", "--hidden-size", "8",
+                ]
+                stopped = json.loads(subprocess.check_output(
+                    [*command, "--output", str(partial), "--stop-after-batches", "2"], timeout=40,
+                ))
+                assert stopped["progress"]["batches"] == 2 and stopped["trained_positions"] == 256
+                trained = json.loads(subprocess.check_output(
+                    [*command, "--output", str(completed), "--resume", str(partial)], timeout=40,
+                ))
+                assert trained["trained_positions"] == 2 * receipt["train-only"]["loss_positions"]
+                with completed.open("rb") as stream:
+                    checkpoint_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+                evaluation = json.loads(subprocess.check_output([
+                    sys.executable, "-m", "src.corpus.evaluate_clm",
+                    "--checkpoint", str(completed), "--checkpoint-sha256", checkpoint_sha,
+                    "--test", str(tmp_path / "evaluator-1.zip"), "--test-sha256", receipt["evaluator"]["sha256"],
+                ], timeout=40))
+                assert evaluation["snapshot_id"] == material["release_id"]
+                assert evaluation["checkpoint_sha256"] == checkpoint_sha
+                assert evaluation["test_sha256"] == receipt["evaluator"]["sha256"]
+                assert evaluation["loss_positions"] == receipt["evaluator"]["loss_positions"]
+                assert evaluation["selection"] == trained["selection"]
+                assert evaluation["selection"]["validation_loss"] == min(
+                    row["validation"]["loss"] for row in trained["epochs"]
+                )
+                assert np.isfinite([evaluation["loss"], evaluation["baseline"]["loss"]]).all()
+
                 # A failed commit must leave the previous release live and the orphan hidden.
                 notes = {"run_id": route.rsplit("/", 1)[-1], "source_revision": ready["revision"],
                          "reviewer": "fixture", "page_notes": {

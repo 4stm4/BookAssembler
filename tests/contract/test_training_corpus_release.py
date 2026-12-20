@@ -410,3 +410,87 @@ def test_clm_training_refuses_invalid_packages_and_existing_checkpoint(data):
     with pytest.raises(FileExistsError):
         train(train_zip, train_sha256, checkpoint)
     assert checkpoint.read_bytes() == b"previous checkpoint"
+
+
+def test_clm_resume_from_a_periodic_checkpoint_matches_continuous_training(data, monkeypatch):
+    import numpy as np
+
+    from src.corpus.clm_checkpoint import load_checkpoint
+    from src.corpus.train_clm import CausalModel, train
+
+    directory, _, receipts = data
+    train_zip = directory / "train-only.zip"
+    sha = receipts["train-only"]["sha256"]
+    settings = dict(validation_path=directory / "validation.zip", validation_sha256=receipts["validation"]["sha256"],
+                    context_size=2, embedding_size=4, hidden_size=8, batch_size=5, epochs=3, seed=23)
+    reference, interrupted, resumed = [directory / f"{name}.npz" for name in ("continuous", "interrupted", "resumed")]
+    expected = train(train_zip, sha, reference, **settings)
+    per_epoch = expected["epochs"][0]["train"]["batches"]
+    original_loss = CausalModel.loss
+    steps = 0
+
+    def interrupt_after_update(self, contexts, targets, *, learning_rate=None):
+        nonlocal steps
+        value = original_loss(self, contexts, targets, learning_rate=learning_rate)
+        if learning_rate is not None:
+            steps += 1
+            if steps == per_epoch + 2:
+                raise KeyboardInterrupt
+        return value
+
+    with monkeypatch.context() as failure:
+        failure.setattr(CausalModel, "loss", interrupt_after_update)
+        with pytest.raises(KeyboardInterrupt):
+            train(train_zip, sha, interrupted, checkpoint_every_batches=1, **settings)
+    state, _, _, _, _, old_hash = load_checkpoint(interrupted)
+    assert state["progress"]["batches"] == 1
+    assert state["optimizer"]["steps"] == per_epoch + 1
+    assert len(state["epochs"]) == 1
+    with pytest.raises(ValueError, match="CHECKPOINT_RUN_MISMATCH"):
+        train(train_zip, sha, resumed, resume=interrupted, **{**settings, "seed": 24})
+    assert not resumed.exists()
+    assert train(train_zip, sha, resumed, resume=interrupted, **settings) == expected
+    left = load_checkpoint(reference)
+    right = load_checkpoint(resumed)
+    for expected_weights, resumed_weights in zip(left[2:4], right[2:4], strict=True):
+        for name in expected_weights:
+            np.testing.assert_array_equal(expected_weights[name], resumed_weights[name])
+    assert load_checkpoint(interrupted)[-1] == old_hash
+
+
+def test_clm_legacy_checkpoint_can_resume_and_closed_evaluation_is_read_only(data):
+    import numpy as np
+
+    from src.corpus.clm_checkpoint import LEGACY_SCHEMA, load_checkpoint
+    from src.corpus.evaluate_clm import evaluate
+    from src.corpus.train_clm import train
+
+    directory, prepared, receipts = data
+    train_zip = directory / "train-only.zip"
+    sha = receipts["train-only"]["sha256"]
+    test = directory / "evaluator.zip"
+    test_sha = receipts["evaluator"]["sha256"]
+    settings = dict(validation_path=directory / "validation.zip", validation_sha256=receipts["validation"]["sha256"],
+                    embedding_size=4, hidden_size=8, batch_size=5)
+    output, legacy, resumed = [directory / f"{name}.npz" for name in ("original", "legacy", "resumed")]
+    train(train_zip, sha, output, **settings)
+    metadata, tokenizer, weights, _, _, checksum = load_checkpoint(output)
+    old_metadata = {**metadata, "schema": LEGACY_SCHEMA}
+    for key in ("release", "selection", "optimizer", "progress"):
+        old_metadata.pop(key)
+    np.savez_compressed(legacy, **weights, metadata=json.dumps(old_metadata), tokenizer=json.dumps(tokenizer))
+    assert train(train_zip, sha, resumed, resume=legacy, **settings) == metadata
+    with pytest.raises(ValueError, match="CHECKPOINT_HASH_MISMATCH"):
+        evaluate(output, "0" * 64, test, test_sha)
+    with pytest.raises(InvalidPackage, match="UNEXPECTED_SCOPE"):
+        evaluate(output, checksum, settings["validation_path"], settings["validation_sha256"])
+    other = directory / "other"
+    other.mkdir()
+    other_receipt = export(other, "different", prepared, {"status": "test"}, "test")
+    with pytest.raises(InvalidPackage, match="TEST_RELEASE_MISMATCH"):
+        evaluate(output, checksum, other / "evaluator.zip", other_receipt["evaluator"]["sha256"])
+    result = evaluate(output, checksum, test, test_sha)
+    assert result["checkpoint_sha256"] == load_checkpoint(output)[-1] == checksum
+    assert result["selection"] == metadata["selection"]
+    assert result["loss_positions"] == receipts["evaluator"]["loss_positions"]
+    assert set(result["baseline"]) == {"name", "loss"}
