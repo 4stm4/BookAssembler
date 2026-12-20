@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { FormEvent, PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Archive, Download, FileSearch, Pause, Play, RefreshCw } from 'lucide-react';
 
 type Occurrence = { root_id: string; relative_path: string; member?: string; status: string };
@@ -13,6 +13,7 @@ type Run = {
     works: number; editions: number; words?: number; excluded?: number; pending?: number;
     page_status: Record<string, number> };
   quality?: { status: string; blocked_reasons: string[]; policy_sha256: string; snapshot_id: string;
+    evidence?: {missing_regions?: Array<{reference_codepoints: number}>};
     token_counts?: { source: number; accepted: number };
     packages?: Record<string, { tokens: number; loss_positions: number; bytes: number }> };
 };
@@ -21,6 +22,8 @@ type Ref = { source_sha256: string; page_index: number; bbox: number[] | null; e
 type Unit = { unit_id: string; source_text: string; text: string; role: string; review_state: string;
   reason: string | null; refs: Ref[]; revision?: number };
 type GoldUnit = {unit_id: string; refs: Ref[]; family_id: string};
+type GoldPage = {source_sha256: string; page_index: number; family_id: string};
+type ReviewBatch = {revision: number; decisions: number; replayed: boolean};
 type PageIssue = {source_sha256: string; page_index: number; failures: [string, string][]; ocr_statuses: string[]};
 
 const profiles = {
@@ -61,6 +64,12 @@ function controlPageIndexes(value: string, pageLimit: number) {
   return pages.map(number => number - 1);
 }
 
+function scanPoint(event: PointerEvent<HTMLImageElement>) {
+  const bounds = event.currentTarget.getBoundingClientRect();
+  const coordinate = (value: number, size: number) => Math.round(Math.max(0, Math.min(1, value / size)) * 1e6);
+  return [coordinate(event.clientX - bounds.left, bounds.width), coordinate(event.clientY - bounds.top, bounds.height)];
+}
+
 export function TrainingCorpora() {
   const [token, setToken] = useState('');
   const [auth, setAuth] = useState('');
@@ -89,7 +98,10 @@ export function TrainingCorpora() {
   const [reviewer, setReviewer] = useState('');
   const [reason, setReason] = useState('');
   const [imageChecked, setImageChecked] = useState(false);
-  const [gold, setGold] = useState<{items: GoldUnit[]; total: number; revision: number}>();
+  const [gold, setGold] = useState<{items: GoldUnit[]; pages: GoldPage[]; total: number; revision: number}>();
+  const [worksheet, setWorksheet] = useState<{body: unknown; preview: ReviewBatch}>();
+  const [missingBox, setMissingBox] = useState<number[]>();
+  const boxStart = useRef<number[]>(null);
   const [blind, setBlind] = useState(false);
   const [critical, setCritical] = useState('');
   const [scan, setScan] = useState('');
@@ -177,6 +189,8 @@ export function TrainingCorpora() {
     setPages(undefined);
     setPageIssue(undefined);
     setGold(undefined);
+    setWorksheet(undefined);
+    setMissingBox(undefined);
     setUnit(undefined);
     setBlind(false);
     setExamples([]);
@@ -187,6 +201,14 @@ export function TrainingCorpora() {
     setIssues(await api('/runs/' + runId + '/issues?limit=30&offset=' + at + '&critical_only=' + onlyCritical));
     setOffset(at);
     setCriticalOnly(onlyCritical);
+  };
+  const missingMode = blind && unit?.unit_id === '';
+  const shownBox = missingMode ? missingBox : unit?.refs[0]?.bbox;
+  const drawBox = (event: PointerEvent<HTMLImageElement>) => {
+    if (!boxStart.current) return;
+    const [x0, y0] = boxStart.current;
+    const [x1, y1] = scanPoint(event);
+    setMissingBox([Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)]);
   };
   const download = async (release: string) => {
     const response = await fetch('/api/v1/corpora/releases/' + release + '/download?scope=train-only',
@@ -377,6 +399,34 @@ export function TrainingCorpora() {
                   onClick={() => work(() => download(run.quality!.snapshot_id))}>Скачать train</button>}
               </div>
               {run.quality?.blocked_reasons.length ? <p className="mt-3 text-sm text-amber-300">{run.quality.blocked_reasons.join(' · ')}</p> : null}
+              {!!run.quality?.evidence?.missing_regions?.length && <p className="mt-3 text-sm text-amber-300">
+                Пропуски OCR в эталоне · {run.quality.evidence.missing_regions.length} областей,
+                {' '}{run.quality.evidence.missing_regions.reduce((n, entry) => n + entry.reference_codepoints, 0)} символов
+              </p>}
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <label className="grid gap-1 text-sm">Файл решений сверки
+                  <input type="file" accept=".json,application/json" onChange={event => {
+                    const file = event.currentTarget.files?.[0];
+                    event.currentTarget.value = '';
+                    setWorksheet(undefined);
+                    if (file) work(async () => {
+                      const body: unknown = JSON.parse(await file.text());
+                      const preview = await api<ReviewBatch>('/runs/' + run.id + '/review-batch?preview=true', body);
+                      setWorksheet({body, preview});
+                    });
+                  }} />
+                </label>
+                {worksheet && <span className="text-sm">
+                  {worksheet.preview.replayed ? 'Решения уже применены' : `Проверено решений: ${worksheet.preview.decisions}`}
+                </span>}
+                {worksheet && !worksheet.preview.replayed && <button className={button} onClick={() => work(async () => {
+                  const applied = await api<ReviewBatch>('/runs/' + run.id + '/review-batch', worksheet.body);
+                  setWorksheet(undefined); setIssues(undefined); setPages(undefined); setGold(undefined);
+                  setUnit(undefined); setPageIssue(undefined);
+                  await refresh();
+                  setMessage(applied.replayed ? 'Решения уже применены' : `Сохранено решений: ${applied.decisions}`);
+                })}>Применить решения</button>}
+              </div>
             </>}
           </section>
           {issues && <section className={card}>
@@ -409,6 +459,20 @@ export function TrainingCorpora() {
           </section>}
           {gold && <section className={card}>
             <h2 className="mb-2 text-lg font-semibold">Независимая сверка · {gold.total} фрагментов</h2>
+            <label className="mb-3 grid gap-1 text-sm">Текст, пропущенный OCR
+              <select className={field} value="" onChange={event => {
+                const page = (gold.pages ?? [])[Number(event.target.value)];
+                if (!page) return;
+                setPageIssue(undefined); setBlind(true); setMissingBox(undefined); setReviewText('');
+                setImageChecked(false); setCritical('');
+                setUnit({unit_id: '', source_text: '', text: '', role: '', reason: null, review_state: 'pending',
+                  revision: gold.revision, refs: [{...page, bbox: null, extraction_method: ''}]});
+              }}>
+                <option value="">Выберите контрольный лист</option>
+                {(gold.pages ?? []).map((page, index) => <option key={page.source_sha256 + ':' + page.page_index}
+                  value={index}>{page.family_id} · лист {page.page_index + 1}</option>)}
+              </select>
+            </label>
             <div className="max-h-60 divide-y divide-slate-800 overflow-auto">
               {gold.items.map(row => <button key={row.unit_id} className="block w-full p-2 text-left text-sm hover:bg-slate-800"
                 onClick={() => { setPageIssue(undefined); setBlind(true); setUnit({...row, text: '', source_text: '', role: '', reason: null,
@@ -421,13 +485,24 @@ export function TrainingCorpora() {
             <h2 className="mb-3 text-lg font-semibold">Сверка листа {(unit.refs[0]?.page_index ?? 0) + 1}</h2>
             <div className="grid gap-4 md:grid-cols-2">
               <div>{scan && <div className="relative inline-block max-w-full">
-                <img src={scan} alt="Изображение исходного листа" className="max-h-[65vh] max-w-full" />
-                {unit.refs[0]?.bbox && <span className="pointer-events-none absolute border-2 border-indigo-500 bg-indigo-500/15"
-                  style={{left: unit.refs[0].bbox[0] / 10000 + '%', top: unit.refs[0].bbox[1] / 10000 + '%',
-                    width: (unit.refs[0].bbox[2] - unit.refs[0].bbox[0]) / 10000 + '%',
-                    height: (unit.refs[0].bbox[3] - unit.refs[0].bbox[1]) / 10000 + '%'}} />}
+                <img src={scan} alt="Изображение исходного листа" draggable={false}
+                  className={'block max-h-[65vh] max-w-full' + (missingMode ? ' cursor-crosshair touch-none' : '')}
+                  onPointerDown={event => {
+                    if (!missingMode || event.button !== 0) return;
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    boxStart.current = scanPoint(event);
+                    setImageChecked(false); setMissingBox(undefined);
+                  }}
+                  onPointerMove={drawBox}
+                  onPointerUp={event => { drawBox(event); boxStart.current = null; }}
+                  onPointerCancel={() => { boxStart.current = null; setMissingBox(undefined); }} />
+                {shownBox && <span className="pointer-events-none absolute border-2 border-indigo-500 bg-indigo-500/15"
+                  style={{left: shownBox[0] / 10000 + '%', top: shownBox[1] / 10000 + '%',
+                    width: (shownBox[2] - shownBox[0]) / 10000 + '%',
+                    height: (shownBox[3] - shownBox[1]) / 10000 + '%'}} />}
               </div>}</div>
               <div className="grid content-start gap-3">
+                {missingMode && <p className="text-sm text-slate-300">Выделите пропуск рамкой на скане и перепишите текст.</p>}
                 {pageIssue && <p className="text-sm text-amber-300">
                   {pageIssue.failures.length ? pageIssue.failures.map(([stage, detail]) => stage + ' · ' + detail).join('\n') :
                     pageIssue.ocr_statuses.some(status => status === 'unavailable' || status === 'error') ?
@@ -466,12 +541,21 @@ export function TrainingCorpora() {
                         setUnit(undefined); setPageIssue(undefined);
                         setPages(await api('/runs/' + runId + '/pages?status=failed')); await refresh();
                       })}>{disposition === 'blank' ? 'Пустой лист' : 'Только изображение'}</button>) : blind ?
-                    <button className={primary} disabled={!reviewer.trim() || !imageChecked}
+                    <button className={primary} disabled={!reviewer.trim() || !imageChecked ||
+                      (missingMode && (!reviewText.trim() || !missingBox ||
+                        missingBox[0] === missingBox[2] || missingBox[1] === missingBox[3]))}
                     onClick={() => work(async () => {
-                      await api('/runs/' + runId + '/gold', {unit_id: unit.unit_id, expected_revision: unit.revision,
-                        text: reviewText, reviewer, critical_kind: critical || null, critical_exact: imageChecked});
+                      const body = {expected_revision: unit.revision, text: reviewText, reviewer, critical_kind: critical || null};
+                      if (missingMode) {
+                        const {source_sha256, page_index} = unit.refs[0];
+                        await api('/runs/' + runId + '/gold/regions',
+                          {...body, source_sha256, page_index, bbox: missingBox, confirmed_against_image: true});
+                        setMissingBox(undefined);
+                      } else {
+                        await api('/runs/' + runId + '/gold', {...body, unit_id: unit.unit_id, critical_exact: imageChecked});
+                      }
                       setUnit(undefined); setGold(await api('/runs/' + runId + '/assessment')); await refresh();
-                    })}>Сохранить эталон</button> : (['accept', 'correct', 'exclude'] as const).map(action =>
+                    })}>{missingMode ? 'Сохранить пропуск OCR' : 'Сохранить эталон'}</button> : (['accept', 'correct', 'exclude'] as const).map(action =>
                     <button key={action} className={button} disabled={!reviewer.trim() || !reason.trim() || (action !== 'exclude' && !imageChecked)}
                       onClick={() => work(async () => {
                         await api('/runs/' + runId + '/reviews', { unit_id: unit.unit_id, expected_revision: unit.revision,

@@ -43,6 +43,11 @@ class Store:
                     family TEXT PRIMARY KEY, split TEXT NOT NULL, release TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS source_family (sha TEXT PRIMARY KEY, family TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS review_batch (
+                    run_id TEXT NOT NULL, id TEXT NOT NULL, signature TEXT NOT NULL, result BLOB NOT NULL,
+                    PRIMARY KEY(run_id, id)
+                );
+                CREATE TABLE IF NOT EXISTS publication (id TEXT PRIMARY KEY, receipt BLOB NOT NULL);
             """)
             connection.execute("BEGIN IMMEDIATE")
             yield connection
@@ -104,7 +109,8 @@ class Store:
                 return False
             old = db.execute("SELECT body FROM page WHERE run_id=? AND sha=? AND number=?",
                              (run_id, sha, index)).fetchone()
-            if old is not None and json.loads(old[0])["status"] != "failed":
+            previous = json.loads(old[0]) if old is not None else {}
+            if previous and previous["status"] != "failed":
                 return True
             raw = canonical(body)
             db.execute("INSERT OR IGNORE INTO page_attempt VALUES (?,?,?,?,?)", (
@@ -114,7 +120,9 @@ class Store:
                             for entry in body.get("ocr", [])],
                 }),
             ))
-            db.execute("INSERT OR REPLACE INTO page VALUES (?,?,?,?)", (run_id, sha, index, raw))
+            manual = {key: previous[key] for key in ("missing_gold", "review_notes") if key in previous}
+            db.execute("INSERT OR REPLACE INTO page VALUES (?,?,?,?)",
+                       (run_id, sha, index, canonical({**body, **manual}) if manual else raw))
             if cache_key is not None and body["status"] != "failed":
                 db.execute("INSERT OR IGNORE INTO cache VALUES (?,?)", (cache_key, raw))
             return True
@@ -171,46 +179,92 @@ class Store:
                 db.execute("INSERT OR IGNORE INTO source_family VALUES (?,?)", (sha, family))
 
     def review(self, run_id: str, revision: int, unit_id: str, change) -> dict:
-        with self.transaction() as db:
-            run = self.read(db, run_id, "run")
-            if run["status"] not in {"reviewing", "blocked", "ready", "published"}:
-                raise Conflict("NOT_REVIEWABLE")
-            if run["revision"] != revision:
-                raise Conflict("REVISION_CHANGED")
-            for sha, number, raw in db.execute("SELECT sha,number,body FROM page WHERE run_id=?", (run_id,)):
-                page = json.loads(raw)
-                unit = next((unit for unit in page["units"] if unit["unit_id"] == unit_id), None)
-                if unit is None:
-                    continue
-                change(unit, page, run)
-                db.execute("UPDATE page SET body=? WHERE run_id=? AND sha=? AND number=?",
-                           (canonical(page), run_id, sha, number))
-                run.update(revision=revision + 1, status="reviewing")
-                run.pop("quality", None)
-                self.write(db, run)
-                return run
-        raise KeyError(unit_id)
+        return self.apply_reviews(run_id, revision, [(unit_id, change)])[0]
 
     def review_page(self, run_id: str, revision: int, sha: str, number: int, decision: dict) -> dict:
+        return self.apply_reviews(run_id, revision, [
+            ((sha, number), lambda _, page, run: self.apply_page_decision(page, decision)),
+        ])[0]
+
+    @staticmethod
+    def apply_page_decision(page: dict, decision: dict) -> None:
+        if page.get("missing_gold"):
+            raise Conflict("PAGE_REVIEW_CONTRADICTS_GOLD")
+        ocr_statuses = {attempt["status"] for attempt in page["ocr"]}
+        if (page["status"] != "failed" or page["failures"]
+                or "unreadable" not in ocr_statuses or not ocr_statuses <= {"blank", "unreadable"}):
+            raise Conflict("PAGE_REQUIRES_REPROCESSING")
+        page.update(status=decision["disposition"], human_page_review=decision)
+
+    def apply_reviews(self, run_id: str, revision: int, changes, *, batch=None, preview=False):
+        """Apply all decisions in a single revision or run the same checks in memory."""
         with self.transaction() as db:
             run = self.read(db, run_id, "run")
+            if batch:
+                batch_id, signature = batch
+                old = db.execute("SELECT signature,result FROM review_batch WHERE run_id=? AND id=?",
+                                 (run_id, batch_id)).fetchone()
+                if old:
+                    if old[0] != signature:
+                        raise Conflict("REVIEW_BATCH_ID_REUSED")
+                    return run, {**json.loads(old[1]), "replayed": True, "preview": preview}
             if run["status"] not in {"reviewing", "blocked", "ready", "published"}:
                 raise Conflict("NOT_REVIEWABLE")
             if run["revision"] != revision:
                 raise Conflict("REVISION_CHANGED")
-            row = db.execute("SELECT body FROM page WHERE run_id=? AND sha=? AND number=?",
-                             (run_id, sha, number)).fetchone()
-            if row is None:
-                raise KeyError(number)
-            page = json.loads(row[0])
-            ocr_statuses = {attempt["status"] for attempt in page["ocr"]}
-            if (page["status"] != "failed" or page["failures"]
-                    or "unreadable" not in ocr_statuses or not ocr_statuses <= {"blank", "unreadable"}):
-                raise Conflict("PAGE_REQUIRES_REPROCESSING")
-            page.update(status=decision["disposition"], human_page_review=decision)
-            db.execute("UPDATE page SET body=? WHERE run_id=? AND sha=? AND number=?",
-                       (canonical(page), run_id, sha, number))
+            units = {target for target, _ in changes if isinstance(target, str)}
+            locations = {}
+            pages = {}
+            if units:
+                for sha, number, raw in db.execute("SELECT sha,number,body FROM page WHERE run_id=?", (run_id,)):
+                    page = json.loads(raw)
+                    matched = {row["unit_id"]: row for row in page["units"] if row["unit_id"] in units}
+                    if matched:
+                        pages[sha, number] = page
+                        locations.update({key: ((sha, number), unit) for key, unit in matched.items()})
+                    if len(locations) == len(units):
+                        break
+            for target, change in changes:
+                address, unit = locations[target] if isinstance(target, str) else (target, None)
+                if address not in pages:
+                    row = db.execute("SELECT body FROM page WHERE run_id=? AND sha=? AND number=?",
+                                     (run_id, *address)).fetchone()
+                    if row is None:
+                        raise KeyError(address)
+                    pages[address] = json.loads(row[0])
+                change(unit, pages[address], run)
+            result = {"revision": revision + 1, "decisions": len(changes),
+                      "preview": preview, "replayed": False}
+            if preview:
+                return run, result
+            for (sha, number), page in pages.items():
+                db.execute("UPDATE page SET body=? WHERE run_id=? AND sha=? AND number=?",
+                           (canonical(page), run_id, sha, number))
             run.update(revision=revision + 1, status="reviewing")
             run.pop("quality", None)
             self.write(db, run)
-            return run
+            if batch:
+                db.execute("INSERT INTO review_batch VALUES (?,?,?,?)",
+                           (run_id, batch_id, signature, canonical(result)))
+            return run, result
+
+    def published_receipt(self, release_id: str) -> dict | None:
+        with self.transaction() as db:
+            row = db.execute("SELECT receipt FROM publication WHERE id=?", (release_id,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def legacy_publications(self) -> set[str]:
+        """Only SQLite can attest that a release predating the registry committed."""
+        with self.transaction() as db:
+            known = {row[0] for row in db.execute("SELECT DISTINCT release FROM split_history")}
+            for (raw,) in db.execute("SELECT body FROM work WHERE kind='run'"):
+                run = json.loads(raw)
+                if run["status"] == "published":
+                    snapshot = (run.get("quality") or {}).get("snapshot_id")
+                    if snapshot:
+                        known.add(snapshot)
+            return known - {row[0] for row in db.execute("SELECT id FROM publication")}
+
+    @staticmethod
+    def record_publication(db, release_id: str, receipt: dict) -> None:
+        db.execute("INSERT OR IGNORE INTO publication VALUES (?,?)", (release_id, canonical(receipt)))

@@ -1,0 +1,260 @@
+"""Schema and shared mutations for corpus review decisions."""
+
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+
+from src.corpus.inventory import digest
+from src.corpus.storage import Conflict, Store
+from src.corpus.text import nfc
+
+Critical = Literal["numbers", "formula", "orthography", "negation", "layout"]
+Reviewer = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+Sha = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+PageKey = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}:(0|[1-9][0-9]{0,8})$")]
+Text = Annotated[str, StringConstraints(max_length=50000)]
+Note = Annotated[str, StringConstraints(max_length=500)]
+
+
+class ReviewDecision(BaseModel):
+    unit_id: str
+    action: Literal["accept", "correct", "exclude"]
+    reason: Note = Field(min_length=1)
+    text: Text | None = None
+    confirmed_against_image: bool
+    task: dict[str, Any] | None = None
+
+
+class ReviewRequest(ReviewDecision):
+    expected_revision: int
+    reviewer: Reviewer
+
+
+class GoldRequest(BaseModel):
+    unit_id: str
+    expected_revision: int
+    text: Text
+    reviewer: Reviewer
+    critical_kind: Critical | None = None
+    critical_exact: bool = False
+
+
+class PageReviewRequest(BaseModel):
+    expected_revision: int
+    disposition: Literal["blank", "visual_only"]
+    reviewer: Reviewer
+    reason: Note = Field(min_length=1)
+    confirmed_against_image: Literal[True]
+
+
+class MissingDecision(BaseModel):
+    source_sha256: Sha
+    page_index: int = Field(ge=0)
+    bbox: tuple[int, int, int, int]
+    text: Text
+    critical_kind: Critical | None = None
+    confirmed_against_image: Literal[True]
+
+    @field_validator("bbox")
+    @classmethod
+    def valid_box(cls, bbox):
+        x0, y0, x1, y1 = bbox
+        if not (0 <= x0 < x1 <= 1_000_000 and 0 <= y0 < y1 <= 1_000_000):
+            raise ValueError("Expected a nonempty box in millionths of the page")
+        return bbox
+
+
+class MissingRequest(MissingDecision):
+    expected_revision: int
+    reviewer: Reviewer
+
+
+class WorksheetPage(BaseModel):
+    disposition: Literal["", "blank", "visual_only", "has_text", "uncertain"]
+    note: Note = ""
+
+
+class WorksheetGold(BaseModel):
+    page_id: PageKey
+    text: Text
+    category: Critical | Literal["", None] = None
+    confirmed: Literal[True]
+
+
+class Worksheet(BaseModel):
+    """Accept the original offline review form and additional structured decisions."""
+
+    model_config = ConfigDict(extra="forbid")
+    run_id: str
+    source_revision: int = Field(ge=0)
+    reviewer: Reviewer
+    maps: dict[PageKey, WorksheetPage] = Field(default_factory=dict, max_length=200)
+    gold: dict[Sha, WorksheetGold] = Field(default_factory=dict, max_length=2000)
+    page_notes: dict[PageKey, Note] = Field(default_factory=dict, max_length=200)
+    reviews: list[ReviewDecision] = Field(default_factory=list, max_length=2000)
+    missing: list[MissingDecision] = Field(default_factory=list, max_length=2000)
+    request_id: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+def page_key(value: str) -> tuple[str, int]:
+    sha, index = value.split(":")
+    return sha, int(index)
+
+
+def validate_review(body: ReviewDecision) -> None:
+    if not body.confirmed_against_image and body.action != "exclude":
+        raise ValueError("IMAGE_CONFIRMATION_REQUIRED")
+    if body.action == "correct" and not (body.text or "").strip():
+        raise ValueError("CORRECTION_TEXT_REQUIRED")
+    if not body.reason.strip():
+        raise ValueError("REVIEW_REASON_REQUIRED")
+    if body.task:
+        required = {"ru_norm_v1": {"input", "surfaces"}, "qa_v1": {"question", "answer", "answer_span"},
+                    "correction_v1": {"input", "operation"}}
+        profile = body.task.get("profile")
+        if not isinstance(profile, str) or profile not in required or not required[profile] <= body.task.keys():
+            raise ValueError("INVALID_PROFILE_ANNOTATION")
+
+
+def same_reviewer(record: dict, reviewer: dict) -> bool:
+    if record.get("reviewer_id") and reviewer.get("reviewer_id"):
+        return record["reviewer_id"] == reviewer["reviewer_id"]
+    return record.get("reviewer", "").strip().casefold() == reviewer["reviewer"].strip().casefold()
+
+
+def apply_unit_review(unit, page, run, body: ReviewDecision, reviewer: dict) -> None:
+    if body.action != "exclude" and (unit["refs"][0]["bbox"] is None
+                                    or page["status"] == "failed" or unit["reason"] == "FIGURE_REQUIRED"):
+        raise Conflict("SOURCE_REQUIRES_REPROCESSING")
+    if unit.get("gold") and same_reviewer(unit["gold"], reviewer):
+        raise Conflict("GOLD_REVIEWER_NOT_INDEPENDENT")
+    updated = nfc(body.text) if body.action == "correct" else unit["text"]
+    if body.action != "exclude" and (not updated.strip() or "\ufffd" in updated or "\x00" in updated):
+        raise Conflict("DAMAGED_TEXT")
+    unit["transforms"].append({"rule": body.action, "from": unit["text"], "to": updated,
+                               **reviewer, "reason": body.reason, "revision": run["revision"] + 1})
+    unit["text"] = updated
+    unit["refs"][0]["output_span"] = [0, len(updated)]
+    unit["reason"] = "REVIEW_EXCLUDED" if body.action == "exclude" else None
+    unit["review_state"] = "excluded" if body.action == "exclude" else "image_verified"
+    unit["review_revision"] = run["revision"] + 1
+    unit["task"] = body.task
+    unit["unit_id"] = digest(["kae.corpus.unit.v1", unit["refs"], unit["krm_text"], updated,
+                              unit["role"], unit["review_revision"]])
+
+
+def require_assessment_page(run, sha, index):
+    if not any(item["sha256"] == sha and index in item["assessment_pages"] for item in run["config"]["selection"]):
+        raise Conflict("OUTSIDE_FROZEN_ASSESSMENT")
+
+
+def apply_gold(unit, page, run, gold: dict, expected_page=None):
+    ref = unit["refs"][0]
+    address = (ref["source_sha256"], ref["page_index"])
+    if expected_page is not None and expected_page != address:
+        raise Conflict("GOLD_PAGE_MISMATCH")
+    require_assessment_page(run, *address)
+    if any(same_reviewer(transform, gold) for transform in unit["transforms"]):
+        raise Conflict("GOLD_REVIEWER_NOT_INDEPENDENT")
+    unit["gold"] = gold
+
+
+def build_gold(text, critical_kind, critical_exact, reviewer):
+    if critical_kind and not text.strip():
+        raise ValueError("CRITICAL_GOLD_TEXT_REQUIRED")
+    if "\x00" in text or "\ufffd" in text:
+        raise ValueError("DAMAGED_GOLD_TEXT")
+    return {"text": nfc(text), "critical_kind": critical_kind, "critical_exact": critical_exact, **reviewer}
+
+
+def area(box):
+    return (box[2] - box[0]) * (box[3] - box[1])
+
+
+def intersection(a, b):
+    return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+
+
+def same_region(a, b):
+    return intersection(a, b) * 2 > min(area(a), area(b))
+
+
+def recovered_missing_gold(page):
+    """A successful re-extraction can satisfy an existing independent region."""
+    resolved = {}
+    remaining = []
+    for entry in page.get("missing_gold", []):
+        candidates = [unit for unit in page["units"] if not unit["reason"]
+                      and unit["unit_id"] not in resolved and unit["refs"][0].get("bbox")
+                      and same_region(entry["bbox"], unit["refs"][0]["bbox"])
+                      and nfc(unit["text"]).strip() == entry["gold"]["text"].strip()
+                      and (not unit.get("gold") or unit["gold"]["text"].strip() == entry["gold"]["text"].strip())
+                      and not any(same_reviewer(edit, entry["gold"]) for edit in unit["transforms"])]
+        if len(candidates) == 1:
+            resolved[candidates[0]["unit_id"]] = entry["gold"]
+        else:
+            remaining.append(entry)
+    return resolved, remaining
+
+
+def apply_missing_gold(_, page, run, body: MissingDecision, gold: dict):
+    require_assessment_page(run, body.source_sha256, body.page_index)
+    if page["status"] == "blank" or (page.get("human_page_review") or {}).get("disposition") in {"blank", "visual_only"}:
+        raise Conflict("PAGE_REVIEW_CONTRADICTS_GOLD")
+    for unit in page["units"]:
+        box = unit["refs"][0].get("bbox")
+        if box and (unit["source_text"].strip() or unit.get("gold")) and same_region(body.bbox, box):
+            raise Conflict("REGION_OVERLAPS_EXTRACTED_TEXT")
+    entries = page.setdefault("missing_gold", [])
+    if any(intersection(body.bbox, entry["bbox"]) for entry in entries):
+        raise Conflict("REGION_OVERLAPS_MISSING_GOLD")
+    entries.append({"bbox": list(body.bbox), "gold": gold})
+
+
+def worksheet_changes(body: Worksheet, reviewer: dict, role: str):
+    if ((body.gold or body.missing) and role != "evaluator") or (body.reviews and role != "operator"):
+        raise PermissionError("CORPUS_ROLE_REQUIRED")
+    units = [entry.unit_id for entry in body.reviews]
+    if len(set(units)) != len(units):
+        raise ValueError("DUPLICATE_REVIEW_UNIT")
+    changes = []
+    for key, entry in body.maps.items():
+        if not entry.note.strip() and entry.disposition:
+            raise ValueError("REVIEW_REASON_REQUIRED")
+        if not entry.disposition and not entry.note.strip():
+            continue
+
+        def map_change(_, page, run, entry=entry):
+            if entry.disposition in {"blank", "visual_only"}:
+                Store.apply_page_decision(page, {**reviewer, "disposition": entry.disposition,
+                                                 "reason": entry.note, "confirmed_against_image": True})
+            else:
+                page.setdefault("review_notes", []).append({**reviewer, "note": entry.note,
+                    "disposition": entry.disposition, "revision": run["revision"] + 1})
+
+        changes.append((page_key(key), map_change))
+    for key, note in body.page_notes.items():
+        if note.strip():
+            def note_change(_, page, run, note=note):
+                page.setdefault("review_notes", []).append(
+                    {**reviewer, "note": note, "revision": run["revision"] + 1})
+            changes.append((page_key(key), note_change))
+    for unit_id, entry in body.gold.items():
+        gold = build_gold(entry.text, entry.category or None, entry.confirmed, reviewer)
+        expected_page = page_key(entry.page_id)
+        changes.append((unit_id, lambda unit, page, run, gold=gold, address=expected_page:
+                        apply_gold(unit, page, run, gold, address)))
+    for entry in body.reviews:
+        validate_review(entry)
+        changes.append((entry.unit_id, lambda unit, page, run, entry=entry:
+                        apply_unit_review(unit, page, run, entry, reviewer)))
+    for entry in body.missing:
+        if not entry.text.strip():
+            raise ValueError("MISSING_GOLD_TEXT_REQUIRED")
+        gold = build_gold(entry.text, entry.critical_kind, True, reviewer)
+        changes.append(((entry.source_sha256, entry.page_index),
+                        lambda unit, page, run, entry=entry, gold=gold:
+                        apply_missing_gold(unit, page, run, entry, gold)))
+    if not changes:
+        raise ValueError("EMPTY_REVIEW_BATCH")
+    return changes

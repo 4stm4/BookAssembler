@@ -103,3 +103,30 @@ def test_manual_page_review_distinguishes_an_illustration_from_analyzer_failure(
     updated = store.review_page(key, 0, "document", 1, decision)
     assert updated["status"] == "reviewing" and updated["revision"] == 1 and "quality" not in updated
     assert [body["status"] for _, _, body in store.pages(key)] == ["failed", "visual_only"]
+
+
+def test_ocr_retry_preserves_independent_regions_without_sharing_them_in_cache(tmp_path):
+    from src.corpus.review import recovered_missing_gold
+
+    store = Store(tmp_path)
+    key = store.create("run", {"request_id": "region-retry"})[0]["id"]
+    store.update(key, "run", lambda row: row.update(status="running"))
+    bbox = [100, 200, 300, 400]
+    gold = {"text": "Пропущенный абзац.", "reviewer": "reader"}
+    missing = {"bbox": bbox, "gold": gold}
+    failed = {"status": "failed", "units": [], "failures": []}
+    assert store.checkpoint(key, 1, "document", 0, failed)
+    store.update(key, "run", lambda row: row.update(status="reviewing"))
+    store.apply_reviews(key, 0, [
+        (("document", 0), lambda _, page, run: page.update(missing_gold=[missing], review_notes=[{"note": "scan"}])),
+    ])
+    store.update(key, "run", lambda row: row.update(status="running", attempt=2))
+    recovered = {"unit_id": "ocr", "text": gold["text"], "reason": None,
+                 "refs": [{"bbox": bbox}], "transforms": []}
+    accepted = {"status": "accepted", "units": [recovered], "failures": []}
+    assert store.checkpoint(key, 2, "document", 0, accepted, "shared-cache")
+    _, _, page = next(store.pages(key))
+    assert page["review_notes"] == [{"note": "scan"}]
+    assert page["missing_gold"] == [missing]
+    assert recovered_missing_gold(page) == ({"ocr": gold}, [])
+    assert store.cached_page("shared-cache") == accepted

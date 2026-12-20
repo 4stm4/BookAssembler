@@ -291,7 +291,9 @@ def test_T11_T12_ocr_pause_restart_and_late_cancellation(tmp_path, monkeypatch):
 
 
 def test_T01_T16_T22_T23_release_requires_every_control_page(tmp_path, monkeypatch):
+    from src.api import corpora
     from src.corpus.reader import verify
+    from src.corpus.storage import Store
 
     root = tmp_path / "root"
     root.mkdir()
@@ -300,6 +302,7 @@ def test_T01_T16_T22_T23_release_requires_every_control_page(tmp_path, monkeypat
                                "Медный барсук нашёл янтарный компас"), strict=True))
     rng = Random(23)
     known = {}
+    missing_text = "Непрочитанный абзац. " * 8
     for family, marker in markers.items():
         texts = [
             [marker + " " + " ".join("".join(rng.choices("abcdefghijklmnopqrstuvwxyz", k=7))
@@ -307,8 +310,23 @@ def test_T01_T16_T22_T23_release_requires_every_control_page(tmp_path, monkeypat
             for _ in range(10)
         ]
         known[family] = texts
-        pdf(root / (family + ".pdf"), [list(zip((70, 225, 380, 535), page, strict=True)) for page in texts],
-            width=1200)
+        printed = [list(zip((70, 225, 380, 535), page, strict=True)) for page in texts]
+        if family == "work-train":
+            printed[0].append((620, missing_text.strip()))
+        pdf(root / (family + ".pdf"), printed, width=1600)
+    extract = corpora.extract_page
+    omitted = {}
+
+    def skip_paragraph(path, fmt, sha, index, view, serialize):
+        page = extract(path, fmt, sha, index, view, serialize)
+        for row in page["units"][:]:
+            if row["text"].startswith("Непрочитанный абзац."):
+                omitted.update(row["refs"][0])
+                assert row["text"] == missing_text.strip()
+                page["units"].remove(row)
+        return page
+
+    monkeypatch.setattr(corpora, "extract_page", skip_paragraph)
     configure(monkeypatch, tmp_path, {"fixture": root})
 
     def create_and_validate(client, route):
@@ -409,6 +427,59 @@ def test_T01_T16_T22_T23_release_requires_every_control_page(tmp_path, monkeypat
                 assert snapshots == previous_packages
             previous_packages = snapshots
 
+            if concurrency == 1:
+                # A failed commit must leave the previous release live and the orphan hidden.
+                notes = {"run_id": route.rsplit("/", 1)[-1], "source_revision": ready["revision"],
+                         "reviewer": "fixture", "page_notes": {
+                             f"{omitted['source_sha256']}:{omitted['page_index']}": "Second revision checked",
+                         }}
+                changed = client.post(PREFIX + route + "/review-batch", headers=OPERATOR, json=notes)
+                assert changed.status_code == 200, changed.text
+                candidate = create_and_validate(client, route)
+                new_id = candidate["quality"]["snapshot_id"]
+                assert new_id != material["release_id"]
+                new_base = PREFIX + f"/releases/{new_id}"
+                known_base = PREFIX + f"/releases/{material['release_id']}/download"
+                with monkeypatch.context() as interrupted:
+                    def fail_commit(*_):
+                        raise OSError("fixture failed between ZIP and commit")
+
+                    interrupted.setattr(Store, "record_publication", staticmethod(fail_commit))
+                    failed = publish(client, route, candidate)
+                    assert failed.status_code == 409, failed.text
+                orphan = tmp_path / "workers-1" / "state" / "corpus" / "releases" / new_id
+                assert (orphan / "train-only.zip").is_file()
+                # Simulate an older committed release recorded only in SQLite split history.
+                with Store(orphan.parent.parent).transaction() as db:
+                    db.execute("DELETE FROM publication WHERE id=?", (material["release_id"],))
+                with TestClient(create_app()) as restarted:
+                    assert restarted.get(new_base + "/download", headers=TRAINER).status_code == 404
+                    assert restarted.get(new_base + "/records/any/sources", headers=EVALUATOR).status_code == 404
+                    assert restarted.get(known_base, headers=TRAINER).content == snapshots["train-only"]
+                    retried = publish(restarted, route, candidate)
+                    assert retried.status_code == 201, retried.text
+                    assert retried.json()["files"] == candidate["quality"]["packages"]
+                    assert publish(restarted, route, candidate).status_code == 200
+                    disk = orphan / "train-only.zip"
+                    disk.write_bytes(disk.read_bytes() + b"modified")
+                    assert restarted.get(new_base + "/download", headers=TRAINER).status_code == 409
+
+                # A paragraph absent from all OCR rows still enters the independent denominator.
+                missing = client.post(PREFIX + route + "/gold/regions", headers=EVALUATOR, json={
+                    "expected_revision": candidate["revision"], "reviewer": "independent-reader",
+                    "source_sha256": omitted["source_sha256"], "page_index": omitted["page_index"],
+                    "bbox": omitted["bbox"], "text": missing_text.strip(), "confirmed_against_image": True,
+                })
+                assert missing.status_code == 200, missing.text
+                blocked = create_and_validate(client, route)
+                assert blocked["status"] == "blocked"
+                evidence = blocked["quality"]["evidence"]
+                assert len(evidence["missing_regions"]) == 1 and evidence["control_pages"] == 30
+                assert evidence["micro"][0] == len(missing_text.strip())
+                assert evidence["retained"]["work-train"] == [40, 41]
+                assert blocked["quality"]["checks"]["G09"]["reason"] in {"CER_HIGH", "GROUP_CER_HIGH"}
+                assert publish(client, route, blocked).status_code == 409
+
 
 def test_T28_changed_annotation_is_validated_again(tmp_path, monkeypatch):
     root = tmp_path / "root"
@@ -470,6 +541,91 @@ def test_T28_changed_annotation_is_validated_again(tmp_path, monkeypatch):
                        text="Вставьте букву. В главе 3 Л_на собрала семь яблок.")
                 rejected = client.get(PREFIX + route + "/examples", headers=OPERATOR)
                 assert rejected.status_code == 409 and rejected.json()["detail"] == "EMPTY_REQUIRED_SPLIT"
+
+
+def test_worksheet_preview_atomic_replay_and_named_reviewers(tmp_path, monkeypatch):
+    from src.api import corpora
+
+    root = tmp_path / "root"
+    root.mkdir()
+    text = "Лена заказала в библиотеке новый атлас."
+    pdf(root / "Маршрут.pdf", [[(90, text)], [(90, "Иллюстрация")]])
+    configure(monkeypatch, tmp_path, {"fixture": root})
+    monkeypatch.setenv("KAE_CORPUS_REVIEW_CREDENTIALS", json.dumps({
+        "operator": {"worker": "fixture-worker", "reviewer": "fixture-same-operator"},
+        "evaluator": {"reviewer": "fixture-reviewer"},
+    }))
+    operator = {"X-KAE-Corpus-Token": "fixture-worker"}
+    evaluator = {"X-KAE-Corpus-Token": "fixture-reviewer"}
+    same_operator = {"X-KAE-Corpus-Token": "fixture-same-operator"}
+    extract = corpora.extract_page
+
+    def blank_ocr(path, fmt, sha, index, view, serialize):
+        page = extract(path, fmt, sha, index, view, serialize)
+        if index == 1:
+            page.update(status="failed", units=[], ocr=[{"status": "unreadable"}])
+        return page
+
+    monkeypatch.setattr(corpora, "extract_page", blank_ocr)
+    with TestClient(create_app()) as client:
+        scanned = sent_inventory(client, "worksheet-source", ["fixture"])
+        sha, = scanned["result"]["blobs"]
+        response = client.post(PREFIX + "/runs", headers=operator, json={
+            "request_id": "worksheet-run", "inventory_id": scanned["id"],
+            "selection": [{"sha256": sha, "family_id": "fixture", "assessment_pages": [0]}],
+        })
+        assert response.status_code == 202, response.text
+        run_id = response.json()["run_id"]
+        route = f"/runs/{run_id}"
+        wait(client, route, {"reviewing"})
+        queue = client.get(PREFIX + route + "/assessment", headers=evaluator).json()
+        block, = queue["items"]
+        revision = queue["revision"]
+        unit = block["unit_id"]
+        by_key = f"{sha}:0"
+        next_page = f"{sha}:1"
+        worksheet = {
+            "run_id": run_id, "source_revision": revision, "reviewer": "Имя в форме",
+            "request_id": "fixture-worksheet-1",
+            "maps": {next_page: {"disposition": "visual_only", "note": "На скане только иллюстрация"}},
+            "page_notes": {by_key: "Заметка о сверке"},
+            "gold": {unit: {"page_id": by_key, "text": text, "category": "", "confirmed": True}},
+        }
+        batch = PREFIX + route + "/review-batch"
+        assert client.get(PREFIX + route + "/issues", headers=evaluator).status_code == 403
+        assert client.get(PREFIX + route + f"/pages/{sha}/0", headers=evaluator).status_code == 200
+        assert client.post(batch, headers=operator, json=worksheet).status_code == 403
+        assert client.post(batch, headers=EVALUATOR, json=worksheet).status_code == 403
+
+        preview = client.post(batch + "?preview=true", headers=evaluator, json=worksheet)
+        assert preview.status_code == 200, preview.text
+        assert preview.json() == {"revision": revision + 1, "decisions": 3, "preview": True, "replayed": False}
+        bad = {**worksheet, "gold": {unit: {**worksheet["gold"][unit], "page_id": next_page}}}
+        wrong_page = client.post(batch, headers=evaluator, json=bad)
+        assert wrong_page.status_code == 409 and wrong_page.json()["detail"] == "GOLD_PAGE_MISMATCH"
+        assert client.get(PREFIX + route, headers=operator).json()["revision"] == revision
+        assert client.get(PREFIX + route + "/pages?status=failed", headers=operator).json()["total"] == 1
+        assert client.get(PREFIX + route + "/assessment", headers=evaluator).json()["total"] == 1
+
+        applied = client.post(batch, headers=evaluator, json=worksheet)
+        assert applied.status_code == 200, applied.text
+        assert applied.json() == {**preview.json(), "preview": False}
+        assert client.post(batch, headers=evaluator, json=worksheet).json() == {**applied.json(), "replayed": True}
+        reused = client.post(batch, headers=evaluator, json=bad)
+        assert reused.status_code == 409 and reused.json()["detail"] == "REVIEW_BATCH_ID_REUSED"
+        stale = client.post(batch, headers=evaluator, json={**worksheet, "request_id": "another-id"})
+        assert stale.status_code == 409 and stale.json()["detail"] == "REVISION_CHANGED"
+        assert client.get(PREFIX + route + "/pages?status=failed", headers=operator).json()["total"] == 0
+        pages = client.get(PREFIX + route + "/pages", headers=operator).json()["items"]
+        assert pages[0]["review_notes"][0]["reviewer_id"] == "reviewer"
+        assert pages[1]["human_page_review"]["reviewer_id"] == "reviewer"
+        editorial = {"run_id": run_id, "source_revision": revision + 1, "reviewer": "Подпись изменена",
+                     "reviews": [{"unit_id": unit, "action": "accept", "reason": "Проверено",
+                                  "confirmed_against_image": True}]}
+        self_review = client.post(batch, headers=same_operator, json=editorial)
+        assert self_review.status_code == 409 and self_review.json()["detail"] == "GOLD_REVIEWER_NOT_INDEPENDENT"
+        independent = client.post(batch, headers=operator, json=editorial)
+        assert independent.status_code == 200, independent.text
 
 
 def test_T01_T04_T07_f01_inventory_djvu_and_quality_block(tmp_path, monkeypatch):

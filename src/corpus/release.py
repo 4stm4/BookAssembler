@@ -283,11 +283,41 @@ def export(directory: Path, snapshot: str, prepared: dict, quality_report: dict,
     return output
 
 
-def publish(destination: Path, snapshot: str, prepared: dict, report: dict, build_revision: str) -> dict:
+def check_release_file(path: Path, claim: dict) -> None:
+    with path.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_size != claim["bytes"] or (
+            hashlib.file_digest(stream, "sha256").hexdigest() != claim["sha256"]
+        ):
+            raise BlockedRelease("RELEASE_ARTIFACT_MISMATCH")
+
+
+def read_release_receipt(directory: Path, snapshot: str, *, expected: dict | None = None) -> dict:
+    receipt = json.loads((directory / "receipt.json").read_bytes())
+    if not isinstance(receipt, dict) or set(receipt) != set(SCOPES) or (expected is not None and receipt != expected):
+        raise BlockedRelease("RELEASE_RECEIPT_MISMATCH")
+    for scope, claim in receipt.items():
+        if not isinstance(claim, dict) or claim.get("scope") != scope or claim.get("snapshot_id") != snapshot:
+            raise BlockedRelease("RELEASE_RECEIPT_MISMATCH")
+        check_release_file(directory / f"{scope}.zip", claim)
+    return receipt
+
+
+def sync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def publish(destination: Path, snapshot: str, prepared: dict, report: dict, build_revision: str, *,
+            expected: dict | None = None) -> dict:
     """Verify two whole builds before moving a release into the visible namespace."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
-        return json.loads((destination / "receipt.json").read_bytes())
+        receipt = read_release_receipt(destination, snapshot, expected=expected)
+        sync_directory(destination.parent)
+        return receipt
     with tempfile.TemporaryDirectory(prefix=".candidate-", dir=destination.parent) as work:
         directory = Path(work)
         first, second = directory / "first", directory / "second"
@@ -296,9 +326,17 @@ def publish(destination: Path, snapshot: str, prepared: dict, report: dict, buil
         receipt = export(first, snapshot, prepared, report, build_revision)
         if export(second, snapshot, prepared, report, build_revision) != receipt:
             raise BlockedRelease("NON_REPRODUCIBLE_BUILD")
+        if expected is not None and receipt != expected:
+            raise BlockedRelease("RELEASE_ARTIFACT_MISMATCH")
         (first / "receipt.json").write_bytes(canonical(receipt) + b"\n")
+        for artifact in first.iterdir():
+            with artifact.open("rb") as stream:
+                os.fsync(stream.fileno())
+        sync_directory(first)
         try:
             os.rename(first, destination)
         except FileExistsError:
-            return json.loads((destination / "receipt.json").read_bytes())
+            receipt = read_release_receipt(destination, snapshot, expected=receipt)
+        sync_directory(destination.parent)
+        sync_directory(destination.parent.parent)
         return receipt

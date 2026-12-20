@@ -19,7 +19,11 @@ from pydantic import BaseModel, Field, field_validator
 from src.corpus.extract import extract_page, page_view, physical_count
 from src.corpus.inventory import copy_occurrence, digest, inventory
 from src.corpus.profiles import PROFILES
-from src.corpus.release import POLICY, BlockedRelease, export, prepare, publish
+from src.corpus.release import (POLICY, BlockedRelease, check_release_file, export, prepare,
+                                publish, read_release_receipt)
+from src.corpus.review import (GoldRequest, MissingRequest, PageReviewRequest, ReviewRequest,
+                               Worksheet, apply_gold, apply_missing_gold, apply_unit_review,
+                               build_gold, recovered_missing_gold, validate_review, worksheet_changes)
 from src.corpus.storage import Conflict, Store
 from src.corpus.text import cer, compose_pages, nfc, quality, words
 
@@ -67,38 +71,10 @@ class RunRequest(BaseModel):
     order: dict[str, list[int | str]] = Field(default_factory=dict)
 
 
-class ReviewRequest(BaseModel):
-    unit_id: str
-    expected_revision: int
-    action: Literal["accept", "correct", "exclude"]
-    reviewer: str = Field(min_length=1, max_length=120)
-    reason: str = Field(min_length=1, max_length=500)
-    text: str | None = Field(default=None, max_length=50000)
-    confirmed_against_image: bool
-    task: dict[str, Any] | None = None
-
-
 class ReleaseRequest(BaseModel):
     snapshot_id: str
     expected_revision: int
     policy_sha256: str
-
-
-class GoldRequest(BaseModel):
-    unit_id: str
-    expected_revision: int
-    text: str = Field(max_length=50000)
-    reviewer: str = Field(min_length=1, max_length=120)
-    critical_kind: Literal["numbers", "formula", "orthography", "negation", "layout"] | None = None
-    critical_exact: bool = False
-
-
-class PageReviewRequest(BaseModel):
-    expected_revision: int
-    disposition: Literal["blank", "visual_only"]
-    reviewer: str = Field(min_length=1, max_length=120)
-    reason: str = Field(min_length=1, max_length=500)
-    confirmed_against_image: Literal[True]
 
 
 def _registered_roots() -> dict[str, Path]:
@@ -114,15 +90,66 @@ def _registered_roots() -> dict[str, Path]:
     return roots
 
 
-def _role(authorization: str | None, allowed: tuple[str, ...]) -> str:
+def _review_credentials() -> dict:
+    raw = os.environ.get("KAE_CORPUS_REVIEW_CREDENTIALS")
+    if raw is None:
+        return {}
+    try:
+        roles = json.loads(raw)
+        if set(roles) != {"operator", "evaluator"} or not all(
+            isinstance(rows, dict) and rows and all(
+                name.strip() == name and name and isinstance(token, str) and token
+                for name, token in rows.items()
+            ) for rows in roles.values()
+        ):
+            raise ValueError
+        tokens = [token for rows in roles.values() for token in rows.values()]
+        if len(set(tokens)) != len(tokens):
+            raise ValueError
+        return roles
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ValueError("INVALID_CORPUS_REVIEW_CREDENTIALS") from exc
+
+
+def _identity(authorization: str | None, allowed: tuple[str, ...], *, review=False):
     value = authorization or ""
     scheme, _, token = value.partition(" ")
     if scheme.casefold() == "bearer" and token:
+        credentials = _review_credentials()
+        for role, rows in credentials.items():
+            for reviewer_id, expected in rows.items():
+                if hmac.compare_digest(expected.encode(), token.encode()):
+                    if role in allowed:
+                        return role, reviewer_id
+                    raise HTTPException(403, detail="CORPUS_ROLE_REQUIRED")
         for role in allowed:
+            if review and role in credentials:
+                continue
             expected = os.environ.get(f"KAE_CORPUS_{role.upper()}_TOKEN")
             if expected and hmac.compare_digest(expected.encode(), token.encode()):
-                return role
+                return role, None
     raise HTTPException(403, detail="CORPUS_ROLE_REQUIRED")
+
+
+def _role(authorization: str | None, allowed: tuple[str, ...]) -> str:
+    return _identity(authorization, allowed)[0]
+
+
+def _review_actor(authorization: str | None = Header(default=None),
+                  x_kae_corpus_token: str | None = Header(default=None)):
+    return _identity(f"Bearer {x_kae_corpus_token}" if x_kae_corpus_token else authorization,
+                     ("operator", "evaluator"), review=True)
+
+
+def _candidate_reader(actor=Depends(_review_actor)):
+    role, identity = actor
+    if identity is not None and role != "operator":
+        raise HTTPException(403, detail="CORPUS_ROLE_REQUIRED")
+    return actor
+
+
+def _reviewer(name, actor):
+    return {"reviewer": name, **({"reviewer_id": actor[1]} if actor[1] is not None else {})}
 
 
 def _operator(authorization: str | None = Header(default=None),
@@ -140,16 +167,27 @@ def _parser_results(store: Store, run: dict, *, include_gold: bool = False):
     selection = {item["sha256"]: item for item in run["config"]["selection"]}
     for sha, _, page in store.pages(run["id"]):
         item = selection[sha]
+        resolved, missing = recovered_missing_gold(page) if include_gold else ({}, [])
         for row in page["units"]:
             exposed = row if include_gold else {key: value for key, value in row.items() if key != "gold"}
+            if row["unit_id"] in resolved and not row.get("gold"):
+                exposed = {**exposed, "gold": resolved[row["unit_id"]]}
             if item.get("equivalent_to"):
                 exposed = {**exposed, "reason": exposed["reason"] or "SCAN_EQUIVALENT"}
             yield {**exposed, **{key: item[key] for key in ("family_id", "grade", "subject", "difficulty")}}
+        for entry in missing:
+            ref = {"source_sha256": sha, "page_index": page["page_index"], "bbox": entry["bbox"]}
+            yield {"unit_id": digest(["missing-gold", ref]), "refs": [ref], "family_id": item["family_id"],
+                   "text": "", "source_text": "", "reason": "OCR_MISSING_REGION", "gold": entry["gold"]}
 
 
 def _needs_image_review(unit: dict) -> bool:
     return (unit["reason"] is None and unit["review_state"] != "image_verified"
             and (unit["role"] in {"formula", "table", "exercise"} or unit["text"].rstrip().endswith("-")))
+
+
+def _valid_release_id(value: str) -> bool:
+    return len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
 
 
 def _run_summary(store: Store, run: dict) -> dict:
@@ -182,6 +220,7 @@ def _run_summary(store: Store, run: dict) -> dict:
 def corpus_router(bridge, serialize):
     router = APIRouter(prefix="/api/v1/corpora")
     roots = _registered_roots()
+    _review_credentials()
     store = Store(Path(os.environ.get("KAE_DATA_DIR", ".kae")) / "corpus")
     worker_lock = asyncio.Lock()
     publication_lock = asyncio.Lock()
@@ -435,7 +474,7 @@ def corpus_router(bridge, serialize):
     @router.get("/runs/{key}/issues")
     def issues(key: str, reason: str | None = None, subject: str | None = None, status: str | None = None,
                critical_only: bool = False,
-               offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200), _: str = Depends(_operator)):
+               offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200), _=Depends(_candidate_reader)):
         run = get(key, "run")
         rows = [row for row in _parser_results(store, run)
                 if (reason is None or row["reason"] == reason) and (subject is None or row["subject"] == subject)
@@ -444,12 +483,12 @@ def corpus_router(bridge, serialize):
         return {"revision": run["revision"], "total": len(rows), "items": rows[offset:offset + limit]}
 
     @router.get("/runs/{key}/attempts")
-    def attempts(key: str, _: str = Depends(_operator)):
+    def attempts(key: str, _=Depends(_candidate_reader)):
         get(key, "run")
         return {"items": store.attempt_history(key)}
 
     @router.get("/runs/{key}/units/{unit_id}")
-    def read_unit(key: str, unit_id: str, _: str = Depends(_operator)):
+    def read_unit(key: str, unit_id: str, _=Depends(_candidate_reader)):
         run = get(key, "run")
         row = next((row for row in _parser_results(store, run) if row["unit_id"] == unit_id), None)
         if row is None:
@@ -476,100 +515,100 @@ def corpus_router(bridge, serialize):
         run = get(key, "run")
         rows = [{"source_sha256": sha, "page_index": number, "status": row["status"],
                  "failures": row["failures"], "ocr_statuses": [entry["status"] for entry in row["ocr"]],
-                 "human_page_review": row.get("human_page_review")}
+                 "human_page_review": row.get("human_page_review"), "review_notes": row.get("review_notes", [])}
                 for sha, number, row in store.pages(key) if status is None or row["status"] == status]
         return {"revision": run["revision"], "total": len(rows), "items": rows[offset:offset + limit]}
 
-    @router.post("/runs/{key}/pages/{sha}/{index}/review")
-    def review_page(key: str, sha: str, index: int, body: PageReviewRequest, _: str = Depends(_operator)):
+    def reviewed(key, revision, changes, **options):
         get(key, "run")
         try:
-            return store.review_page(key, body.expected_revision, sha, index, body.model_dump())
+            return store.apply_reviews(key, revision, changes, **options)
         except Conflict as exc:
             raise HTTPException(409, detail=str(exc)) from exc
         except KeyError as exc:
-            raise HTTPException(404, detail="PAGE_NOT_FOUND") from exc
+            detail = "PAGE_NOT_FOUND" if isinstance(exc.args[0], tuple) else "UNIT_NOT_FOUND"
+            raise HTTPException(404, detail=detail) from exc
+
+    @router.post("/runs/{key}/pages/{sha}/{index}/review")
+    def review_page(key: str, sha: str, index: int, body: PageReviewRequest, actor=Depends(_review_actor)):
+        decision = {**body.model_dump(), **_reviewer(body.reviewer, actor)}
+        run, _ = reviewed(key, body.expected_revision, [
+            ((sha, index), lambda _, page, run: store.apply_page_decision(page, decision)),
+        ])
+        return run
 
     @router.post("/runs/{key}/reviews")
-    def review(key: str, body: ReviewRequest, _: str = Depends(_operator)):
-        get(key, "run")
-        if not body.confirmed_against_image and body.action != "exclude":
-            raise HTTPException(422, detail="IMAGE_CONFIRMATION_REQUIRED")
-        if body.action == "correct" and not (body.text or "").strip():
-            raise HTTPException(422, detail="CORRECTION_TEXT_REQUIRED")
-        if body.task:
-            profile = body.task.get("profile")
-            required = {"ru_norm_v1": {"input", "surfaces"}, "qa_v1": {"question", "answer", "answer_span"},
-                        "correction_v1": {"input", "operation"}}
-            if profile not in required or not required[profile] <= body.task.keys():
-                raise HTTPException(422, detail="INVALID_PROFILE_ANNOTATION")
-
-        def change(unit, page, run):
-            if body.action != "exclude" and (unit["refs"][0]["bbox"] is None
-                                            or page["status"] == "failed"
-                                            or unit["reason"] == "FIGURE_REQUIRED"):
-                raise Conflict("SOURCE_REQUIRES_REPROCESSING")
-            gold = unit.get("gold")
-            if gold and gold["reviewer"].strip().casefold() == body.reviewer.strip().casefold():
-                raise Conflict("GOLD_REVIEWER_NOT_INDEPENDENT")
-            updated = nfc(body.text) if body.action == "correct" else unit["text"]
-            if body.action != "exclude" and (not updated.strip() or "\ufffd" in updated or "\x00" in updated):
-                raise Conflict("DAMAGED_TEXT")
-            unit["transforms"].append({"rule": body.action, "from": unit["text"], "to": updated,
-                                       "reviewer": body.reviewer, "reason": body.reason,
-                                       "revision": run["revision"] + 1})
-            unit["text"] = updated
-            unit["refs"][0]["output_span"] = [0, len(updated)]
-            unit["reason"] = "REVIEW_EXCLUDED" if body.action == "exclude" else None
-            unit["review_state"] = "excluded" if body.action == "exclude" else "image_verified"
-            unit["review_revision"] = run["revision"] + 1
-            unit["task"] = body.task
-            unit["unit_id"] = digest(["kae.corpus.unit.v1", unit["refs"], unit["krm_text"], updated,
-                                      unit["role"], unit["review_revision"]])
-
+    def review(key: str, body: ReviewRequest, actor=Depends(_candidate_reader)):
         try:
-            return store.review(key, body.expected_revision, body.unit_id, change)
-        except Conflict as exc:
-            raise HTTPException(409, detail=str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(404, detail="UNIT_NOT_FOUND") from exc
+            validate_review(body)
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        reviewer = _reviewer(body.reviewer, actor)
+        run, _ = reviewed(key, body.expected_revision, [
+            (body.unit_id, lambda unit, page, run: apply_unit_review(unit, page, run, body, reviewer)),
+        ])
+        return run
 
     @router.post("/runs/{key}/gold")
-    def add_gold(key: str, body: GoldRequest, _: str = Depends(_evaluator)):
-        get(key, "run")
-        if body.critical_kind and not body.text.strip():
-            raise HTTPException(422, detail="CRITICAL_GOLD_TEXT_REQUIRED")
-
-        def change(unit, page, run):
-            sha = unit["refs"][0]["source_sha256"]
-            selection = next(item for item in run["config"]["selection"] if item["sha256"] == sha)
-            if page["page_index"] not in selection["assessment_pages"]:
-                raise Conflict("OUTSIDE_FROZEN_ASSESSMENT")
-            reviewer = body.reviewer.strip().casefold()
-            if any(transform.get("reviewer", "").strip().casefold() == reviewer for transform in unit["transforms"]):
-                raise Conflict("GOLD_REVIEWER_NOT_INDEPENDENT")
-            unit["gold"] = {"text": nfc(body.text), "reviewer": body.reviewer,
-                            "critical_kind": body.critical_kind, "critical_exact": body.critical_exact}
-
+    def add_gold(key: str, body: GoldRequest, actor=Depends(_review_actor)):
+        if actor[0] != "evaluator":
+            raise HTTPException(403, detail="CORPUS_ROLE_REQUIRED")
         try:
-            return store.review(key, body.expected_revision, body.unit_id, change)
-        except Conflict as exc:
-            raise HTTPException(409, detail=str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(404, detail="UNIT_NOT_FOUND") from exc
+            gold = build_gold(body.text, body.critical_kind, body.critical_exact, _reviewer(body.reviewer, actor))
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        run, _ = reviewed(key, body.expected_revision, [
+            (body.unit_id, lambda unit, page, run: apply_gold(unit, page, run, gold)),
+        ])
+        return run
+
+    @router.post("/runs/{key}/gold/regions")
+    def add_missing_gold(key: str, body: MissingRequest, actor=Depends(_review_actor)):
+        if actor[0] != "evaluator":
+            raise HTTPException(403, detail="CORPUS_ROLE_REQUIRED")
+        try:
+            if not body.text.strip():
+                raise ValueError("MISSING_GOLD_TEXT_REQUIRED")
+            gold = build_gold(body.text, body.critical_kind, True, _reviewer(body.reviewer, actor))
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        _, result = reviewed(key, body.expected_revision, [
+            ((body.source_sha256, body.page_index),
+             lambda unit, page, run: apply_missing_gold(unit, page, run, body, gold)),
+        ])
+        return result
+
+    @router.post("/runs/{key}/review-batch")
+    def review_batch(key: str, body: Worksheet, preview: bool = False, actor=Depends(_review_actor)):
+        if key != body.run_id:
+            raise HTTPException(409, detail="REVIEW_RUN_MISMATCH")
+        try:
+            reviewer = _reviewer(body.reviewer, actor)
+            changes = worksheet_changes(body, reviewer, actor[0])
+        except PermissionError as exc:
+            raise HTTPException(403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        signature = digest([actor, body.model_dump(mode="json", exclude={"request_id"})])
+        _, result = reviewed(key, body.source_revision, changes,
+                             batch=(body.request_id or signature, signature), preview=preview)
+        return result
 
     @router.get("/runs/{key}/assessment")
     def assessment_queue(key: str, offset: int = Query(0, ge=0), limit: int = Query(30, ge=1, le=120),
                          _: str = Depends(_evaluator)):
         run = get(key, "run")
-        chosen = {(item["sha256"], index) for item in run["config"]["selection"]
-                  for index in item["assessment_pages"]}
+        chosen = {(item["sha256"], index): item["family_id"] for item in run["config"]["selection"]
+                  for index in item["assessment_pages"]
+                  if index in run["documents"].get(item["sha256"], {}).get("pages", [])}
         rows = []
         for unit in _parser_results(store, run, include_gold=True):
             ref = unit["refs"][0]
             if not unit.get("gold") and ref.get("bbox") and (ref["source_sha256"], ref["page_index"]) in chosen:
                 rows.append({"unit_id": unit["unit_id"], "refs": unit["refs"], "family_id": unit["family_id"]})
-        return {"revision": run["revision"], "total": len(rows), "items": rows[offset:offset + limit]}
+        return {"revision": run["revision"], "total": len(rows), "items": rows[offset:offset + limit],
+                "pages": [{"source_sha256": sha, "page_index": index, "family_id": family}
+                          for (sha, index), family in sorted(chosen.items())]}
 
     def assessment(run: dict, units: list[dict]) -> tuple[dict, dict]:
         expected = {(item["sha256"], index) for item in run["config"]["selection"]
@@ -578,15 +617,19 @@ def corpus_router(bridge, serialize):
         seen = set()
         critical = Counter()
         critical_errors = 0
+        missing_regions = []
         for unit in units:
             if gold := unit.get("gold"):
                 ref = unit["refs"][0]
                 if gold["text"].strip():
                     seen.add((ref["source_sha256"], ref["page_index"]))
                 groups.setdefault(unit["family_id"], []).append(unit)
+                missing = unit["reason"] == "OCR_MISSING_REGION"
+                if missing:
+                    missing_regions.append({**ref, "reference_codepoints": len(gold["text"])})
                 if category := gold["critical_kind"]:
                     critical[category] += 1
-                    critical_errors += int(unit["reason"] is None and (
+                    critical_errors += int(missing or unit["reason"] is None and (
                         not gold["critical_exact"] or nfc(unit["text"]) != gold["text"]
                     ))
         metrics = {}
@@ -614,6 +657,7 @@ def corpus_router(bridge, serialize):
         return gate, {"control_pages": len(seen), "required_pages": len(expected), "by_family": metrics,
                       "missing_control_pages": [{"source_sha256": sha, "page_index": index}
                                                 for sha, index in sorted(expected - seen)],
+                      "missing_regions": missing_regions,
                       "raw_by_family": raw, "critical": dict(critical), "critical_errors": critical_errors,
                       "retained": retained, "micro": micro}
 
@@ -653,17 +697,23 @@ def corpus_router(bridge, serialize):
         }
         recipe_config = {key: value for key, value in run["config"].items()
                          if key not in {"request_id", "inventory_id"}}
-        snapshot = digest([recipe_config, [(unit["unit_id"], unit["reason"], unit.get("gold")) for unit in units],
+        snapshot = digest(["publication.v1", recipe_config, run["revision"], pages,
+                           [(unit["unit_id"], unit["reason"], unit.get("gold")) for unit in units],
                            POLICY, build_revision])
         report = {"snapshot_id": snapshot, "policy_sha256": digest(POLICY), "revision": run["revision"],
+                  "build_revision": build_revision, "publication_contract": 1,
                   "coverage": {"scheduled": len(expected), "completed": len(pages)}, "evidence": evidence,
                   "by_subject": {}, "by_grade": {}, "by_format": {},
                   "losses": dict(Counter(unit["reason"] for unit in units if unit["reason"])), "checks": {},
                   "evidence_refs": sorted(unit["unit_id"] for unit in units if unit.get("gold"))}
         for key in ("G05", "G06", "G07", "G08", "G10"):
             checks[key] = ("NOT_RUN", "NO_VERIFIED_PACKAGE")
-        report["checks"] = {key: {"result": outcome, "reason": reason if outcome != "PASS" else None}
-                            for key, (outcome, reason) in sorted(checks.items())}
+        def describe_checks():
+            report["checks"] = {key: {"result": outcome, "reason": reason if outcome != "PASS" else None}
+                                for key, (outcome, reason) in sorted(checks.items())}
+            report["blocked_reasons"] = [check["reason"] for check in report["checks"].values() if check["reason"]]
+            report["status"] = "blocked" if report["blocked_reasons"] else "ready"
+
         try:
             _, prepared = prepared_run(run)
         except (BlockedRelease, ValueError, KeyError, TypeError) as exc:
@@ -682,17 +732,17 @@ def corpus_router(bridge, serialize):
                 first.mkdir()
                 second.mkdir()
                 try:
+                    # This report is released only if both generated copies pass.
+                    checks["G07"] = checks["G08"] = checks["G10"] = ("PASS", None)
+                    describe_checks()
                     metrics = export(first, snapshot, prepared, report, build_revision)
-                    checks["G07"] = checks["G08"] = ("PASS", None)
                     same = metrics == export(second, snapshot, prepared, report, build_revision)
                     checks["G10"] = ("PASS" if same else "FAIL", "NON_REPRODUCIBLE_BUILD")
                     report["packages"] = metrics
                 except (ValueError, OSError, KeyError, TypeError) as exc:
                     checks["G07"] = checks["G08"] = ("FAIL", str(exc))
-        report["checks"] = {key: {"result": outcome, "reason": reason if outcome != "PASS" else None}
-                            for key, (outcome, reason) in sorted(checks.items())}
-        report["blocked_reasons"] = [check["reason"] for check in report["checks"].values() if check["reason"]]
-        report["status"] = "blocked" if report["blocked_reasons"] else "ready"
+                    checks["G10"] = ("NOT_RUN", "NO_VERIFIED_PACKAGE")
+        describe_checks()
         return report
 
     async def handle_validate(_, payload, ctx):
@@ -716,6 +766,17 @@ def corpus_router(bridge, serialize):
     async def recover():
         if not (store.directory / "catalog.sqlite3").is_file():
             return
+        for release_id in store.legacy_publications():
+            if not _valid_release_id(release_id):
+                continue
+            try:
+                receipt = await asyncio.to_thread(
+                    read_release_receipt, store.directory / "releases" / release_id, release_id
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            with store.transaction() as db:
+                store.record_publication(db, release_id, receipt)
         for kind in ("inventory", "run"):
             for job in store.work_list(kind):
                 state = job["status"]
@@ -755,7 +816,7 @@ def corpus_router(bridge, serialize):
         return get(key, "run").get("quality") or {"status": "not_run"}
 
     @router.get("/runs/{key}/examples")
-    def examples(key: str, limit: int = Query(4, ge=1, le=12), _: str = Depends(_operator)):
+    def examples(key: str, limit: int = Query(4, ge=1, le=12), _=Depends(_candidate_reader)):
         run = get(key, "run")
         if run["status"] not in {"reviewing", "ready", "blocked", "published"}:
             raise HTTPException(409, detail="RUN_NOT_SETTLED")
@@ -782,27 +843,45 @@ def corpus_router(bridge, serialize):
                     or report.get("policy_sha256") != body.policy_sha256):
                 raise HTTPException(409, detail="RELEASE_BLOCKED_OR_STALE")
             root = store.directory / "releases" / body.snapshot_id
-            if root.exists():
-                response.status_code = 200
-                return {"release_id": body.snapshot_id, "files": json.loads((root / "receipt.json").read_bytes())}
-            _, prepared = await asyncio.to_thread(prepared_run, run)
-            def commit_release():
-                # Fence the visible publication against a concurrent review.
+            previous = store.published_receipt(body.snapshot_id)
+            try:
+                if previous is not None:
+                    receipt = await asyncio.to_thread(read_release_receipt, root, body.snapshot_id, expected=previous)
+                    response.status_code = 200
+                else:
+                    if (report.get("publication_contract") != 1 or report.get("build_revision") != build_revision
+                            or not report.get("packages") or run["status"] != "ready"):
+                        raise Conflict("REVALIDATE_BEFORE_PUBLICATION")
+                    _, prepared = await asyncio.to_thread(prepared_run, run)
+                    archive_report = {name: value for name, value in report.items() if name != "packages"}
+                    receipt = await asyncio.to_thread(publish, root, body.snapshot_id, prepared, archive_report,
+                                                      build_revision, expected=report["packages"])
+                # Files may already exist after a crash. Only this transaction makes them downloadable.
                 with store.transaction() as db:
                     latest = store.read(db, key, "run")
-                    if latest["revision"] != body.expected_revision or latest["status"] != "ready":
-                        raise HTTPException(409, detail="RELEASE_BLOCKED_OR_STALE")
-                    store.freeze_splits(db, prepared["split_plan"], body.snapshot_id)
-                    receipt = publish(root, body.snapshot_id, prepared, report, build_revision)
+                    if (latest["revision"] != body.expected_revision or latest["status"] not in {"ready", "published"}
+                            or latest.get("quality") != report):
+                        raise Conflict("RELEASE_BLOCKED_OR_STALE")
+                    if previous is None:
+                        store.freeze_splits(db, prepared["split_plan"], body.snapshot_id)
+                        store.record_publication(db, body.snapshot_id, receipt)
                     latest["status"] = "published"
                     store.write(db, latest)
-                    return receipt
-
-            try:
-                receipt = await asyncio.to_thread(commit_release)
-            except (ValueError, OSError) as exc:
+            except (ValueError, OSError, KeyError, TypeError) as exc:
                 raise HTTPException(409, detail=str(exc)) from exc
             return {"release_id": body.snapshot_id, "files": receipt}
+
+    def committed_package(release_id, scope):
+        receipt = store.published_receipt(release_id) if _valid_release_id(release_id) else None
+        if receipt is None:
+            raise HTTPException(404, detail="RELEASE_NOT_FOUND")
+        package = store.directory / "releases" / release_id / f"{scope}.zip"
+        try:
+            claim = receipt[scope]
+            check_release_file(package, claim)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(409, detail="RELEASE_ARTIFACT_INVALID") from exc
+        return package, claim
 
     @router.get("/releases/{release_id}/download")
     def download(release_id: str, scope: Literal["train-only", "validation", "evaluator"] = "train-only",
@@ -810,25 +889,15 @@ def corpus_router(bridge, serialize):
         _role(f"Bearer {x_kae_corpus_token}" if x_kae_corpus_token else authorization,
               ("evaluator",) if scope == "evaluator" else ("operator", "evaluator", "trainer")
               if scope == "train-only" else ("operator", "evaluator", "validator"))
-        if len(release_id) != 64 or any(ch not in "0123456789abcdef" for ch in release_id):
-            raise HTTPException(404, detail="RELEASE_NOT_FOUND")
-        base = store.directory / "releases" / release_id
-        package = base / f"{scope}.zip"
-        if not package.is_file():
-            raise HTTPException(404, detail="RELEASE_NOT_FOUND")
-        receipt = json.loads((base / "receipt.json").read_bytes())
+        package, claim = committed_package(release_id, scope)
         return FileResponse(package, filename=f"{release_id}-{scope}.zip",
-                            headers={"X-Content-SHA256": receipt[scope]["sha256"]})
+                            headers={"X-Content-SHA256": claim["sha256"]})
 
     @router.get("/releases/{release_id}/records/{record_id}/sources")
     def published_sources(release_id: str, record_id: str, _: str = Depends(_evaluator)):
         from zipfile import ZipFile
 
-        if len(release_id) != 64 or any(ch not in "0123456789abcdef" for ch in release_id):
-            raise HTTPException(404, detail="RELEASE_NOT_FOUND")
-        package = store.directory / "releases" / release_id / "evaluator.zip"
-        if not package.is_file():
-            raise HTTPException(404, detail="RELEASE_NOT_FOUND")
+        package, _ = committed_package(release_id, "evaluator")
         with ZipFile(package) as archive, archive.open("sources.jsonl") as stream:
             for line in stream:
                 row = json.loads(line)
