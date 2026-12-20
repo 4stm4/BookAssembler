@@ -3,6 +3,7 @@ import concurrent.futures
 import pytest
 
 from src.corpus.inventory import copy_occurrence, inventory
+from src.corpus.review import Worksheet, worksheet_changes
 from src.corpus.storage import Conflict, Store
 
 
@@ -73,6 +74,46 @@ def test_T14_stale_review_rejected_after_real_revision_change(tmp_path):
     with pytest.raises(Conflict, match="REVISION_CHANGED"):
         store.review(key, 0, "original", lambda row, page, run: row.update(text="равняется"))
     assert list(store.pages(key))[0][2]["units"][0]["text"] == "не равняется"
+
+
+def test_structural_review_previews_without_changing_revision_and_persists_provenance(tmp_path):
+    store = Store(tmp_path)
+    key = store.create("run", {"request_id": "structural-review"})[0]["id"]
+    store.update(key, "run", lambda record: record.update(status="running"))
+    original_box, new_box = [100, 220, 400, 300], [100, 180, 490, 350]
+    unit = {"unit_id": "original", "role": "table", "text": "4/9", "source_text": "4/9", "krm_text": "4/9",
+            "refs": [{"bbox": original_box, "source_span": [0, 3], "krm_id": "original-krm"}],
+            "line_geometry": [{"bbox": [.0001, .00022, .0004, .0003], "text": "4/9"}],
+            "table": [[{"text": "4/9"}]], "transforms": [], "reason": None,
+            "gold": {"text": "4/9", "reviewer": "independent"}, "task": {"input": "4/9"}}
+    assert store.checkpoint(key, 1, "doc", 0, {"status": "accepted", "failures": [], "units": [unit]})
+    store.update(key, "run", lambda record: record.update(status="blocked", quality={"status": "blocked"}))
+    decision = {"unit_id": "original", "action": "correct", "reason": "Verified the whole fraction",
+                "confirmed_against_image": True, "role": "formula", "bbox": new_box}
+    body = Worksheet(run_id=key, source_revision=0, reviewer="operator", reviews=[decision])
+    with pytest.raises(PermissionError, match="CORPUS_ROLE_REQUIRED"):
+        worksheet_changes(body, {"reviewer": "independent"}, "evaluator")
+    with pytest.raises(ValueError, match="Expected a nonempty box"):
+        Worksheet(run_id=key, source_revision=0, reviewer="operator",
+                  reviews=[{**decision, "bbox": [100, 220, 100, 300]}])
+    changes = worksheet_changes(body, {"reviewer": "operator"}, "operator")
+    _, preview = store.apply_reviews(key, 0, changes, preview=True)
+    assert preview == {"revision": 1, "decisions": 1, "preview": True, "replayed": False}
+    assert store.get(key, "run")["revision"] == 0
+    assert next(store.pages(key))[2]["units"] == [unit]
+    _, applied = store.apply_reviews(key, 0, changes)
+    assert applied["revision"] == 1
+    revised = next(Store(tmp_path).pages(key))[2]["units"][0]
+    assert revised["role"] == "formula" and revised["refs"][0]["bbox"] == new_box
+    assert revised["unit_id"] != unit["unit_id"] and revised["review_state"] == "image_verified"
+    assert revised["gold"] == unit["gold"] and revised["task"] == unit["task"]
+    assert revised["refs"][0]["source_span"] == [0, 3] and revised["refs"][0]["krm_id"] == "original-krm"
+    assert revised["line_geometry"] == [] and "table" not in revised
+    assert revised["transforms"][-1] == {
+        "rule": "correct", "from": "4/9", "to": "4/9", "reviewer": "operator",
+        "reason": "Verified the whole fraction", "revision": 1, "role_from": "table",
+        "role_to": "formula", "bbox_from": original_box, "bbox_to": new_box,
+    }
 
 
 def test_T17_published_family_cannot_move_or_be_renamed(tmp_path):

@@ -539,6 +539,8 @@ def corpus_router(bridge, serialize):
 
     @router.post("/runs/{key}/reviews")
     def review(key: str, body: ReviewRequest, actor=Depends(_candidate_reader)):
+        if body.edits_structure and actor[0] != "operator":
+            raise HTTPException(403, detail="CORPUS_ROLE_REQUIRED")
         try:
             validate_review(body)
         except ValueError as exc:
@@ -589,7 +591,13 @@ def corpus_router(bridge, serialize):
             raise HTTPException(403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, detail=str(exc)) from exc
-        signature = digest([actor, body.model_dump(mode="json", exclude={"request_id"})])
+        payload = body.model_dump(mode="json", exclude={"request_id"})
+        # Keep receipts for batches submitted before structural corrections replayable.
+        for decision in payload["reviews"]:
+            for field in ("role", "bbox"):
+                if decision[field] is None:
+                    del decision[field]
+        signature = digest([actor, payload])
         _, result = reviewed(key, body.source_revision, changes,
                              batch=(body.request_id or signature, signature), preview=preview)
         return result

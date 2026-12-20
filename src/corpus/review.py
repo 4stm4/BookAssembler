@@ -2,7 +2,7 @@
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
 from src.corpus.inventory import digest
 from src.corpus.storage import Conflict, Store
@@ -14,6 +14,18 @@ Sha = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 PageKey = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}:(0|[1-9][0-9]{0,8})$")]
 Text = Annotated[str, StringConstraints(max_length=50000)]
 Note = Annotated[str, StringConstraints(max_length=500)]
+BlockRole = Literal["prose", "heading", "caption", "formula", "table", "code", "exercise", "problem",
+                    "answer", "solution", "rule", "definition", "theorem", "proof", "example", "remark"]
+
+
+def valid_box(bbox):
+    x0, y0, x1, y1 = bbox
+    if not (0 <= x0 < x1 <= 1_000_000 and 0 <= y0 < y1 <= 1_000_000):
+        raise ValueError("Expected a nonempty box in millionths of the page")
+    return bbox
+
+
+Box = Annotated[tuple[int, int, int, int], AfterValidator(valid_box)]
 
 
 class ReviewDecision(BaseModel):
@@ -23,6 +35,12 @@ class ReviewDecision(BaseModel):
     text: Text | None = None
     confirmed_against_image: bool
     task: dict[str, Any] | None = None
+    role: BlockRole | None = None
+    bbox: Box | None = None
+
+    @property
+    def edits_structure(self) -> bool:
+        return self.role is not None or self.bbox is not None
 
 
 class ReviewRequest(ReviewDecision):
@@ -50,18 +68,10 @@ class PageReviewRequest(BaseModel):
 class MissingDecision(BaseModel):
     source_sha256: Sha
     page_index: int = Field(ge=0)
-    bbox: tuple[int, int, int, int]
+    bbox: Box
     text: Text
     critical_kind: Critical | None = None
     confirmed_against_image: Literal[True]
-
-    @field_validator("bbox")
-    @classmethod
-    def valid_box(cls, bbox):
-        x0, y0, x1, y1 = bbox
-        if not (0 <= x0 < x1 <= 1_000_000 and 0 <= y0 < y1 <= 1_000_000):
-            raise ValueError("Expected a nonempty box in millionths of the page")
-        return bbox
 
 
 class MissingRequest(MissingDecision):
@@ -102,9 +112,11 @@ def page_key(value: str) -> tuple[str, int]:
 
 
 def validate_review(body: ReviewDecision) -> None:
+    if body.edits_structure and body.action != "correct":
+        raise ValueError("STRUCTURE_REQUIRES_CORRECTION")
     if not body.confirmed_against_image and body.action != "exclude":
         raise ValueError("IMAGE_CONFIRMATION_REQUIRED")
-    if body.action == "correct" and not (body.text or "").strip():
+    if body.action == "correct" and not (body.text or "").strip() and (body.text is not None or not body.edits_structure):
         raise ValueError("CORRECTION_TEXT_REQUIRED")
     if not body.reason.strip():
         raise ValueError("REVIEW_REASON_REQUIRED")
@@ -123,22 +135,39 @@ def same_reviewer(record: dict, reviewer: dict) -> bool:
 
 
 def apply_unit_review(unit, page, run, body: ReviewDecision, reviewer: dict) -> None:
-    if body.action != "exclude" and (unit["refs"][0]["bbox"] is None
+    ref = unit["refs"][0]
+    original_box = ref["bbox"]
+    bbox = list(body.bbox) if body.bbox is not None else original_box
+    role = body.role or unit["role"]
+    if body.action != "exclude" and (bbox is None
                                     or page["status"] == "failed" or unit["reason"] == "FIGURE_REQUIRED"):
         raise Conflict("SOURCE_REQUIRES_REPROCESSING")
     if unit.get("gold") and same_reviewer(unit["gold"], reviewer):
         raise Conflict("GOLD_REVIEWER_NOT_INDEPENDENT")
-    updated = nfc(body.text) if body.action == "correct" else unit["text"]
+    updated = nfc(body.text) if body.action == "correct" and body.text is not None else unit["text"]
     if body.action != "exclude" and (not updated.strip() or "\ufffd" in updated or "\x00" in updated):
         raise Conflict("DAMAGED_TEXT")
-    unit["transforms"].append({"rule": body.action, "from": unit["text"], "to": updated,
-                               **reviewer, "reason": body.reason, "revision": run["revision"] + 1})
+    transform = {"rule": body.action, "from": unit["text"], "to": updated,
+                 **reviewer, "reason": body.reason, "revision": run["revision"] + 1}
+    if role != unit["role"]:
+        transform.update(role_from=unit["role"], role_to=role)
+        unit["role"] = role
+        if role != "table":
+            unit.pop("table", None)
+    if bbox != original_box:
+        transform.update(bbox_from=original_box, bbox_to=bbox)
+        ref["bbox"] = bbox
+        # The OCR line positions and cell grid describe the old region.
+        unit["line_geometry"] = []
+        unit.pop("table", None)
+    unit["transforms"].append(transform)
     unit["text"] = updated
-    unit["refs"][0]["output_span"] = [0, len(updated)]
+    ref["output_span"] = [0, len(updated)]
     unit["reason"] = "REVIEW_EXCLUDED" if body.action == "exclude" else None
     unit["review_state"] = "excluded" if body.action == "exclude" else "image_verified"
     unit["review_revision"] = run["revision"] + 1
-    unit["task"] = body.task
+    if not body.edits_structure or body.task is not None or updated != transform["from"]:
+        unit["task"] = body.task
     unit["unit_id"] = digest(["kae.corpus.unit.v1", unit["refs"], unit["krm_text"], updated,
                               unit["role"], unit["review_revision"]])
 

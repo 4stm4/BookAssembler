@@ -36,6 +36,12 @@ const statuses: Record<string, string> = {
   paused: 'Пауза', cancelled: 'Отменено', reviewing: 'Сверка', validating: 'Проверка',
   blocked: 'Выпуск заблокирован', published: 'Опубликовано', failed: 'Ошибка',
 };
+const blockRoles: Record<string, string> = {
+  prose: 'Обычный текст', heading: 'Заголовок', caption: 'Подпись', formula: 'Формула',
+  table: 'Таблица', code: 'Код', exercise: 'Упражнение', problem: 'Задача', answer: 'Ответ',
+  solution: 'Решение', rule: 'Правило', definition: 'Определение', theorem: 'Теорема',
+  proof: 'Доказательство', example: 'Пример', remark: 'Замечание',
+};
 const button = 'rounded-lg bg-slate-800 px-3 py-2 text-sm text-slate-100 hover:bg-slate-700 disabled:opacity-40';
 const primary = 'rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-40';
 const field = 'rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100';
@@ -101,6 +107,9 @@ export function TrainingCorpora() {
   const [gold, setGold] = useState<{items: GoldUnit[]; pages: GoldPage[]; total: number; revision: number}>();
   const [worksheet, setWorksheet] = useState<{body: unknown; preview: ReviewBatch}>();
   const [missingBox, setMissingBox] = useState<number[]>();
+  const [reviewRole, setReviewRole] = useState('');
+  const [reviewBox, setReviewBox] = useState<number[]>();
+  const [drawingReviewBox, setDrawingReviewBox] = useState(false);
   const boxStart = useRef<number[]>(null);
   const [blind, setBlind] = useState(false);
   const [critical, setCritical] = useState('');
@@ -203,13 +212,28 @@ export function TrainingCorpora() {
     setCriticalOnly(onlyCritical);
   };
   const missingMode = blind && unit?.unit_id === '';
-  const shownBox = missingMode ? missingBox : unit?.refs[0]?.bbox;
+  const canEditStructure = Boolean(unit && !blind && !pageIssue);
+  const originalBox = unit?.refs[0]?.bbox;
+  const changedBox = canEditStructure && reviewBox && reviewBox.some((value, index) => value !== originalBox?.[index])
+    ? reviewBox : undefined;
+  const changedRole = canEditStructure && reviewRole !== unit?.role ? reviewRole : undefined;
+  const structureChanged = Boolean(changedRole || changedBox);
+  const canDrawBox = missingMode || (canEditStructure && drawingReviewBox);
+  const shownBox = missingMode ? missingBox : changedBox ?? originalBox;
   const drawBox = (event: PointerEvent<HTMLImageElement>) => {
     if (!boxStart.current) return;
     const [x0, y0] = boxStart.current;
     const [x1, y1] = scanPoint(event);
-    setMissingBox([Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)]);
+    const box = [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)];
+    if (missingMode) setMissingBox(box);
+    else setReviewBox(box);
   };
+  const reviewDecision = (action: 'accept' | 'correct' | 'exclude') => ({
+    unit_id: unit?.unit_id, action, text: reviewText, reason, confirmed_against_image: imageChecked,
+    ...(action === 'correct' ? {role: changedRole, bbox: changedBox} : {}),
+  });
+  const canCorrect = Boolean(reviewer.trim() && reason.trim() && imageChecked && reviewText.trim() &&
+    !drawingReviewBox && (!changedBox || (changedBox[0] < changedBox[2] && changedBox[1] < changedBox[3])));
   const download = async (release: string) => {
     const response = await fetch('/api/v1/corpora/releases/' + release + '/download?scope=train-only',
       { headers: { 'X-KAE-Corpus-Token': auth } });
@@ -433,7 +457,11 @@ export function TrainingCorpora() {
             <h2 className="mb-2 text-lg font-semibold">Блоки на сверку</h2>
             <div className="max-h-60 divide-y divide-slate-800 overflow-auto">
               {issues.items.map(row => <button key={row.unit_id} className="block w-full p-2 text-left text-sm hover:bg-slate-800"
-                onClick={() => { setPageIssue(undefined); setBlind(false); setUnit({...row, revision: issues.revision}); setReviewText(row.text); setImageChecked(false); }}>
+                onClick={() => {
+                  setPageIssue(undefined); setBlind(false); setUnit({...row, revision: issues.revision});
+                  setReviewText(row.text); setReviewRole(row.role); setReviewBox(undefined);
+                  setDrawingReviewBox(false); setImageChecked(false);
+                }}>
                 <span className="mr-2 text-indigo-300">Лист {(row.refs[0]?.page_index ?? 0) + 1}</span>
                 {row.reason ?? row.review_state} · {row.source_text.slice(0, 160)}
               </button>)}
@@ -486,20 +514,28 @@ export function TrainingCorpora() {
             <div className="grid gap-4 md:grid-cols-2">
               <div>{scan && <div className="relative inline-block max-w-full">
                 <img src={scan} alt="Изображение исходного листа" draggable={false}
-                  className={'block max-h-[65vh] max-w-full' + (missingMode ? ' cursor-crosshair touch-none' : '')}
+                  className={'block max-h-[65vh] max-w-full' + (canDrawBox ? ' cursor-crosshair touch-none' : '')}
                   onPointerDown={event => {
-                    if (!missingMode || event.button !== 0) return;
+                    if (!canDrawBox || event.button !== 0 || !event.isPrimary) return;
                     event.currentTarget.setPointerCapture(event.pointerId);
                     boxStart.current = scanPoint(event);
-                    setImageChecked(false); setMissingBox(undefined);
+                    setImageChecked(false);
+                    drawBox(event);
                   }}
                   onPointerMove={drawBox}
-                  onPointerUp={event => { drawBox(event); boxStart.current = null; }}
-                  onPointerCancel={() => { boxStart.current = null; setMissingBox(undefined); }} />
-                {shownBox && <span className="pointer-events-none absolute border-2 border-indigo-500 bg-indigo-500/15"
-                  style={{left: shownBox[0] / 10000 + '%', top: shownBox[1] / 10000 + '%',
-                    width: (shownBox[2] - shownBox[0]) / 10000 + '%',
-                    height: (shownBox[3] - shownBox[1]) / 10000 + '%'}} />}
+                  onPointerUp={event => {
+                    if (!boxStart.current) return;
+                    drawBox(event); boxStart.current = null; setDrawingReviewBox(false);
+                  }}
+                  onPointerCancel={() => {
+                    boxStart.current = null; setMissingBox(undefined); setReviewBox(undefined); setDrawingReviewBox(false);
+                  }} />
+                {(changedBox ? [originalBox, shownBox] : [shownBox]).map((box, index) => box &&
+                  <span key={index} data-review-box={changedBox && index === 0 ? 'original' : 'current'}
+                    className={'pointer-events-none absolute border-2 ' +
+                      (changedBox && index === 0 ? 'border-dashed border-amber-400' : 'border-indigo-500 bg-indigo-500/15')}
+                    style={{left: box[0] / 10000 + '%', top: box[1] / 10000 + '%',
+                      width: (box[2] - box[0]) / 10000 + '%', height: (box[3] - box[1]) / 10000 + '%'}} />)}
               </div>}</div>
               <div className="grid content-start gap-3">
                 {missingMode && <p className="text-sm text-slate-300">Выделите пропуск рамкой на скане и перепишите текст.</p>}
@@ -510,6 +546,25 @@ export function TrainingCorpora() {
                       'OCR не извлёк текст. Сверьте весь лист с изображением.'}
                 </p>}
                 {!blind && !pageIssue && <pre className="whitespace-pre-wrap rounded bg-slate-950 p-3 text-sm">{unit.source_text}</pre>}
+                {canEditStructure && <>
+                  <label className="grid gap-1 text-sm">Тип блока
+                    <select className={field} value={reviewRole} onChange={event => {
+                      setReviewRole(event.target.value); setImageChecked(false);
+                    }}>
+                      {!Object.hasOwn(blockRoles, unit.role) && <option value={unit.role}>{unit.role}</option>}
+                      {Object.entries(blockRoles).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                    </select>
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    <button className={button} disabled={!scan || drawingReviewBox} onClick={() => {
+                      setDrawingReviewBox(true); setImageChecked(false);
+                    }}>Выделить новые границы</button>
+                    {(drawingReviewBox || changedBox) && <button className={button} onClick={() => {
+                      boxStart.current = null; setDrawingReviewBox(false); setReviewBox(undefined); setImageChecked(false);
+                    }}>Вернуть исходные границы</button>}
+                  </div>
+                  {drawingReviewBox && <p className="text-sm text-slate-300">Протяните рамку от одного угла блока до другого.</p>}
+                </>}
                 {!pageIssue && <label className="grid gap-1 text-sm">Проверенный текст<textarea className={field} rows={7} value={reviewText} onChange={e => setReviewText(e.target.value)} /></label>}
                 {!blind && unit.source_text !== reviewText && (() => {
                   const diff = changedText(unit.source_text, reviewText);
@@ -528,7 +583,13 @@ export function TrainingCorpora() {
                   </select>
                 </label>}
                 <label className="text-sm"><input type="checkbox" checked={imageChecked} onChange={e => setImageChecked(e.target.checked)} /> Сверено с изображением</label>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  {structureChanged && <button className={button} disabled={!canCorrect} onClick={() => work(async () => {
+                    const preview = await api<ReviewBatch>('/runs/' + runId + '/review-batch?preview=true', {
+                      run_id: runId, source_revision: unit.revision, reviewer, reviews: [reviewDecision('correct')],
+                    });
+                    setMessage('Предпросмотр правки прошёл. Сохранённая ревизия ' + (preview.revision - 1) + '.');
+                  })}>Предпросмотр правки</button>}
                   {pageIssue ? (['blank', 'visual_only'] as const).map(disposition =>
                     <button key={disposition} className={button}
                       disabled={!!pageIssue.failures.length ||
@@ -556,10 +617,10 @@ export function TrainingCorpora() {
                       }
                       setUnit(undefined); setGold(await api('/runs/' + runId + '/assessment')); await refresh();
                     })}>{missingMode ? 'Сохранить пропуск OCR' : 'Сохранить эталон'}</button> : (['accept', 'correct', 'exclude'] as const).map(action =>
-                    <button key={action} className={button} disabled={!reviewer.trim() || !reason.trim() || (action !== 'exclude' && !imageChecked)}
+                    <button key={action} className={button} disabled={action === 'correct' ? !canCorrect :
+                      structureChanged || drawingReviewBox || !reviewer.trim() || !reason.trim() || (action !== 'exclude' && !imageChecked)}
                       onClick={() => work(async () => {
-                        await api('/runs/' + runId + '/reviews', { unit_id: unit.unit_id, expected_revision: unit.revision,
-                          action, text: reviewText, reviewer, reason, confirmed_against_image: imageChecked });
+                        await api('/runs/' + runId + '/reviews', {...reviewDecision(action), expected_revision: unit.revision, reviewer});
                         setUnit(undefined); await readIssues(offset); await refresh();
                       })}>{({accept: 'Подтвердить', correct: 'Исправить', exclude: 'Исключить'})[action]}</button>)}
                 </div>
