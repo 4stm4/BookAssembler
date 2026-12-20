@@ -334,3 +334,79 @@ def test_T27_school_grades_do_not_become_ordinals(tmp_path):
     assert [row["restored_text"] for row, _ in built["groups"]["train"]] == [rows[0]["text"]]
     export(tmp_path, "grades", built, {"status": "test"}, "test")
     assert verify(tmp_path / "train-only.zip")["rows"] == 1
+
+
+def test_clm_training_uses_exported_targets_and_updates_weights(tmp_path):
+    import subprocess
+    import sys
+
+    import numpy as np
+
+    from src.corpus.train_clm import CausalModel, batches
+
+    texts = ("аб ба аб ба аб ба аб ба аб ба", "аб ба аб ба аб ба аб бы", "медный барсук")
+    units = [unit(family, text, i) for i, (family, text) in enumerate(zip(PINNED, texts, strict=True), 1)]
+    tokenizer = DictionaryTokenizer([])
+    built = prepare(units, profile="clm_v1", pinned=PINNED, seed=42, window=4,
+                    supplied_tokenizer=tokenizer.artifact())
+    receipt = export(tmp_path, "training-fixture", built, {"status": "test"}, "test")
+    train_zip, valid_zip = tmp_path / "train-only.zip", tmp_path / "validation.zip"
+
+    # Compare every input/label used by the trainer to an independently framed document.
+    frame = [1, *tokenizer.encode(texts[0]), 2]
+    expected = []
+    for i, (token, target) in enumerate(zip(frame, frame[1:])):
+        history = [0, token] if i % 4 == 0 else frame[i - 1:i + 1]
+        expected.append((history, target))
+    with ZipFile(train_zip) as package:
+        actual = [(context.tolist(), int(label)) for contexts, labels in batches(package, "train", 2, 7)
+                  for context, label in zip(contexts, labels, strict=True)]
+    assert actual == expected
+    assert [label for _, label in actual].count(2) == 1
+
+    checkpoint = tmp_path / "model.npz"
+    process = subprocess.run([
+        sys.executable, "-m", "src.corpus.train_clm",
+        "--train", str(train_zip), "--train-sha256", receipt["train-only"]["sha256"],
+        "--validation", str(valid_zip), "--validation-sha256", receipt["validation"]["sha256"],
+        "--output", str(checkpoint), "--epochs", "12", "--batch-size", "7", "--context-size", "2",
+        "--embedding-size", "10", "--hidden-size", "16", "--learning-rate", "0.15", "--seed", "42",
+    ], check=True, capture_output=True, text=True)
+    report = json.loads(process.stdout)
+    assert report["trained_positions"] == len(expected) * 12
+    assert report["content_tokens"] == len(frame) - 2
+    assert report["epochs"][-1]["validation"]["loss"] < report["initial_validation"]["loss"]
+    initial = CausalModel(report["config"]["vocabulary_size"], 2, 10, 16, 42)
+    with np.load(checkpoint, allow_pickle=False) as saved:
+        assert json.loads(saved["metadata"].item()) == report
+        assert json.loads(saved["tokenizer"].item()) == tokenizer.artifact()
+        for name, weights in initial.parameters.items():
+            assert saved[name].shape == weights.shape and np.isfinite(saved[name]).all()
+            assert not np.array_equal(saved[name], weights)
+
+
+def test_clm_training_refuses_invalid_packages_and_existing_checkpoint(data):
+    from src.corpus.train_clm import train
+
+    directory, prepared, receipts = data
+    checkpoint = directory / "model.npz"
+    train_zip = directory / "train-only.zip"
+    train_sha256 = receipts["train-only"]["sha256"]
+    with pytest.raises(InvalidPackage, match="RECEIPT_MISMATCH"):
+        train(train_zip, "0" * 64, checkpoint)
+    with pytest.raises(InvalidPackage, match="UNEXPECTED_SCOPE"):
+        train(directory / "evaluator.zip", receipts["evaluator"]["sha256"], checkpoint)
+    with pytest.raises(InvalidPackage, match="UNEXPECTED_SCOPE"):
+        train(train_zip, train_sha256, checkpoint, validation_path=train_zip, validation_sha256=train_sha256)
+
+    other = directory / "other"
+    other.mkdir()
+    other_receipt = export(other, "other-snapshot", prepared, {"status": "test"}, "test")
+    with pytest.raises(InvalidPackage, match="VALIDATION_RELEASE_MISMATCH"):
+        train(train_zip, train_sha256, checkpoint, validation_path=other / "validation.zip",
+              validation_sha256=other_receipt["validation"]["sha256"])
+    assert not checkpoint.exists()
+    checkpoint.write_bytes(b"previous checkpoint")
+    with pytest.raises(FileExistsError):
+        train(train_zip, train_sha256, checkpoint)
+    assert checkpoint.read_bytes() == b"previous checkpoint"

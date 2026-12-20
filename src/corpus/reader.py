@@ -8,6 +8,7 @@ import json
 import re
 import zipfile
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 SCOPES = {"train-only": "train", "validation": "valid", "evaluator": "test"}
@@ -77,22 +78,34 @@ def _verify_labels(record: dict, rows: list[dict], tokens: list[int], period: in
     return offset
 
 
+@contextmanager
+def open_verified_package(path: Path, *, receipt_sha256: str | None = None,
+                          trusted: dict[str, dict] | None = None, expected_scope: str | None = None):
+    """Keep the checked archive open for a consumer to read."""
+    with ExitStack() as stack:
+        try:
+            stream = stack.enter_context(path.open("rb"))
+            if receipt_sha256:
+                checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+                _require(checksum == receipt_sha256, "RECEIPT_MISMATCH")
+                stream.seek(0)
+            package = stack.enter_context(zipfile.ZipFile(stream))
+            report = _verify_zip(package, trusted, expected_scope=expected_scope)
+        except InvalidPackage:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
+            raise InvalidPackage("INVALID_PACKAGE") from exc
+        yield package, report
+
+
 def verify(path: Path, *, receipt_sha256: str | None = None,
            trusted: dict[str, dict] | None = None) -> dict:
     """Read archive and independently recompute contents, index and CLM targets."""
-    if receipt_sha256:
-        with path.open("rb") as stream:
-            _require(hashlib.file_digest(stream, "sha256").hexdigest() == receipt_sha256, "RECEIPT_MISMATCH")
-    try:
-        with zipfile.ZipFile(path) as package:
-            return _verify_zip(package, trusted)
-    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
-        if isinstance(exc, InvalidPackage):
-            raise
-        raise InvalidPackage("INVALID_PACKAGE") from exc
+    with open_verified_package(path, receipt_sha256=receipt_sha256, trusted=trusted) as (_, report):
+        return report
 
 
-def _verify_zip(package: zipfile.ZipFile, trusted: dict[str, dict] | None) -> dict:
+def _verify_zip(package: zipfile.ZipFile, trusted: dict[str, dict] | None, *, expected_scope: str | None = None) -> dict:
     filenames = package.namelist()
     _require(len(filenames) == len(set(filenames)), "DUPLICATE_FILE")
     _require("manifest.json" in filenames and all("/" not in name and "\\" not in name for name in filenames),
@@ -102,6 +115,7 @@ def _verify_zip(package: zipfile.ZipFile, trusted: dict[str, dict] | None) -> di
     _require(manifest.get("schema_version") == "kae.corpus.release.v1", "RELEASE_SCHEMA")
     scope = manifest["scope"]
     _require(scope in SCOPES, "FILE_SCOPE")
+    _require(expected_scope is None or scope == expected_scope, "UNEXPECTED_SCOPE")
     split = SCOPES[scope]
     profile = manifest["profile_id"]
     _require(profile in {"clm_v1", "mlm_v1", "span_v1", "ru_norm_v1", "correction_v1", "qa_v1"}, "PROFILE")
@@ -299,11 +313,10 @@ def main() -> None:
     parser.add_argument("--windows", type=int, choices=range(1, 17))
     args = parser.parse_args()
     try:
-        result = verify(args.package, receipt_sha256=args.sha256)
-        if args.windows:
-            from itertools import islice
+        with open_verified_package(args.package, receipt_sha256=args.sha256) as (package, result):
+            if args.windows:
+                from itertools import islice
 
-            with zipfile.ZipFile(args.package) as package:
                 name = f"{SCOPES[result['scope']]}.tokens.jsonl"
                 _require(name in package.namelist(), "CLM_WINDOWS_UNAVAILABLE")
                 with package.open(name) as stream:
