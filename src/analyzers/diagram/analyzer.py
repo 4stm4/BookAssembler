@@ -31,7 +31,7 @@ from src.krm.models import (
 )
 
 from src.analyzers.diagram.ink import PageInk, drawn, is_figure, letters, printed_ink, read_page, strokes_ink, with_marks
-from src.analyzers.diagram.signals import FIGURE_ZOOM, GAP, INK_LEVEL, LEFT_PAD, MASK_PAD, MAX_LABEL_WIDTH, MAX_LABEL_WORDS, MIN_LABELS, NOTE_LINES, NOTE_SIZE, PAD, REACH, RIGHT_PAD, TOUCH, _RE_FIGURE_CAPTION, _RE_SUBLABEL, log
+from src.analyzers.diagram.signals import BODY_ROW_EMS, COLUMN_INDENT_EMS, COLUMN_NEIGHBOR_EMS, FIGURE_ZOOM, GAP, INK_LEVEL, LEFT_PAD, MARGIN_SHADOW_HEIGHT, MARGIN_SHADOW_WIDTH, MASK_PAD, MAX_LABEL_WIDTH, MAX_LABEL_WORDS, MIN_LABELS, NOTE_LINES, NOTE_SIZE, PAD, PROSE_LINE_CHARS, REACH, RIGHT_PAD, TOUCH, _RE_FIGURE_CAPTION, _RE_SUBLABEL, log
 from src.analyzers.diagram.rules import Box, _bbox_of, _runs_on, _size_of, _text_of, between, drawings, figure_area, holds, is_caption, is_small, meets, near, over
 from src.analyzers.heading.rules import _word_char_ratio, body_size
 from src.analyzers.heading.signals import MIN_WORD_CHAR_RATIO
@@ -54,12 +54,13 @@ class _Line:
     caption: bool
     runs_on: bool
     page_text: bool = False
+    body_row: bool = False
 
     @property
     def fixed(self) -> bool:
         """The page's wherever it stands: in a drawing's area it is text
         the drawing stands about."""
-        return self.caption or (self.runs_on and self.page_text)
+        return self.caption or self.body_row or (self.runs_on and self.page_text)
 
 class DiagramDetectorAnalyzer(BaseAnalyzer):
     def __init__(self) -> None:
@@ -161,7 +162,7 @@ class DiagramDetectorAnalyzer(BaseAnalyzer):
         # the page's text a drawing stands clear of: its running text for a
         # stroke to be a mark on, every line of it for two drawings to
         # stand either side of - and what else of the page is no text
-        running = [_bbox_of(b) for b in texts if any(l.fixed for l in lines if l.block is b)]
+        running = [line.box for line in lines if line.fixed]
         others = [_bbox_of(b) for b, _ in blocks if not _is_text(b) and not isinstance(b, (CodeBlock, FormulaBlock))]
         tables = [_bbox_of(b) for b, _ in blocks if isinstance(b, TableBlock)]
         seeds = drawn(np, ink, running + others)
@@ -197,7 +198,7 @@ class DiagramDetectorAnalyzer(BaseAnalyzer):
             gap = between(area, _bbox_of(caption)) if caption is not None else None
             for line in lines:
                 noted = gap is not None and holds(gap, line.box)
-                if line.caption or (line.fixed and not noted) or any(line is o for o in own):
+                if line.caption or line.body_row or (line.fixed and not noted) or any(line is o for o in own):
                     continue
                 if (noted or holds(area, line.box) or near(line.box, strokes, touch)
                         or (not line.page_text and near(line.box, area, reach))):
@@ -218,6 +219,10 @@ class DiagramDetectorAnalyzer(BaseAnalyzer):
             return False
 
         box = tuple(printed["box"])
+        left, top, right, bottom = box
+        if (bottom - top >= MARGIN_SHADOW_HEIGHT and right - left <= MARGIN_SHADOW_WIDTH
+                and min(left, 1.0 - right) <= ink.ems(1.0)[0]):
+            return False
         parent, at = self._place(page, box, {id(l.block) for l in own} | taken)
         parts = sorted({l.block.id if l.inline is None else f"{l.block.id}/{_line_number(l)}" for l in own}
                        | {b.id for b, _ in marks})
@@ -472,11 +477,33 @@ def _page_lines(np, ink: PageInk, page: int, blocks: List[Tuple[Any, ContainerUn
     running = sorted(letters(np, ink, l.box, share=75) for l in lines if l.runs_on)
     body_tall = running[len(running) // 2] if running else 0.0
     for line, height in zip(lines, tall):
+        width = line.box[2] - line.box[0]
+        # OCR can read a column as small print, especially on a photographed
+        # spread. A wide run of words or symbols still belongs to the page.
+        line.body_row = (width >= ink.ems(BODY_ROW_EMS)[0] and len(line.text) >= PROSE_LINE_CHARS
+                         and (len(line.text.split()) > MAX_LABEL_WORDS or
+                              sum(char.isalnum() for char in line.text) >= PROSE_LINE_CHARS * 0.75))
         size = next((pl.get("size") or 0.0 for pl in (line.block.metadata or {}).get("printed_lines") or []
                      if holds(line.box, tuple(pl["box"]))), 0.0)
         reads = _word_char_ratio(line.text) >= MIN_WORD_CHAR_RATIO
-        line.page_text = line.caption or (reads and not is_small(size, ink.em, height, body_tall, line.text))
+        line.page_text = line.caption or line.body_row or (reads and not is_small(size, ink.em, height, body_tall, line.text))
+    _protect_column_rows(lines, ink)
     return lines
+
+
+def _protect_column_rows(lines: List[_Line], ink: PageInk) -> None:
+    """Keep short entries and wrapped fragments aligned with running text."""
+    anchors = [line.box for line in lines if line.body_row]
+    indent = ink.ems(COLUMN_INDENT_EMS)[0]
+    distance = ink.ems(COLUMN_NEIGHBOR_EMS)[1]
+    for line in lines:
+        if line.fixed or not any(char.isalnum() for char in line.text):
+            continue
+        left, top, _, bottom = line.box
+        aligned = [box for box in anchors if abs(left - box[0]) <= indent
+                   and (top - distance <= box[3] <= top or bottom <= box[1] <= bottom + distance)]
+        if len(aligned) >= 2:
+            line.body_row = line.page_text = True
 
 
 def _line_number(line: _Line) -> int:

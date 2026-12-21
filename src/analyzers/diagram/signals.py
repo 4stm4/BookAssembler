@@ -28,6 +28,16 @@ MAX_LABEL_WIDTH = 0.30  # schematic labels are narrow; body text spans wider
 # DATA IN DEVICE IN" over four rows of the Intel 3000 manual's block
 # diagram), its wires read as letters ("CLX -I L,---.---"), in short ones.
 PROSE_LINE_CHARS = 20
+# A printed line this wide in body ems can be page text even when OCR
+# misestimates its print size or breaks a mathematical expression into symbols.
+BODY_ROW_EMS = 12
+# Short index entries and wrapped lines can share the left edge and baseline
+# spacing of a column of longer entries.
+COLUMN_INDENT_EMS = 1.25
+COLUMN_NEIGHBOR_EMS = 5.0
+# A narrow scan shadow along an outer edge can extend almost the entire page.
+MARGIN_SHADOW_HEIGHT = 0.9
+MARGIN_SHADOW_WIDTH = 0.25
 
 # Of its figure's caption's size, the size of text set so much smaller it
 # is the figure's own - its notes ("(1) IO instructions control the flow

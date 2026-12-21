@@ -131,3 +131,58 @@ def test_a_figure_stands_in_the_document_under_what_is_over_it(page):
     # under its heading - the row beside it stands beside, not over
     assert children.index(id(figure)) == children.index(id(page["heading"])) + 1
     assert figure.parent_container_id == page["root"].id
+
+
+def test_a_wide_printed_row_survives_an_oversized_drawing(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    pytest.importorskip("cv2")
+    pdf = pymupdf.open()
+    sheet = pdf.new_page(width=_PAGE, height=_PAGE)
+    body = _block(pymupdf, sheet, [
+        ("This is ordinary text outside the drawing and sets the body size.", 40, 50),
+        ("A spread can include lines whose type is much smaller than this.", 40, 62),
+    ])
+    formula = _block(pymupdf, sheet, [
+        ("(1+x)^5 + (2-x)^4 = x^2 - 123 + 567/99 + (x-31)^2", 75, 145),
+        ("Argument 44", 75, 155),
+        ("The expression continues in the same column below.", 75, 165),
+    ], size=7.0)
+    sheet.draw_rect(pymupdf.Rect(65, 95, 330, 195), color=(0, 0, 0), width=1)
+    sheet.draw_line((65, 95), (330, 195), color=(0, 0, 0), width=1)
+    path = tmp_path / "overlap.pdf"
+    pdf.save(path)
+    pdf.close()
+    root = ContainerUnit(title="Book", children=[body, formula])
+    doc = KnowledgeDocument(title="Book", source_uri=f"file://{path}", root_containers=[root])
+
+    DiagramDetectorAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())
+
+    assert not formula.is_tombstoned
+    assert [line["text"] for line in formula.metadata["printed_lines"]][1] == "Argument 44"
+    assert [child for child in root.children if isinstance(child, DiagramBlock)]
+    assert all(formula.inlines[0].spans[0].text != label["text"]
+               for child in root.children if isinstance(child, DiagramBlock) for label in child.labels)
+
+
+def test_a_scan_margin_does_not_absorb_index_entries(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    pytest.importorskip("cv2")
+    pdf = pymupdf.open()
+    sheet = pdf.new_page(width=_PAGE, height=_PAGE)
+    entry = _block(pymupdf, sheet, [("Argument 44", 30, 160)])
+    body = _block(pymupdf, sheet, [
+        ("This column contains the text on the other side of the spread.", 110, 153),
+        ("The dark side of the scan is just a shadow along the outer edge.", 110, 166),
+    ])
+    sheet.draw_polyline([(4, 5), (23, 70), (36, 151), (28, 310), (4, 391)],
+                        color=(0, 0, 0), width=2)
+    path = tmp_path / "margin.pdf"
+    pdf.save(path)
+    pdf.close()
+    root = ContainerUnit(title="Index", children=[entry, body])
+    doc = KnowledgeDocument(title="Index", source_uri=f"file://{path}", root_containers=[root])
+
+    DiagramDetectorAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())
+
+    assert not any(isinstance(child, DiagramBlock) for child in root.children)
+    assert not entry.is_tombstoned
