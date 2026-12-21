@@ -68,6 +68,17 @@ class TestRejectedRunKeepsBlocks:
         self._run(doc)
         assert not any(type(ch).__name__ == "TableBlock" or ch.is_tombstoned for ch in c.children)
 
+    def test_repeated_columns_reject_unaligned_formula_fragments(self):
+        from src.analyzers.table.analyzer import _repeated_columns
+        from src.krm.models import NormalizedRect, TableCell, VisualLayout
+
+        def row(y, second):
+            return [TableCell(visual_layout=VisualLayout(NormalizedRect(x, y, x + .02, y + .02)))
+                    for x in (.1, second)]
+
+        assert _repeated_columns([row(.1, .36), row(.2, .362), row(.3, .359)])
+        assert not _repeated_columns([row(.1, .26), row(.2, .42), row(.3, .59)])
+
 
     def test_long_single_lines_one_under_another_are_no_table(self):
         """The Intel 3000 manual's logic equations, a line to a block, each

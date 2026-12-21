@@ -12,8 +12,10 @@ import subprocess
 from collections import defaultdict
 from copy import copy
 from pathlib import Path
+from xml.etree.ElementTree import ParseError
 
 import pymupdf as fitz
+import numpy as np
 
 from src.adapters.djvu_adapter import djvu_page_count, djvu_render_pdf, hidden_blocks
 from src.adapters.pdf_adapter import PdfSourceAdapter
@@ -26,6 +28,7 @@ from src.analyzers.paragraph.rules import lines_of
 from src.analyzers.pipeline import PipelineRunner
 from src.analyzers.source_io import bound_page_source, resolve_source_path
 from src.corpus.inventory import digest
+from src.corpus.math_ocr import has_math_layout, hocr_lines, math_repairs
 from src.corpus.ocr_layout import spread_regions
 from src.corpus.text import nfc, normalize_block
 from src.graph.knowledge_graph import KnowledgeGraph
@@ -108,6 +111,25 @@ def _tesseract(path: str, page: int, region=None) -> tuple[str, dict]:
                      round(1000 * max(box[0] + box[2] for box in boxes) / image.width),
                      round(1000 * max(box[1] + box[3] for box in boxes) / image.height)],
         })
+    if has_math_layout(recognized):
+        try:
+            hocr = subprocess.run(["tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm", "3",
+                                   "-c", "hocr_char_boxes=1", "hocr"],
+                                  input=png, capture_output=True, timeout=90, check=True,
+                                  env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+            gray = np.frombuffer(raw, dtype=np.uint8).reshape(image.height, image.width)
+            repairs = math_repairs(gray, hocr_lines(hocr.stdout))
+        except (OSError, subprocess.SubprocessError, ParseError):
+            repairs = {}
+        normalized = {tuple(round(1000 * p / size) for p, size in zip(box, (image.width, image.height) * 2)): result
+                      for box, result in repairs.items()}
+        fractions, powers = 0, 0
+        for line in recognized:
+            if correction := normalized.get(tuple(line["bbox"])):
+                line["text"], n, m = correction
+                fractions += n
+                powers += m
+        details["math_repairs"] = {"fractions": fractions, "powers": powers}
     details["status"] = "recognized" if recognized else "unreadable"
     details["raw_lines"] = recognized
     return "\n".join(json.dumps(line, ensure_ascii=False) for line in recognized), details
@@ -149,7 +171,8 @@ class CorpusOCR(OCRAnalyzer):
             placeholder = copy(node)
             placeholder.metadata = dict(node.metadata or {})
             flow = ContainerUnit(id=derive_composite_id("ocr-flow", node.id, str(index)),
-                                 metadata={"ocr_spread_flow": True}, children=[placeholder])
+                                 metadata={"ocr_spread_flow": True, "ocr_math_flow": has_math_layout(lines)},
+                                 children=[placeholder])
             reply = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
             if not self._replace(placeholder, flow, reply, uri):
                 return False

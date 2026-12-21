@@ -19,7 +19,7 @@ from src.krm.models import (
 from src.analyzers.caption.signals import _CAPTION_RE
 from src.analyzers.source_io import resolve_source_path
 from src.analyzers.table.boxes import _box_grid, _table_from_box_grid
-from src.analyzers.table.signals import MAX_BLOCK_HEIGHT, MAX_CELL_TEXT_LEN, MIN_TABLE_ROWS, _SINGLE_COL_PROSE_LEN, log
+from src.analyzers.table.signals import MAX_BLOCK_HEIGHT, MAX_CELL_TEXT_LEN, MIN_TABLE_ROWS, _LABEL_ALIGN, _SINGLE_COL_PROSE_LEN, log
 from src.analyzers.table.rules import _absorb_stray_columns, _bbox, _is_leader_residue, _marks_on_leaders, _reseat_stacked_lines, _build_span_map, _cell_x0, _column_bins, _column_of, _find_placeholder_marks, _frame_rules, _cluster_columns, _count_columns, _drop_leaders, _find_table_runs, _fold_label_rows, _get_text, _header_row_for_block, _looks_like_separator, _mark_cell_borders, _mark_fill, _mark_printed_width, _measure_leader_grid, _deflate_boxes, _reads_as_prose, _label_rows, _label_table, _mark_italic, _mark_typeface, _size_display_type, _mark_text_colour, _page_idx, _regrid_ruled_bands, _rows_from_block, _rows_from_group, _snap_row_to_columns, _split_cells_at_rules, _table_from_lines
 
 
@@ -35,6 +35,19 @@ def _cell_text(cell: "TableCell") -> str:
         for c in cell.content
         for il in c.inlines
         for s in il.spans
+    )
+
+
+def _repeated_columns(grid: List[List["TableCell"]]) -> bool:
+    """Distinguish tabular columns from floating digits on formula lines."""
+    pairs = []
+    for row in grid:
+        positions = sorted(_cell_x0(cell) for cell in row)
+        pairs.append(list(zip(positions, positions[1:])))
+    return any(
+        sum(any(abs(a - x) <= _LABEL_ALIGN and abs(b - y) <= _LABEL_ALIGN for a, b in row) for row in pairs)
+        >= MIN_TABLE_ROWS
+        for row in pairs for x, y in row if y - x > _LABEL_ALIGN
     )
 
 
@@ -853,6 +866,9 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                         continue
 
                     grid = _merge_orphan_rows(grid)
+                    if ((container.metadata or {}).get("ocr_math_flow") and not has_separators
+                            and not _repeated_columns(grid)):
+                        continue
 
                     _infer_rowspans(grid)
 
@@ -1052,10 +1068,12 @@ class TableDetectorAnalyzer(BaseAnalyzer):
             if not isinstance(child, (ParagraphBlock, UnknownBlock)):
                 continue
             table = _table_from_lines(child)
-            if table is not None and table.column_count == 1 and (container.metadata or {}).get("ocr_spread_flow"):
-                # Ruled grids were handled before this text-only heuristic.
-                continue
             if table is not None:
+                metadata = container.metadata or {}
+                # Ruled grids were handled before this text-only heuristic.
+                if ((table.column_count == 1 and metadata.get("ocr_spread_flow"))
+                        or (metadata.get("ocr_math_flow") and not _repeated_columns(table.grid))):
+                    continue
                 header_idx = idx - 1
                 if header_idx >= 0:
                     header_block = container.children[header_idx]
