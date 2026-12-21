@@ -226,6 +226,33 @@ def recovered_missing_gold(page):
     return resolved, remaining
 
 
+def reprocessed_evidence(page):
+    """Compare an unchanged gold reference with replacement units in its original scan area."""
+    anchors = page.get("reprocessed_gold", [])
+    occupied = [row["refs"][0]["bbox"] for row in page["units"] if row.get("gold")]
+    occupied.extend(entry["bbox"] for entry in page.get("missing_gold", []))
+    for anchor in anchors:
+        region = anchor["refs"][0].get("bbox")
+        other_regions = occupied + [row["refs"][0].get("bbox") for row in anchors if row is not anchor]
+        candidates = []
+        if region:
+            for row in page["units"]:
+                box = row["refs"][0].get("bbox")
+                if not box or row["reason"] or not row["text"].strip() or row.get("gold"):
+                    continue
+                if intersection(region, box) * 10 < area(box) * 9:
+                    continue
+                if any(other and intersection(other, box) * 2 > area(box) for other in other_regions):
+                    continue
+                if any(same_reviewer(edit, anchor["gold"]) for edit in row["transforms"]):
+                    continue
+                candidates.append(row)
+        yield {**anchor, "reason": None if candidates else "OCR_MISSING_REGION",
+               "text": "\n".join(row["text"] for row in candidates),
+               "source_text": "\n".join(row["source_text"] for row in candidates),
+               "reprocessed_unit_ids": [row["unit_id"] for row in candidates]}
+
+
 def apply_missing_gold(_, page, run, body: MissingDecision, gold: dict):
     require_assessment_page(run, body.source_sha256, body.page_index)
     if page["status"] == "blank" or (page.get("human_page_review") or {}).get("disposition") in {"blank", "visual_only"}:

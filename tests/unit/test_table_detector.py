@@ -59,6 +59,15 @@ class TestRejectedRunKeepsBlocks:
         assert len(tables) == 1
         assert any(ch.is_tombstoned for ch in c.children)
 
+    def test_index_column_on_a_spread_is_not_a_one_column_table(self):
+        doc, c = self._doc([
+            "Absolute measurement 101", "Adding two variables 45", "Binary division method 25",
+            "Circular shift register 27", "Common logarithm 151", "Decimal conversion 40",
+        ])
+        c.metadata = {"ocr_spread_flow": True}
+        self._run(doc)
+        assert not any(type(ch).__name__ == "TableBlock" or ch.is_tombstoned for ch in c.children)
+
 
     def test_long_single_lines_one_under_another_are_no_table(self):
         """The Intel 3000 manual's logic equations, a line to a block, each

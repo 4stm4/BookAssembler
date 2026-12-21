@@ -121,6 +121,18 @@ class Store:
                 }),
             ))
             manual = {key: previous[key] for key in ("missing_gold", "review_notes") if key in previous}
+            anchors = {row["unit_id"]: row for row in previous.get("reprocessed_gold", [])}
+            for row in previous.get("units", []):
+                if row.get("gold"):
+                    anchors[row["unit_id"]] = {key: row[key] for key in ("unit_id", "refs", "gold")}
+            if anchors:
+                units = []
+                for row in body["units"]:
+                    anchor = anchors.pop(row["unit_id"], None)
+                    units.append({**row, "gold": anchor["gold"]} if anchor else row)
+                manual["units"] = units
+                if anchors:
+                    manual["reprocessed_gold"] = list(anchors.values())
             db.execute("INSERT OR REPLACE INTO page VALUES (?,?,?,?)",
                        (run_id, sha, index, canonical({**body, **manual}) if manual else raw))
             if cache_key is not None and body["status"] != "failed":

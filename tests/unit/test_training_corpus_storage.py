@@ -3,7 +3,7 @@ import concurrent.futures
 import pytest
 
 from src.corpus.inventory import copy_occurrence, inventory
-from src.corpus.review import Worksheet, worksheet_changes
+from src.corpus.review import Worksheet, reprocessed_evidence, worksheet_changes
 from src.corpus.storage import Conflict, Store
 
 
@@ -47,6 +47,40 @@ def test_T10_T11_T12_durable_checkpoints_and_late_result_fencing(tmp_path):
     assert reopened.cached_page("good-run") == good
     reopened.update(key, "run", lambda record: record.update(status="cancelled", attempt=3))
     assert not reopened.checkpoint(key, 2, "document", 2, good)
+
+
+def test_reprocessed_checkpoint_compares_the_same_gold_against_new_units(tmp_path):
+    store = Store(tmp_path)
+    key = store.create("run", {"request_id": "pilot"})[0]["id"]
+    store.update(key, "run", lambda row: row.update(status="running"))
+    gold = {"text": "First column\nSecond column", "reviewer": "independent", "critical_kind": "layout"}
+    anchor = {"unit_id": "old-layout", "refs": [{"bbox": [100, 100, 900, 900]}], "gold": gold}
+    failed = {"status": "failed", "failures": [], "units": [anchor]}
+    assert store.checkpoint(key, 1, "doc", 0, failed)
+
+    def unit(unit_id, text, box):
+        return {"unit_id": unit_id, "refs": [{"bbox": box}], "transforms": [], "reason": None,
+                "source_text": text, "text": text}
+
+    first = unit("first", "First column", [120, 250, 470, 850])
+    second = unit("second", "Second column", [540, 120, 840, 840])
+    outside = unit("outside", "Footnote", [140, 950, 240, 970])
+    good = {"status": "accepted", "failures": [], "units": [first, second, outside]}
+    store.update(key, "run", lambda row: row.update(attempt=2))
+    assert store.checkpoint(key, 2, "doc", 0, good, "new-extraction")
+    page = next(store.pages(key))[2]
+
+    assert page["units"] == good["units"] and store.cached_page("new-extraction") == good
+    assert page["reprocessed_gold"] == [anchor]
+    assert list(reprocessed_evidence(page)) == [{
+        **anchor, "text": gold["text"], "source_text": gold["text"], "reason": None,
+        "reprocessed_unit_ids": ["first", "second"],
+    }]
+    competing = {**first, "gold": {"text": "First column"}}
+    page["units"] = [competing, outside]
+    evidence, = reprocessed_evidence(page)
+    assert evidence["reason"] == "OCR_MISSING_REGION"
+    assert evidence["reprocessed_unit_ids"] == []
 
 
 def test_T13_idempotency_is_transactional_after_process_reopen(tmp_path):

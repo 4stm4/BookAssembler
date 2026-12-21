@@ -23,7 +23,8 @@ from src.corpus.release import (POLICY, BlockedRelease, check_release_file, expo
                                 publish, read_release_receipt)
 from src.corpus.review import (GoldRequest, MissingRequest, PageReviewRequest, ReviewRequest,
                                Worksheet, apply_gold, apply_missing_gold, apply_unit_review,
-                               build_gold, recovered_missing_gold, validate_review, worksheet_changes)
+                               build_gold, recovered_missing_gold, reprocessed_evidence,
+                               validate_review, worksheet_changes)
 from src.corpus.storage import Conflict, Store
 from src.corpus.text import cer, compose_pages, nfc, quality, words
 
@@ -626,6 +627,7 @@ def corpus_router(bridge, serialize):
         critical = Counter()
         critical_errors = 0
         missing_regions = []
+        reprocessed_regions = []
         for unit in units:
             if gold := unit.get("gold"):
                 ref = unit["refs"][0]
@@ -635,6 +637,10 @@ def corpus_router(bridge, serialize):
                 missing = unit["reason"] == "OCR_MISSING_REGION"
                 if missing:
                     missing_regions.append({**ref, "reference_codepoints": len(gold["text"])})
+                if replacements := unit.get("reprocessed_unit_ids"):
+                    metric = cer([gold["text"]], [unit["text"] if not unit["reason"] else ""])
+                    reprocessed_regions.append({"unit_id": unit["unit_id"], "refs": unit["refs"],
+                                                "replacement_unit_ids": replacements, **metric})
                 if category := gold["critical_kind"]:
                     critical[category] += 1
                     critical_errors += int(missing or unit["reason"] is None and (
@@ -665,7 +671,7 @@ def corpus_router(bridge, serialize):
         return gate, {"control_pages": len(seen), "required_pages": len(expected), "by_family": metrics,
                       "missing_control_pages": [{"source_sha256": sha, "page_index": index}
                                                 for sha, index in sorted(expected - seen)],
-                      "missing_regions": missing_regions,
+                      "missing_regions": missing_regions, "reprocessed_regions": reprocessed_regions,
                       "raw_by_family": raw, "critical": dict(critical), "critical_errors": critical_errors,
                       "retained": retained, "micro": micro}
 
@@ -680,7 +686,14 @@ def corpus_router(bridge, serialize):
 
     def validate_record(run: dict) -> dict:
         units = list(_parser_results(store, run, include_gold=True))
-        pages = [(sha, index, page["status"]) for sha, index, page in store.pages(run["id"])]
+        selection = {item["sha256"]: item for item in run["config"]["selection"]}
+        pages, reprocessed = [], []
+        for sha, index, page in store.pages(run["id"]):
+            pages.append((sha, index, page["status"]))
+            item = selection[sha]
+            for evidence in reprocessed_evidence(page):
+                reason = evidence["reason"] or ("SCAN_EQUIVALENT" if item.get("equivalent_to") else None)
+                reprocessed.append({**evidence, "reason": reason, "family_id": item["family_id"]})
         expected = {(sha, index) for sha, item in run["documents"].items() for index in item["pages"]}
         scope = get(run["config"]["inventory_id"], "inventory")["result"]
         inventory_ok = all(row["status"] in {"OK", "DIRECTORY"} for row in (*scope["paths"], *scope["members"]))
@@ -691,7 +704,8 @@ def corpus_router(bridge, serialize):
         in_scope = bool(selected) and {u["family_id"] for u in selected} == {
             item["family_id"] for item in run["config"]["selection"]
         }
-        quality_gate, evidence = assessment(run, units)
+        assessment_units = units + reprocessed
+        quality_gate, evidence = assessment(run, assessment_units)
         checks = {
             "G01": ("PASS" if inventory_ok else "FAIL", "INVENTORY_ISSUES"),
             "G02": ("PASS" if coverage else "FAIL", "INCOMPLETE_PAGE_COVERAGE"),
@@ -706,14 +720,14 @@ def corpus_router(bridge, serialize):
         recipe_config = {key: value for key, value in run["config"].items()
                          if key not in {"request_id", "inventory_id"}}
         snapshot = digest(["publication.v1", recipe_config, run["revision"], pages,
-                           [(unit["unit_id"], unit["reason"], unit.get("gold")) for unit in units],
+                           [(unit["unit_id"], unit["reason"], unit.get("gold")) for unit in assessment_units],
                            POLICY, build_revision])
         report = {"snapshot_id": snapshot, "policy_sha256": digest(POLICY), "revision": run["revision"],
                   "build_revision": build_revision, "publication_contract": 1,
                   "coverage": {"scheduled": len(expected), "completed": len(pages)}, "evidence": evidence,
                   "by_subject": {}, "by_grade": {}, "by_format": {},
                   "losses": dict(Counter(unit["reason"] for unit in units if unit["reason"])), "checks": {},
-                  "evidence_refs": sorted(unit["unit_id"] for unit in units if unit.get("gold"))}
+                  "evidence_refs": sorted(unit["unit_id"] for unit in assessment_units if unit.get("gold"))}
         for key in ("G05", "G06", "G07", "G08", "G10"):
             checks[key] = ("NOT_RUN", "NO_VERIFIED_PACKAGE")
         def describe_checks():

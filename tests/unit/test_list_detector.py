@@ -66,6 +66,7 @@ def test_single_item_not_promoted() -> None:
     root = doc.root_containers[0]
     assert len(root.children) == 2
     assert all(isinstance(c, ParagraphBlock) for c in root.children)
+    assert root.children[0].inlines[0].spans[0].text == "- lonely"
 
 
 def test_ordered_and_bullet_are_separate_groups() -> None:

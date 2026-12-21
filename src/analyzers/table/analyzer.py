@@ -814,6 +814,11 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                     has_separators = bool(separator_indices & {i - 1 for i in run_indices} |
                                          separator_indices & {i + 1 for i in run_indices})
 
+                    # OCR already proved this is an independent flow on a
+                    # book spread. Evenly spaced lines alone are not table evidence.
+                    if (container.metadata or {}).get("ocr_spread_flow") and not (has_multi_cell_row or has_separators):
+                        continue
+
                     is_single_col = all(
                         _count_columns(_get_text(b)) <= 1 for _, b in flat_blocks
                     )
@@ -1047,6 +1052,9 @@ class TableDetectorAnalyzer(BaseAnalyzer):
             if not isinstance(child, (ParagraphBlock, UnknownBlock)):
                 continue
             table = _table_from_lines(child)
+            if table is not None and table.column_count == 1 and (container.metadata or {}).get("ocr_spread_flow"):
+                # Ruled grids were handled before this text-only heuristic.
+                continue
             if table is not None:
                 header_idx = idx - 1
                 if header_idx >= 0:

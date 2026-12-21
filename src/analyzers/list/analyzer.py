@@ -70,17 +70,18 @@ class ListDetectorAnalyzer(BaseAnalyzer):
 
         container.children = self._split_lists(container.children)
         new_children: List[BaseKRMNode] = []
-        buffer: List[Tuple[ParagraphBlock, str, str]] = []  # (block, marker, style)
+        buffer: List[Tuple[ParagraphBlock, str, str, str]] = []  # (block, marker, style, text without marker)
 
         def flush() -> None:
             if len(buffer) >= 2:
                 items: List[ListItemBlock] = []
-                styles = {s for _, _, s in buffer}
+                styles = {s for _, _, s, _ in buffer}
                 # Mixed styles → pick the majority; keeps mixed lists as one block
                 style = buffer[0][2] if len(styles) == 1 else max(
-                    styles, key=lambda s: sum(1 for _, _, x in buffer if x == s)
+                    styles, key=lambda s: sum(1 for _, _, x, _ in buffer if x == s)
                 )
-                for para, marker, _ in buffer:
+                for para, marker, _, remainder in buffer:
+                    _strip_marker(para, remainder)
                     items.append(
                         ListItemBlock(
                             id=derive_composite_id("list-item", para.id),
@@ -92,13 +93,13 @@ class ListDetectorAnalyzer(BaseAnalyzer):
                             confidence_score=min(para.extraction_confidence, 0.85),
                         )
                     )
-                boxes = [p.visual_layout.bounding_box for p, _, _ in buffer
+                boxes = [p.visual_layout.bounding_box for p, _, _, _ in buffer
                          if p.visual_layout is not None and p.visual_layout.bounding_box is not None]
-                pages = {p.visual_layout.page_or_screen_index for p, _, _ in buffer if p.visual_layout is not None}
+                pages = {p.visual_layout.page_or_screen_index for p, _, _, _ in buffer if p.visual_layout is not None}
                 new_children.append(
                     ListBlock(
                         id=derive_composite_id(
-                            "list", *[p.id for p, _, _ in buffer]
+                            "list", *[p.id for p, _, _, _ in buffer]
                         ),
                         list_style=style,
                         items=items,
@@ -114,7 +115,7 @@ class ListDetectorAnalyzer(BaseAnalyzer):
                     )
                 )
             else:
-                for para, _, _ in buffer:
+                for para, _, _, _ in buffer:
                     new_children.append(para)
             buffer.clear()
 
@@ -124,8 +125,7 @@ class ListDetectorAnalyzer(BaseAnalyzer):
                 classified = _classify_marker(text) if text else None
                 if classified:
                     style, marker, remainder = classified
-                    _strip_marker(child, remainder)
-                    buffer.append((child, marker, style))
+                    buffer.append((child, marker, style, remainder))
                     continue
             flush()
             new_children.append(child)

@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 from collections import defaultdict
+from copy import copy
 from pathlib import Path
 
 import pymupdf as fitz
@@ -25,12 +26,13 @@ from src.analyzers.paragraph.rules import lines_of
 from src.analyzers.pipeline import PipelineRunner
 from src.analyzers.source_io import bound_page_source, resolve_source_path
 from src.corpus.inventory import digest
+from src.corpus.ocr_layout import spread_regions
 from src.corpus.text import nfc, normalize_block
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
-from src.krm.identity import derive_source_id
+from src.krm.identity import derive_composite_id, derive_source_id
 from src.krm.models import (BlankPageBlock, CaptionBlock, CodeBlock, ContainerUnit, EphemeraBlock,
-                            FigureBlock, FormulaBlock, NormalizedRect, ParagraphBlock, StyledTextSpan,
+                            FigureBlock, FormulaBlock, ListItemBlock, NormalizedRect, ParagraphBlock, StyledTextSpan,
                             TableBlock, TableCell, TextLineInline, UnknownBlock, VisualLayout)
 from src.krm.traversal import walk
 
@@ -130,11 +132,35 @@ class CorpusOCR(OCRAnalyzer):
                 if details["status"] == "blank":
                     node.is_tombstoned = True
                 elif reply:
-                    self._replace(node, parent, reply, doc.source_uri or "")
+                    uri = doc.source_uri or ""
+                    regions = spread_regions(details["raw_lines"], details["width"], details["height"])
+                    if not regions or not self._replace_spread(node, parent, regions, uri):
+                        self._replace(node, parent, reply, uri)
                 else:
                     doc.metadata["ocr_missing_pages"] = [index + 1]
         if attempts:
             doc.metadata["corpus_ocr_attempts"] = attempts
+
+    def _replace_spread(self, node, parent, regions, uri: str) -> bool:
+        # Keep physically separate text flows apart during table detection.
+        # The page and all line coordinates still refer to the original scan.
+        flows = []
+        for index, lines in enumerate(regions):
+            placeholder = copy(node)
+            placeholder.metadata = dict(node.metadata or {})
+            flow = ContainerUnit(id=derive_composite_id("ocr-flow", node.id, str(index)),
+                                 metadata={"ocr_spread_flow": True}, children=[placeholder])
+            reply = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
+            if not self._replace(placeholder, flow, reply, uri):
+                return False
+            flow.children.remove(placeholder)
+            flows.append(flow)
+        at = parent.children.index(node)
+        parent.children[at:at] = flows
+        node.is_tombstoned = True
+        node.metadata = {**(node.metadata or {}), "tombstone_reason": "replaced_by_ocr"}
+        node.metadata.pop("needs_ocr", None)
+        return True
 
 
 class CorpusRuledTables(BaseAnalyzer):
@@ -241,6 +267,20 @@ def _node_text(node) -> tuple[str, str]:
     return "structure", ""
 
 
+def _reading_nodes(doc, graph):
+    reading = dict.fromkeys(key for head in graph.heads() for key in graph.get_sequence(head))
+    ranks = {key: ordinal for ordinal, key in enumerate(reading)}
+    unmapped = len(ranks)
+    nodes = list(walk(doc))
+    # A list or callout occupies one position in the reading graph. Preserve
+    # that position for the paragraphs exported from inside it.
+    for node in nodes:
+        if node.id in reading:
+            for descendant in walk(node):
+                ranks.setdefault(descendant.id, ranks[node.id])
+    return sorted(nodes, key=lambda node: ranks.get(node.id, unmapped))
+
+
 def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, serialize) -> dict:
     transform = page_view(source, fmt, index, view)
     uri = f"urn:sha256:{sha}#page={index}"
@@ -278,17 +318,19 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
         failure_reason = "OCR_PROVIDER_FAILED"
     snapshot = digest([sha, index, "kae.corpus.krm.v2"])
     rows = []
-    reading = dict.fromkeys(key for head in rg.heads() for key in rg.get_sequence(head))
-    ranks = {key: ordinal for ordinal, key in enumerate(reading)}
-    nodes = list(walk(doc))
+    nodes = _reading_nodes(doc, rg)
+    markers = {node.content[0].id: node.marker for node in nodes
+               if isinstance(node, ListItemBlock) and node.marker and node.content}
     table_children = {part.id for table in nodes if isinstance(table, TableBlock) and not table.is_tombstoned
                       for row in table.grid for cell in row for part in walk(cell)}
     structural = (ContainerUnit, ParagraphBlock, UnknownBlock, CodeBlock, FormulaBlock,
                   TableBlock, FigureBlock, EphemeraBlock, CaptionBlock, BlankPageBlock)
-    for node in sorted(nodes, key=lambda node: ranks.get(node.id, len(ranks))):
+    for node in nodes:
         if not isinstance(node, structural) or node.is_tombstoned or node.id in table_children:
             continue
         role, text = _node_text(node)
+        if marker := markers.get(node.id):
+            text = f"{marker} {text}" if text else marker
         value = nfc(text or "")
         rect = getattr(getattr(node, "visual_layout", None), "bounding_box", None)
         line_geometry = (lines_of(node) if isinstance(node, (ParagraphBlock, UnknownBlock)) else [])
