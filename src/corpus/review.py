@@ -6,6 +6,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
+from src.analyzers.access import positioned_text
 from src.corpus.inventory import digest
 from src.corpus.storage import Conflict, Store
 from src.corpus.text import nfc
@@ -263,7 +264,7 @@ def _positioned_region_lines(unit: dict, region: list[int]) -> list[_RegionLine]
         if words:
             end = words[-1]["text"].rstrip("»”\"')]")
             out.append(_RegionLine(
-                " ".join(word["text"] for word in words),
+                positioned_text(words),
                 min(word["bbox"][0] for word in words) * 1_000_000,
                 median(word["bbox"][1] for word in positioned) * 1_000_000,
                 max(word["bbox"][2] for word in words) * 1_000_000,

@@ -66,6 +66,27 @@ width=500 height=800
     assert blocks[1].visual_layout.bounding_box.x0 == .144
 
 
+def test_flat_layer_preserves_a_column_tab_and_removes_a_subglyph_gap(monkeypatch):
+    layer = r'''
+width=500 height=300
+(page 10 80 450 145
+ (word 20 125 58 145 "First")
+ (char 59 125 83 145 " ")
+ (word 84 125 114 145 "long")
+ (char 114 125 116 145 " ")
+ (word 116 125 143 145 "word")
+ (char 144 125 214 145 "\t")
+ (word 215 125 270 145 "Second"))
+'''
+    monkeypatch.setattr("src.adapters.djvu_adapter.djvu_command", lambda *_: layer.strip())
+    line, = hidden_blocks(Path("scan.djvu"), 0, "urn:test", "root")
+    assert block_text(line) == "First longword\tSecond"
+    words = line.inlines[0].metadata["source_words"]
+    assert [w["text"] for w in words] == ["First", "longword", "Second"]
+    assert words[-1]["separator"] == "\t"
+    assert (words[1]["bbox"][0], words[1]["bbox"][2]) == pytest.approx((84 / 500, 143 / 500))
+
+
 @pytest.mark.parametrize("has_dash", [True, False])
 def test_physical_hyphen_divides_a_wrapped_hidden_word(monkeypatch, has_dash):
     layer = '''

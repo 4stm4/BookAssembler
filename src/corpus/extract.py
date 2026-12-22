@@ -20,7 +20,7 @@ import numpy as np
 from src.adapters.djvu_adapter import djvu_page_count, djvu_render_pdf, hidden_blocks
 from src.adapters.pdf_adapter import PdfSourceAdapter
 from src.analyzers import create_default_pipeline
-from src.analyzers.access import block_text, lines, page_of
+from src.analyzers.access import block_text, lines, page_of, positioned_text
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
 from src.analyzers.ocr import OCRAnalyzer
 from src.analyzers.ocr.rules import _needs_ocr
@@ -344,7 +344,7 @@ def _djvu_line_geometry(node) -> list[dict]:
         words = (inline.metadata or {}).get("source_words") or []
         if words:
             rows.append({"bbox": [box.x0, box.y0, box.x1, box.y1],
-                         "text": " ".join(word["text"] for word in words), "source_words": words})
+                         "text": positioned_text(words), "source_words": words})
     return sorted(rows, key=lambda row: row["bbox"][1])
 
 

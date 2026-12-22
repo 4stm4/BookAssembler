@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
@@ -14,6 +14,7 @@ import numpy as np
 
 from src.adapters.base import AdapterCapabilities, BaseSourceAdapter, SourceAdapterParseError
 from src.adapters.djvu_ink import DjvuInk
+from src.analyzers.access import positioned_text
 from src.artifacts.store import sha256_file
 from src.krm.identity import derive_source_id
 from src.krm.models import (ContainerUnit, KnowledgeDocument, NormalizedRect, ProvenanceInfo,
@@ -81,6 +82,8 @@ def _tree(data: str) -> list:
 class _Token:
     text: str
     box: tuple[int, int, int, int]
+    carried_prefix: str = ""
+    separator: str = " "
 
     @property
     def center(self) -> float:
@@ -125,8 +128,28 @@ def _split_wrapped_word(token: _Token, adjusted: _Token, before: _Token | None,
     upper = (before.box[2], before.box[1], token.box[2], token.box[3])
     if split := ink.wrap_split(token.text.strip(), upper, adjusted.box):
         text = token.text.strip()
-        return _Token(text[:split] + "-", upper), _Token(text[split:], adjusted.box)
+        return _Token(text[:split] + "-", upper), _Token(text[split:], adjusted.box, carried_prefix=text[:split])
     return None
+
+
+def _word_boundary(row: list[_Token], token: _Token, before: _Token | None, space: float) -> _Token:
+    if not row or before is None:
+        return token
+    last = row[-1]
+    gap = token.box[0] - last.box[2]
+    if "\t" in before.text and gap >= 2.5 * space:
+        return replace(token, separator="\t")
+    # A tiny synthetic space inside one painted word is comparable to a
+    # glyph gap, even though the hidden layer labels it as a word break.
+    body = token.text.rstrip(".,:;!?")
+    if (before.text == " " and 0 <= gap <= .20 * space
+            and len(last.text) >= 3 and len(body) >= 2 and last.text.isalpha() and body.isalpha()
+            and abs(token.center - last.center) < .45 * min(token.height, last.height)
+            and not token.carried_prefix):
+        row.pop()
+        box = (last.box[0], min(last.box[1], token.box[1]), token.box[2], max(last.box[3], token.box[3]))
+        return replace(last, text=last.text + token.text, box=box)
+    return token
 
 
 def _flat_rows(tokens: list[_Token], width: int, ink: DjvuInk | None):
@@ -136,6 +159,8 @@ def _flat_rows(tokens: list[_Token], width: int, ink: DjvuInk | None):
     if not heights:
         return
     typical = median(heights)
+    spaces = [t.box[2] - t.box[0] for t in tokens if t.text == " " and t.box[2] > t.box[0]]
+    space = median(spaces) if spaces else typical
     row: list[_Token] = []
     for i, original in enumerate(tokens):
         value = original.text.strip()
@@ -153,7 +178,7 @@ def _flat_rows(tokens: list[_Token], width: int, ink: DjvuInk | None):
         if row and abs(token.center - median(t.center for t in row)) > .8 * typical:
             yield row
             row = []
-        row.append(_Token(token.text.strip(), token.box))
+        row.append(_word_boundary(row, replace(token, text=token.text.strip()), before, space))
         if "\n" in original.text[len(original.text.rstrip()):]:
             yield row
             row = []
@@ -202,24 +227,30 @@ def hidden_blocks(path: Path, index: int, uri: str, parent_id: str,
         return []
     ink = DjvuInk(gray, width, height) if gray is not None else None
     rows = list(_rows(tree, width, ink))
-    corrected = ink.read_words([(token.text.strip(), token.box) for row in rows for token in row]) if ink else {}
+    corrected = ink.read_words([(t.carried_prefix + t.text.strip(), t.box) for row in rows for t in row]) if ink else {}
     result = []
     for ordinal, row in enumerate(rows):
-        words = [(corrected.get(t.box, t.text.strip()), b)
-                 for t in row if t.text.strip() and (b := _normalized(t, width, height))]
+        words = [(t, b) for t in row if t.text.strip() and (b := _normalized(t, width, height))]
         if not words:
             continue
         box = NormalizedRect(min(b.x0 for _, b in words), min(b.y0 for _, b in words),
                              max(b.x1 for _, b in words), max(b.y1 for _, b in words))
-        text = " ".join(t for t, _ in words)
+        positioned = []
+        for t, b in words:
+            value = corrected.get(t.box, t.carried_prefix + t.text.strip())
+            if not value.startswith(t.carried_prefix):
+                value = t.carried_prefix + t.text.strip()
+            word = {"bbox": [b.x0, b.y0, b.x1, b.y1], "text": value[len(t.carried_prefix):]}
+            if t.separator == "\t":
+                word["separator"] = t.separator
+            positioned.append(word)
+        text = positioned_text(positioned)
         layout = VisualLayout(box, page_or_screen_index=index)
         result.append(UnknownBlock(
             id=derive_source_id("djvu-text", uri, index, box, text, ordinal),
             parent_container_id=parent_id, visual_layout=layout,
             inlines=[TextLineInline(visual_layout=layout, spans=[StyledTextSpan(text=text, visual_layout=layout)],
-                                    metadata={"source_words": [
-                                        {"bbox": [b.x0, b.y0, b.x1, b.y1], "text": word} for word, b in words
-                                    ]})],
+                                    metadata={"source_words": positioned})],
             metadata={"extraction_method": "djvu_hidden_text"},
         ))
     return result

@@ -62,3 +62,34 @@ def test_historical_hard_sign_needs_two_agreeing_same_word_examples():
 
     assert historical_endings(entries, crop) == {boxes[0]: "НЕСЕТЪ"}
     assert historical_endings(entries[:2], crop) == {}
+
+
+def test_joined_verb_ending_uses_printed_hard_sign_and_the_preceding_letter():
+    samples = [
+        ("глядать", "GLYDRTB"),
+        ("трататъ", "TRATATB"),
+        ("суть", "SUTU"),
+        ("земля", "ZEMLR"),
+        ("вода", "VODA"),
+        ("гадать", "GADATU"),
+        ("побѳда", "POBEDA"),
+        ("берег", "BEREG"),
+        ("небо", "NEBO"),
+        ("ѳома", "OOMA"),
+    ]
+    page = []
+    words = []
+    for i, (label, render) in enumerate(samples):
+        ink = np.zeros((32, 22 * len(render) + 8), np.uint8)
+        for position, char in enumerate(render):
+            left = 2 + 22 * position
+            if label == "глядать" and position >= len(render) - 2:
+                left -= 6
+            cv2.putText(ink, char, (left, 26), cv2.FONT_HERSHEY_SIMPLEX, .85, 1, 2)
+        page.append(ink)
+        words.append((label, (1000 * i, 0, 1000 * i + ink.shape[1], ink.shape[0])))
+
+    def crop(box):
+        return page[box[0] // 1000]
+
+    assert historical_endings(words, crop) == {words[0][1]: "глядятъ", words[6][1]: "победа"}

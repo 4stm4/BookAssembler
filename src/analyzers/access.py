@@ -18,6 +18,11 @@ somewhere else.
 
 from typing import Any, Iterator, Optional
 
+def positioned_text(words: list[dict]) -> str:
+    """Join positioned words, retaining any explicit in-line boundaries."""
+    return "".join(("\t" if word.get("separator") == "\t" else " ") + word["text"]
+                   if index else word["text"] for index, word in enumerate(words))
+
 def spans(node: Any) -> Iterator[Any]:
     """Every span of every inline, in order."""
     for inline in getattr(node, "inlines", None) or []:
