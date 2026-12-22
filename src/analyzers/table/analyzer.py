@@ -19,6 +19,7 @@ from src.krm.models import (
 from src.analyzers.caption.signals import _CAPTION_RE
 from src.analyzers.source_io import resolve_source_path
 from src.analyzers.table.boxes import _box_grid, _table_from_box_grid
+from src.analyzers.table.rules import _sentence_column
 from src.analyzers.table.signals import MAX_BLOCK_HEIGHT, MAX_CELL_TEXT_LEN, MIN_TABLE_ROWS, _LABEL_ALIGN, _SINGLE_COL_PROSE_LEN, log
 from src.analyzers.table.rules import _absorb_stray_columns, _bbox, _is_leader_residue, _marks_on_leaders, _reseat_stacked_lines, _build_span_map, _cell_x0, _column_bins, _column_of, _find_placeholder_marks, _frame_rules, _cluster_columns, _count_columns, _drop_leaders, _find_table_runs, _fold_label_rows, _get_text, _header_row_for_block, _looks_like_separator, _mark_cell_borders, _mark_fill, _mark_printed_width, _measure_leader_grid, _deflate_boxes, _reads_as_prose, _label_rows, _label_table, _mark_italic, _mark_typeface, _size_display_type, _mark_text_colour, _page_idx, _regrid_ruled_bands, _rows_from_block, _rows_from_group, _snap_row_to_columns, _split_cells_at_rules, _table_from_lines
 
@@ -866,6 +867,10 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                         continue
 
                     grid = _merge_orphan_rows(grid)
+                    if not has_separators and all(len(row) == 1 for row in grid) and _sentence_column([
+                        _cell_text(row[0]) for row in grid
+                    ]):
+                        continue
                     if ((container.metadata or {}).get("ocr_math_flow") and not has_separators
                             and not _repeated_columns(grid)):
                         continue

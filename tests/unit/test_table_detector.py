@@ -59,6 +59,15 @@ class TestRejectedRunKeepsBlocks:
         assert len(tables) == 1
         assert any(ch.is_tombstoned for ch in c.children)
 
+    def test_short_printed_sentences_are_not_a_single_column_table(self):
+        doc, c = self._doc([
+            "The spring is warm.", "We walked to the river.", "The trees were green.",
+            "I saw two birds.", "Then we went home.",
+        ])
+        self._run(doc)
+        assert len(c.children) == 5
+        assert all(type(ch).__name__ == "ParagraphBlock" and not ch.is_tombstoned for ch in c.children)
+
     def test_index_column_on_a_spread_is_not_a_one_column_table(self):
         doc, c = self._doc([
             "Absolute measurement 101", "Adding two variables 45", "Binary division method 25",

@@ -191,6 +191,7 @@ class DiagramDetectorAnalyzer(BaseAnalyzer):
         touch, reach = ink.ems(TOUCH), ink.ems(REACH)
         area = strokes
         own: List[_Line] = []
+        illustrated = ink.colour_texture >= .05 and strokes[2] - strokes[0] >= .45
         made = [(b, parent) for b, parent in self._blocks.get(page, []) if not _is_text(b) and not b.is_tombstoned]
         caption = _caption_by(strokes, lines)
         while True:
@@ -199,6 +200,10 @@ class DiagramDetectorAnalyzer(BaseAnalyzer):
             for line in lines:
                 noted = gap is not None and holds(gap, line.box)
                 if line.caption or line.body_row or (line.fixed and not noted) or any(line is o for o in own):
+                    continue
+                if illustrated and not holds(strokes, line.box):
+                    # Captions and reading exercises sit just outside
+                    # the ink of paintings, often as isolated short words.
                     continue
                 if (noted or holds(area, line.box) or near(line.box, strokes, touch)
                         or (not line.page_text and near(line.box, area, reach))):
@@ -222,6 +227,11 @@ class DiagramDetectorAnalyzer(BaseAnalyzer):
         left, top, right, bottom = box
         if (bottom - top >= MARGIN_SHADOW_HEIGHT and right - left <= MARGIN_SHADOW_WIDTH
                 and min(left, 1.0 - right) <= ink.ems(1.0)[0]):
+            return False
+        # Outlines of separate pictures and their frames may join into a
+        # page-wide candidate. Keep the intervening lines in the reading flow.
+        if (ink.colour_texture >= .05 and right - left >= .65 and bottom - top >= .24
+                and sum(any(c.isalpha() for c in line.text) for line in own) >= 3):
             return False
         parent, at = self._place(page, box, {id(l.block) for l in own} | taken)
         parts = sorted({l.block.id if l.inline is None else f"{l.block.id}/{_line_number(l)}" for l in own}

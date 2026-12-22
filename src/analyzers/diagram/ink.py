@@ -34,6 +34,7 @@ class PageInk:
     heights: Any
     page_pt: Tuple[float, float]
     em: float
+    colour_texture: float = 0.0
 
     def ems(self, n: float) -> Tuple[float, float]:
         """n ems across and down, as shares of the page."""
@@ -56,7 +57,15 @@ def read_page(np, cv2, pymupdf, page: Any, em: float) -> PageInk:
     pix = page.get_pixmap(matrix=pymupdf.Matrix(FIGURE_ZOOM, FIGURE_ZOOM))
     rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3]
     ink = rgb.sum(axis=2, dtype=np.uint16) < 3 * INK_LEVEL
-    return strokes_of(np, cv2, ink, (page.rect.width, page.rect.height), em)
+    page_ink = strokes_of(np, cv2, ink, (page.rect.width, page.rect.height), em)
+    # A photograph or painted illustration has textured colour across its
+    # interior. Solid colour fills in technical figures vary at their edges.
+    sample = rgb[::5, ::5].astype(np.int16)
+    if sample.shape[1] > 1:
+        chromatic = np.ptp(sample[:, 1:], axis=2) > 42
+        varying = np.abs(sample[:, 1:] - sample[:, :-1]).max(axis=2) > 10
+        page_ink.colour_texture = float((chromatic & varying).mean())
+    return page_ink
 
 
 def strokes_of(np, cv2, ink: Any, page_pt: Tuple[float, float], em: float) -> PageInk:

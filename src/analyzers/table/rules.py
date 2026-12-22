@@ -1277,6 +1277,13 @@ def _reads_as_prose(rows: List[List[Tuple[str, Any]]]) -> bool:
     return width > 0 and 2 * sum(prose_line(row) for row in boxed) > len(boxed)
 
 
+def _sentence_column(rows: List[str]) -> bool:
+    """Short sentences printed one below another are a reading passage."""
+    return bool(rows) and 2 * sum(
+        len(text.split()) >= 3 and text.rstrip().endswith((".", "?", "!", "…")) for text in rows
+    ) > len(rows)
+
+
 def _label_rows(block: Any) -> Optional[List[List[Tuple[str, Any, Any]]]]:
     """A block's lines as rows of a label and its value - (text, box,
     style) each - or None where a line is no such row: its first piece a
@@ -1391,7 +1398,7 @@ def _table_from_lines(block: Any) -> Optional[TableBlock]:
         return None
     if is_single_col and avg_text_len < 15:
         return None
-    if is_single_col and _carried_on(row_texts):
+    if is_single_col and (_carried_on(row_texts) or _sentence_column(row_texts)):
         return None
 
     page_idx = _page_idx(block)

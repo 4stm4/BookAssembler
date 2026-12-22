@@ -31,6 +31,7 @@ from src.corpus.inventory import digest
 from src.corpus.math_ocr import has_math_layout, hocr_lines, math_repairs, merge_math_lines
 from src.corpus.ocr_layout import spread_regions
 from src.corpus.text import nfc, normalize_block
+from src.corpus.word_grid import CorpusWordGrids
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
 from src.krm.identity import derive_composite_id, derive_source_id
@@ -357,6 +358,8 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
                  for analyzer in create_default_pipeline() if analyzer.manifest.name not in LOCAL_ANALYZERS_EXCLUDED]
     if fmt == "pdf":
         analyzers.insert(-1, CorpusRuledTables())
+        order = next(i for i, analyzer in enumerate(analyzers) if analyzer.manifest.name == "PageOrderAnalyzer")
+        analyzers.insert(order, CorpusWordGrids())
     pipeline = PipelineRunner(analyzers)
     rg = ReadingGraph()
     with bound_page_source(uri, str(view)):

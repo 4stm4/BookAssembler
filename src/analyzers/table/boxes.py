@@ -327,7 +327,14 @@ def _box_grid(np, pymupdf, page) -> Optional[BoxGrid]:
         ground = _ground(np, arr, dark, c, z, near)
         return ground is not None and min(ground) < _PAPER_LEVEL
 
-    filled = [c for c in cells if c.words and c.fill is not None and coloured(c)]
+    def enclosed(c) -> bool:
+        # Intersections of unrelated strokes or picture edges can create
+        # grid coordinates around text without enclosing a printed cell.
+        x0, y0, x1, y1 = (value * z for value in c.rect)
+        return min(side(bounds_h, y0, x0, x1), side(bounds_h, y1, x0, x1),
+                   side(bounds_v, x0, y0, y1), side(bounds_v, x1, y0, y1)) >= _COVERED
+
+    filled = [c for c in cells if c.words and c.fill is not None and enclosed(c) and coloured(c)]
     if len(filled) < _MIN_CELLS:
         return None
     return BoxGrid([x / z for x in xs], [y / z for y in ys], cells)
