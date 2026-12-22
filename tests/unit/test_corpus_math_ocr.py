@@ -1,8 +1,8 @@
 import cv2
 import numpy as np
 
-from src.corpus.math_ocr import (Glyph, Line, _centered_stack, has_math_layout, hocr_lines,
-                                 math_repairs, merge_math_lines, positioned_math_words)
+from src.corpus.math_ocr import (Glyph, Line, _centered_stack, _numeric_marks, _printed_wrap, has_math_layout, hocr_lines,
+                                 math_repairs, merge_math_lines, positioned_math_words, reread_equations)
 
 
 def test_hocr_keeps_word_spacing_and_symbol_offsets():
@@ -84,3 +84,42 @@ def test_a_repaired_fraction_keeps_its_printed_extent():
 def test_literal_expressions_activate_math_ocr_when_digits_are_missing():
     assert has_math_layout([{"text": "x? + x − y’"}] * 5)
     assert not has_math_layout([{"text": "Через лес — к реке — по дороге."}] * 8)
+
+
+def test_equation_reread_restores_positioned_content_without_choosing_prose():
+    formula = Line("а) (x!+y−(z1", (10, 40, 130, 60), [],
+                   [("а)", (10, 45, 20, 60)), ("(x!+y−(z1", (24, 40, 130, 60))])
+    instruction = Line("Найдите (x+y−z), если x=10.", (10, 80, 155, 100), [])
+    candidate = Line("(x+y)−z=0", (16, 19, 116, 37),
+                     [Glyph("x", (21, 22, 34, 36), 1, 98)], [("(x+y)−z=0", (16, 19, 116, 37))])
+    scan = np.full((120, 190), 255, np.uint8)
+
+    def read(clip):
+        assert clip.ndim == 2
+        return candidate
+
+    repaired, kept = reread_equations(scan, [formula, instruction], read)
+    assert repaired.text == "а) (x+y)−z=0"
+    assert repaired.words[0] == formula.words[0]
+    assert repaired.words[-1][1][0] == 25
+    assert repaired.glyphs[0].at == 4
+    assert kept is instruction
+
+    shorter = Line(candidate.text, (16, 19, 55, 37), [], candidate.words)
+    assert reread_equations(scan, [formula], lambda _: shorter) == [formula]
+
+
+def test_trailing_printed_hyphen_requires_ink_above_the_period_level():
+    text = "Длинное сло."
+    read = Line(text, (49, 20, 183, 46), [Glyph(".", (177, 34, 182, 41), len(text) - 1, 70)])
+    assert _printed_wrap(read, [(176, 33, 182, 35)], 45, 20) == (len(text) - 1, len(text), "-")
+    assert _printed_wrap(read, [(177, 42, 182, 45)], 45, 20) is None
+
+
+def test_numeric_choice_distinguishes_centered_dot_from_minus_by_ink_width():
+    row = Line("а) 23-41; б) 6.", (10, 20, 160, 45), [
+        Glyph("2", (31, 23, 40, 43), 3, 99), Glyph("3", (42, 23, 52, 43), 4, 99),
+        Glyph("4", (61, 23, 71, 43), 6, 99), Glyph("1", (73, 23, 78, 43), 7, 99),
+    ])
+    assert list(_numeric_marks(row, [(55, 33, 58, 35)], 43, 20)) == [(5, 6, "·")]
+    assert list(_numeric_marks(row, [(52, 33, 60, 35)], 43, 20)) == []

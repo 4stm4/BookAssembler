@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from statistics import median
 from xml.etree import ElementTree
@@ -19,6 +19,10 @@ _AMBIGUOUS_EXPONENT = frozenset("0123456789*?°'’\"”®^")
 _ALGEBRA_OPERAND = re.compile(
     r"(?<![^\W\d_])[a-zахувсертокм](?:[0-9⁰¹²³⁴⁵⁶⁷⁸⁹?°'’*]{0,2})?(?![^\W\d_])", re.I,
 )
+_UNIT = re.compile(r"(?:\d[,.\d]* |млн\. |г/)([скcхxk][мm]|м)([°'’‘.,]?)", re.I)
+_CHOICE_MARK = re.compile(r"^[а-яёa-z60]\)$", re.I)
+_DISPLAY_PROSE = re.compile(r"[а-яё]{4,}|\b(?:при|что|если|то|это)\b", re.I)
+_DISPLAY_VARIABLES = re.compile(r"[a-zA-ZахусреокмвАХУСРЕОКМВНТ]+")
 
 
 def math_line(text: str) -> bool:
@@ -147,6 +151,65 @@ def positioned_math_words(words: list[tuple[str, Box]], text: str) -> list[tuple
     return out
 
 
+def _equation_score(text: str) -> int:
+    terms = _DISPLAY_VARIABLES.findall(text)
+    return (2 * sum(mark in "=+−—-×·" for mark in text)
+            - 3 * abs(text.count("(") - text.count(")"))
+            - 2 * len(re.findall(r"[+−—-]{2,}|[‘«#_!|]", text))
+            - 2 * sum(len(term) >= 4 for term in terms))
+
+
+def reread_equations(gray: np.ndarray, lines: list[Line], read) -> list[Line]:
+    """Check damaged display equations with a single-line Latin OCR pass."""
+    output = []
+    for line in lines:
+        words = line.words
+        prefix = words[0] if len(words) > 1 and _CHOICE_MARK.fullmatch(words[0][0]) else None
+        value = line.text[len(prefix[0]) + 1:] if prefix else line.text
+        x0, y0, x1, y1 = line.box
+        height = y1 - y0
+        if (len(value) < 9 or _DISPLAY_PROSE.search(value)
+                or sum(char in "=+−—-" for char in value) < 2 or height < 8):
+            output.append(line)
+            continue
+        if prefix:
+            x0 = prefix[1][2] + 1
+        # A repeated edge stroke is often joined to the last word as I/|.
+        # Leave off such a mark only when there is a wide empty gap before it.
+        if len(words) >= 3 and words[-1][0] in {"I", "i", "|", "||"} and words[-1][1][0] > .94 * gray.shape[1]:
+            if words[-1][1][0] - words[-2][1][2] >= 2 * height:
+                x1 = words[-2][1][2]
+        pad = max(2, round(.25 * height))
+        left, top = max(0, x0 - (0 if prefix else pad)), max(0, y0 - pad)
+        clip = gray[top:y1 + pad, left:x1 + pad]
+        if not clip.size:
+            output.append(line)
+            continue
+        binary = cv2.adaptiveThreshold(clip, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 11)
+        margin = 12
+        candidate = read(cv2.copyMakeBorder(binary, margin, margin, margin, margin, cv2.BORDER_CONSTANT, value=255))
+        if (candidate is None or _DISPLAY_PROSE.search(candidate.text) or len(candidate.text) < .8 * len(value)
+                or candidate.box[2] - candidate.box[0] < .79 * (x1 - x0)
+                or _equation_score(candidate.text) < _equation_score(value) + 3):
+            output.append(line)
+            continue
+
+        def box_at(box):
+            a, b, c, d = box
+            return left + a - margin, top + b - margin, left + c - margin, top + d - margin
+
+        offset = len(prefix[0]) + 1 if prefix else 0
+        glyphs = [g for g in line.glyphs if prefix and g.at < offset]
+        glyphs.extend(replace(g, box=box_at(g.box), at=g.at + offset) for g in candidate.glyphs)
+        positioned = ([prefix] if prefix else []) + [(word, box_at(box)) for word, box in candidate.words]
+        a, b, c, d = box_at(candidate.box)
+        if prefix:
+            a, b, d = prefix[1][0], min(b, prefix[1][1]), max(d, prefix[1][3])
+        output.append(Line((prefix[0] + " " if prefix else "") + candidate.text,
+                           (a, b, c, d), glyphs, positioned))
+    return output
+
+
 def _shape(ink: np.ndarray, box: Box) -> np.ndarray:
     x0, y0, x1, y1 = box
     return cv2.resize(ink[y0:y1, x0:x1], (14, 20), interpolation=cv2.INTER_AREA).astype(np.float32)
@@ -228,7 +291,7 @@ def _fraction_edit(line: Line, bar: Box, top: list[Box], bottom: list[Box], text
     if glyphs:
         start = glyphs[0].at
         end = glyphs[-1].at + len(glyphs[-1].text)
-        if any(g.text.isalpha() and g.confidence >= 98 for g in glyphs):
+        if any(re.fullmatch(r"[а-яё]", g.text, re.I) and g.confidence >= 98 for g in glyphs):
             return start, end, line.text[start:end]
     else:
         start = end = next((g.at for g in line.glyphs if g.box[0] > right), len(line.text))
@@ -248,6 +311,65 @@ def _apply(text: str, edits: list[tuple[int, int, str]]) -> tuple[str, int]:
     return text, count
 
 
+def _printed_wrap(line: Line, marks: list[Box], baseline: float, height: float):
+    """Verify a misread end-of-line mark against the dash in the scan."""
+    if not re.search(r"[а-яё]{2,}[.:]$", line.text, re.I) or not line.glyphs:
+        return None
+    last = line.glyphs[-1]
+    if last.text not in ".:":
+        return None
+    x0, y0, x1, y1 = last.box
+    for a, b, c, d in marks:
+        if (max(a, x0 - .18 * height) < min(c, x1 + .18 * height)
+                and .15 * height <= c - a <= .65 * height and c - a >= 1.2 * (d - b)
+                and baseline - .76 * height <= b <= baseline - .23 * height):
+            return last.at, last.at + 1, "-"
+    return None
+
+
+def _unit_powers(line: Line, components: list[Box], binary, digits, baseline: float, height: float):
+    for unit in _UNIT.finditer(line.text):
+        last = next((g for g in line.glyphs if g.at == unit.end(1) - 1), None)
+        if last is None:
+            continue
+        right = last.box[2]
+        nearby = [box for box in components if right - .35 * height <= box[0] <= right + .42 * height
+                  and baseline - 1.39 * height <= box[1] and box[3] <= baseline - .19 * height]
+        if len(nearby) != 1 or (digit := _read_digit(binary, nearby[0], digits)) not in ("2", "3"):
+            continue
+        suffix = next((g for g in line.glyphs if g.at == unit.end(1)), None)
+        box = nearby[0]
+        consume_suffix = (unit[2] and suffix and max(box[0], suffix.box[0]) < min(box[2], suffix.box[2])
+                          and max(box[1], suffix.box[1]) < min(box[3], suffix.box[3]))
+        name = unit[1].translate(str.maketrans("cxkmх", "сккмк"))
+        yield unit.start(1), unit.end(2) if consume_suffix else unit.end(1), name + digit.translate(_SUPER)
+
+
+def _numeric_marks(line: Line, marks: list[Box], baseline: float, height: float):
+    choices = len(re.findall(r"(?:^|\s)[а-яa-z06]\)\s*[-−—]?\d", line.text, re.I))
+    if choices < 2:
+        return
+    digits = [glyph for glyph in line.glyphs if glyph.text.isdecimal() and len(glyph.text) == 1]
+    for left, right in zip(digits, digits[1:]):
+        between = line.text[left.at + 1:right.at]
+        if right.box[0] < left.box[2] or between not in {"", ".", "-", "−", "—"}:
+            continue
+        gap = right.box[0] - left.box[2]
+        if gap > .65 * height:
+            continue
+        visible = [(a, b, c, d) for a, b, c, d in marks
+                   if left.box[2] - .06 * height <= a and c <= right.box[0] + .06 * height
+                   and .08 * height <= c - a <= .28 * height]
+        if any(baseline - .72 * height <= b <= baseline - .28 * height for _, b, _, _ in visible):
+            yield left.at + 1, right.at, "·"
+        if not between and left.text == "0" and re.match(r"\d{2,}(?!\d)", line.text[right.at:]):
+            if (left.at == 0 or not line.text[left.at - 1].isdigit()) and any(
+                baseline - .21 * height <= b <= baseline + .12 * height and d >= baseline - .08 * height
+                for _, b, _, d in visible
+            ):
+                yield left.at + 1, right.at, ","
+
+
 def math_repairs(gray: np.ndarray, lines: list[Line]) -> dict[Box, tuple[str, int, int]]:
     """Use observed glyph positions and digit shapes on the same page."""
     heights = [g.box[3] - g.box[1] for line in lines for g in line.glyphs
@@ -262,14 +384,13 @@ def math_repairs(gray: np.ndarray, lines: list[Line]) -> dict[Box, tuple[str, in
             if h <= .26 * height and w <= 2.8 * height and w >= 2.7 * h]
     _, _, stats, _ = cv2.connectedComponentsWithStats(binary)
     small = [(int(x), int(y), int(x + w), int(y + h)) for x, y, w, h, area in stats[1:]
-             if area >= 3 and .28 * height <= h <= .9 * height and .13 * height <= w <= .92 * height]
+             if area >= 3 and .22 * height <= h <= .9 * height and .13 * height <= w <= .92 * height]
+    punctuation = [(int(x), int(y), int(x + w), int(y + h)) for x, y, w, h, area in stats[1:]
+                   if area >= 2 and .08 * height <= w <= .65 * height and h <= .36 * height]
     digits = _digits(binary, lines, height)
     result = {}
     for line in lines:
-        formula = math_line(line.text)
-        if not formula and (not any(mark in line.text for mark in ";()=")
-                            or sum(char.isdecimal() for char in line.text) < 2):
-            continue
+        formula = math_line(line.text) or bool(re.search(r"[a-zаху]\s*=\s*[a-zаху]", line.text, re.I))
         baseline = [g.box[3] for g in line.glyphs if g.text.isalnum() and g.box[3] - g.box[1] >= .75 * height]
         if not baseline:
             continue
@@ -278,7 +399,7 @@ def math_repairs(gray: np.ndarray, lines: list[Line]) -> dict[Box, tuple[str, in
                       and y - 2.1 * height <= box[1] <= y + .55 * height]
         fractions = []
         stacks = []
-        for bar in bars:
+        for bar in bars if formula or any(char.isdecimal() for char in line.text) else ():
             if not (line.box[0] <= bar[0] <= line.box[2] and y - .9 * height <= bar[1] <= y - .05 * height):
                 continue
             # Crop separately so a pixel connecting a digit and the bar
@@ -292,7 +413,7 @@ def math_repairs(gray: np.ndarray, lines: list[Line]) -> dict[Box, tuple[str, in
             if all(above) and all(below):
                 fractions.append(_fraction_edit(line, bar, top, bottom, "".join(above) + "/" + "".join(below)))
                 stacks.extend(top + bottom)
-        powers = []
+        powers = list(_unit_powers(line, components, binary, digits, y, height))
         for base, following in zip(line.glyphs, line.glyphs[1:]) if formula else ():
             if (base.text not in _POWER_BASES or following.text not in _AMBIGUOUS_EXPONENT
                     or following.at > base.at + 2 or base.box[3] - base.box[1] < .62 * height):
@@ -306,7 +427,16 @@ def math_repairs(gray: np.ndarray, lines: list[Line]) -> dict[Box, tuple[str, in
             if len(nearby) == 1 and (digit := _read_digit(binary, nearby[0], digits)):
                 powers.append((base.at + 1, following.at + 1, digit.translate(_SUPER)))
         _, fraction_count = _apply(line.text, fractions)
-        text, total = _apply(line.text, fractions + powers)
-        if total:
+        _, total = _apply(line.text, fractions + powers)
+        marks = [box for box in punctuation if line.box[0] <= box[0] <= line.box[2]
+                 and y - height <= box[1] <= y + .17 * height]
+        adjacent = min((following for following in lines
+                        if .58 * height <= following.box[1] - line.box[1] <= 2.4 * height
+                        and abs(following.box[0] - line.box[0]) <= 3 * height),
+                       key=lambda following: following.box[1], default=None)
+        wrap = _printed_wrap(line, marks, y, height) if adjacent and re.match(r"[а-яё]{2}", adjacent.text) else None
+        marks_edits = list(_numeric_marks(line, marks, y, height))
+        text, _ = _apply(line.text, fractions + powers + marks_edits + ([wrap] if wrap else []))
+        if line.text != text:
             result[line.box] = (text, fraction_count, total - fraction_count)
     return result

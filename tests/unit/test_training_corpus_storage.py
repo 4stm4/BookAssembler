@@ -149,6 +149,26 @@ def positioned_unit(unit_id, text, top, bottom, *, left=.12, right=.52):
             "line_geometry": [{"source_words": [{"text": text, "bbox": [left, top, right, bottom]}]}]}
 
 
+def test_exercise_regions_choose_the_nearest_display_line_in_an_overlap():
+    first = positioned_unit("first", "x²+1=5", .400, .422)
+    second = positioned_unit("second", "y²+5=9", .425, .447)
+    for line in (first, second):
+        line["refs"][0]["extraction_method"] = "tesseract"
+        line["line_geometry"][0]["exercise_layout"] = True
+    first["text"] = "x² + 1 = 5"
+    second["text"] = "y² + 5 = 9"
+    regions = [
+        {"unit_id": "first-region", "refs": [{"bbox": [100_000, 398_000, 540_000, 430_000]}],
+         "gold": {"text": "x² + 1 = 5", "reviewer": "independent"}},
+        {"unit_id": "second-region", "refs": [{"bbox": [100_000, 405_000, 540_000, 453_000]}],
+         "gold": {"text": "y² + 5 = 9", "reviewer": "independent"}},
+    ]
+    evidence = reprocessed_evidence({"units": [first, second], "reprocessed_gold": regions})
+    assert [(row["text"], row["reprocessed_unit_ids"]) for row in evidence] == [
+        ("x² + 1 = 5", ["first"]), ("y² + 5 = 9", ["second"]),
+    ]
+
+
 @pytest.mark.parametrize(("first", "left", "bottom", "keeps_last"), [
     ("This clause ends;", .12, 261_000, False),
     ("This sentence ends.", .12, 261_000, False),

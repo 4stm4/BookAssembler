@@ -73,7 +73,7 @@ class FormulaDetectorAnalyzer(BaseAnalyzer):
 
             math_font = _math_font(child)
             font_role_math = (child.metadata or {}).get("font_role") == "math"
-            heuristic = _looks_like_formula(text)
+            heuristic = _looks_like_formula(block_text(child))
             if not (math_font or heuristic or font_role_math):
                 new_children.append(child)
                 continue

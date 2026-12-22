@@ -29,6 +29,10 @@ def _looks_like_formula(text: str) -> bool:
     stripped = text.strip()
     if not stripped or len(stripped) > 120:
         return False
+    # An instruction or condition can contain a long inline equation. Its
+    # mathematical punctuation must not turn the whole sentence into display math.
+    if len(re.findall(r"(?<![а-яё])[а-яё]{3,}(?![а-яё])", stripped, flags=re.I)) >= 2:
+        return False
     density = _symbol_density(stripped)
     if density >= 0.15:
         return True

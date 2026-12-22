@@ -83,6 +83,15 @@ def test_normal_paragraphs_kept_intact() -> None:
     assert isinstance(doc.root_containers[0].children[0], ParagraphBlock)
 
 
+def test_inline_equations_do_not_absorb_the_russian_instruction() -> None:
+    prompt = _para("18*. Докажите, что (а+1)(b−1)=ab−a+b−1, если")
+    prompt.inlines.append(TextLineInline(spans=[StyledTextSpan(text="а+b=5.")]))
+    doc = _doc([prompt])
+    FormulaDetectorAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())
+    assert doc.root_containers[0].children == [prompt]
+    assert len(prompt.inlines) == 2
+
+
 def test_tombstoned_paragraph_untouched() -> None:
     p = _para("α = β", font="CMMI10")
     p.is_tombstoned = True

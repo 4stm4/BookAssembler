@@ -14,8 +14,9 @@ from copy import copy
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
 
-import pymupdf as fitz
+import cv2
 import numpy as np
+import pymupdf as fitz
 
 from src.adapters.djvu_adapter import djvu_page_count, djvu_render_pdf, hidden_blocks
 from src.adapters.pdf_adapter import PdfSourceAdapter
@@ -28,7 +29,9 @@ from src.analyzers.paragraph.rules import lines_of
 from src.analyzers.pipeline import PipelineRunner
 from src.analyzers.source_io import bound_page_source, resolve_source_path
 from src.corpus.inventory import digest
-from src.corpus.math_ocr import has_math_layout, hocr_lines, math_repairs, merge_math_lines, positioned_math_words
+from src.corpus.math_layout import exercise_text, mark_exercise_lines, remove_edge_strokes
+from src.corpus.math_ocr import (has_math_layout, hocr_lines, math_repairs, merge_math_lines,
+                                positioned_math_words, reread_equations)
 from src.corpus.ocr_layout import spread_gutter, spread_regions
 from src.corpus.text import nfc, normalize_block
 from src.corpus.word_grid import CorpusWordGrids
@@ -86,13 +89,27 @@ def _ocr_box(box, width: int, height: int) -> list[int]:
     return [round(1000 * value / size) for value, size in zip(box, (width, height) * 2, strict=True)]
 
 
-def _math_ocr(image, baseline: list[dict], *, segmentation: str = "3"):
-    png = image.tobytes("png")
-    hocr = subprocess.run(["tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm", segmentation,
-                           "-c", "hocr_char_boxes=1", "hocr"],
-                          input=png, capture_output=True, timeout=90, check=True,
-                          env={**os.environ, "OMP_THREAD_LIMIT": "1"})
-    lines = hocr_lines(hocr.stdout)
+def _tesseract_hocr(png: bytes, language: str, segmentation: str, timeout: int):
+    response = subprocess.run(["tesseract", "stdin", "stdout", "-l", language, "--psm", segmentation,
+                               "-c", "hocr_char_boxes=1", "hocr"],
+                              input=png, capture_output=True, timeout=timeout, check=True,
+                              env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+    return hocr_lines(response.stdout)
+
+
+def _read_equation(gray):
+    encoded, png = cv2.imencode(".png", gray)
+    if not encoded:
+        return None
+    try:
+        result = _tesseract_hocr(png.tobytes(), "eng", "7", 6)
+    except (OSError, subprocess.SubprocessError, ParseError):
+        return None
+    return result[0] if len(result) == 1 else None
+
+
+def _math_ocr(image, baseline: list[dict], *, segmentation: str = "3", equations: bool = False):
+    lines = _tesseract_hocr(image.tobytes("png"), "rus+eng", segmentation, 90)
     # A sharper raster may still make page segmentation worse. Retain the
     # original OCR if the retry loses a significant part of its coverage.
     if (len(lines) < .85 * len(baseline)
@@ -100,6 +117,8 @@ def _math_ocr(image, baseline: list[dict], *, segmentation: str = "3"):
         return None
 
     gray = np.frombuffer(image.samples, dtype=np.uint8).reshape(image.height, image.width)
+    if equations:
+        lines = reread_equations(gray, lines, _read_equation)
     edits = math_repairs(gray, lines)
     recognized = []
     for line in lines:
@@ -112,9 +131,9 @@ def _math_ocr(image, baseline: list[dict], *, segmentation: str = "3"):
     return recognized
 
 
-def _try_math_ocr(image, recognized: list[dict], *, segmentation: str = "3") -> list[dict]:
+def _try_math_ocr(image, recognized: list[dict], *, segmentation: str = "3", equations: bool = False) -> list[dict]:
     try:
-        return _math_ocr(image, recognized, segmentation=segmentation) or []
+        return _math_ocr(image, recognized, segmentation=segmentation, equations=equations) or []
     except (OSError, subprocess.SubprocessError, ParseError):
         return []
 
@@ -164,9 +183,9 @@ def _math_spread(path, page, region, lines, cut):
         clip = NormalizedRect(source.x0 + width * start / 1000, source.y0,
                               source.x0 + width * end / 1000, source.y1)
         image = _ocr_image(path, page, clip, 3400, 7, scale_to_clip=True)
-        detail = _remap_ocr_lines(_try_math_ocr(image, side), start, end)
+        detail = _remap_ocr_lines(_try_math_ocr(image, side, equations=True), start, end)
         if not _accept_spread_page(side, detail):
-            uniform = _try_math_ocr(image, side, segmentation="6")
+            uniform = _try_math_ocr(image, side, segmentation="6", equations=True)
             detail = _remap_ocr_lines(uniform, start, end)
         if _accept_spread_page(side, detail):
             recognized.extend(detail)
@@ -237,6 +256,17 @@ def _tesseract(path: str, page: int, region=None) -> tuple[str, dict]:
         counts = [line.pop("math_repairs", (0, 0)) for line in merged]
         details["math_repairs"] = {"fractions": sum(n for n, _ in counts), "powers": sum(m for _, m in counts)}
         recognized = merged
+        if cut is not None:
+            split = []
+            for side in ([line for line in recognized if line["bbox"][2] <= cut],
+                         [line for line in recognized if line["bbox"][0] >= cut]):
+                remove_edge_strokes(side)
+                if sum(bool(re.search(r"[а-яё]{4,}", line["text"], re.I)) for line in side) >= 4:
+                    mark_exercise_lines(side)
+                    for line in side:
+                        line["exercise_layout"] = True
+                split.extend(side)
+            recognized = split + [line for line in recognized if line["bbox"][0] < cut < line["bbox"][2]]
     details["status"] = "recognized" if recognized else "unreadable"
     details["raw_lines"] = recognized
     return "\n".join(json.dumps(line, ensure_ascii=False) for line in recognized), details
@@ -280,16 +310,18 @@ class CorpusOCR(OCRAnalyzer):
         def coords(box):
             return (box.x0, box.y0, box.x1, box.y1)
 
-        by_line = {(line["text"], coords(_rect_from(line["bbox"], region))): line.get("source_words", [])
-                   for line in lines}
+        by_line = {(line["text"], coords(_rect_from(line["bbox"], region))): line for line in lines}
         for block in parent.children[at:parent.children.index(node)]:
             for inline in block.inlines:
                 box = inline.visual_layout.bounding_box
-                words = by_line.get((inline.spans[0].text, coords(box)), [])
+                line = by_line.get((inline.spans[0].text, coords(box)), {})
+                words = line.get("source_words", [])
                 if words:
                     inline.metadata["source_words"] = [
                         {**word, "bbox": list(coords(_rect_from(word["bbox"], region)))} for word in words
                     ]
+                if line.get("exercise_layout"):
+                    inline.metadata["exercise_layout"] = True
         return True
 
     def _replace_spread(self, node, parent, regions, uri: str) -> bool:
@@ -443,6 +475,8 @@ def _positioned_line_geometry(node) -> list[dict]:
         rows.append({"bbox": [box.x0, box.y0, box.x1, box.y1],
                      "text": positioned_text(words) if words else "".join(span.text for span in inline.spans),
                      "source_words": words})
+        if (inline.metadata or {}).get("exercise_layout"):
+            rows[-1]["exercise_layout"] = True
     return sorted(rows, key=lambda row: row["bbox"][1])
 
 
@@ -524,6 +558,11 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
         clean = normalize_block(value, soft_lines=role not in {"table", "formula", "code", "exercise", "problem"})
         positioned = _positioned_line_geometry(node) if line_geometry else []
         has_words = any(line["source_words"] for line in positioned)
+        exercise_layout = any(line.get("exercise_layout") for line in positioned)
+        if exercise_layout:
+            if marker and not positioned[0]["text"].startswith(marker + " "):
+                positioned[0]["text"] = f"{marker} {positioned[0]['text']}"
+            clean = exercise_text([line["text"] for line in positioned])
         method = ("tesseract" if ((node.metadata or {}).get("ocr_source") or fmt == "pdf" and has_words) else
                   (node.metadata or {}).get("extraction_method", "pdf_text_layer" if fmt == "pdf" else "djvu_hidden_text"))
         ref = {"source_sha256": sha, "snapshot_krm_id": snapshot, "krm_id": node.id,
@@ -536,7 +575,8 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
             "reason": reason,
             "line_geometry": [{"bbox": [box.x0, box.y0, box.x1, box.y1], "text": source_line}
                               for box, source_line in line_geometry],
-            "transforms": [{"rule": "nfc_soft_lines" if value != clean else "nfc", "version": 1}],
+            "transforms": [{"rule": "ocr_exercise_layout" if exercise_layout else
+                            "nfc_soft_lines" if value != clean else "nfc", "version": 1}],
         }
         if has_words:
             row["line_geometry"] = positioned

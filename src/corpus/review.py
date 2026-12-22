@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
 from src.analyzers.access import positioned_text
+from src.corpus.math_layout import exercise_text
 from src.corpus.inventory import digest
 from src.corpus.storage import Conflict, Store
 from src.corpus.text import nfc
@@ -297,6 +298,22 @@ def _neighboring_bottom_line(line: _RegionLine, previous: _RegionLine | None,
                 and max(line.x0, previous.x0) < min(line.x1, previous.x1))
 
 
+def _closer_line_region(line: _RegionLine, region: list[int], other_regions: list) -> bool:
+    """Resolve overlapping display-line regions by their vertical centres."""
+    height = line.y1 - line.y0
+    if height <= 0 or region[3] - region[1] > 3 * height:
+        return False
+    center = line.y0 + height / 2
+    distance = abs((region[1] + region[3]) / 2 - center)
+    for box in other_regions:
+        if (not box or box[3] - box[1] > 3 * height or not box[1] <= center < box[3]
+                or min(box[2], line.x1) - max(box[0], line.x0) < .85 * (line.x1 - line.x0)):
+            continue
+        if distance - abs((box[1] + box[3]) / 2 - center) >= .3 * height:
+            return True
+    return False
+
+
 def reprocessed_evidence(page):
     """Compare an unchanged gold reference with replacement units in its original scan area."""
     anchors = page.get("reprocessed_gold", [])
@@ -319,20 +336,25 @@ def reprocessed_evidence(page):
                 # Preserve the normal rendered block when an assessment
                 # region contains it. Word positions are needed when a
                 # small rectangle cuts into a larger OCR paragraph.
+                exercise = any(line.get("exercise_layout") for line in row.get("line_geometry", []))
                 by_word = (row["refs"][0].get("extraction_method") != "tesseract"
                            or intersection(region, box) * 10 < area(box) * 9
+                           or (exercise and (box[0] < region[0] - 4_000 or box[2] > region[2] + 4_000))
                            or any(other and intersection(other, box) * 2 > area(box) for other in other_regions))
                 lines = _positioned_region_lines(row, region) if by_word else None
                 if lines is not None:
                     texts = []
                     for line in lines:
-                        if not _neighboring_bottom_line(line, previous_line, region, other_regions):
-                            texts.append(line.text)
-                            if matches is candidates:
-                                previous_line = line
+                        if (_neighboring_bottom_line(line, previous_line, region, other_regions)
+                                or (exercise and _closer_line_region(line, region, other_regions))):
+                            continue
+                        texts.append(line.text)
+                        if matches is candidates:
+                            previous_line = line
                     if texts:
-                        part = "\n".join(texts)
-                        matches.append((row["unit_id"], part, part))
+                        raw = "\n".join(texts)
+                        part = exercise_text(texts) if exercise else raw
+                        matches.append((row["unit_id"], part, raw))
                     continue
                 if intersection(region, box) * 10 < area(box) * 9:
                     continue
