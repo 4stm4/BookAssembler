@@ -112,6 +112,18 @@ def test_reprocessed_region_compares_only_words_inside_its_original_rectangle():
     assert other["text"] == "outside"
 
 
+def test_reprocessed_figure_exercise_keeps_the_exclusion_reason():
+    anchor = {"unit_id": "saved", "refs": [{"bbox": [0, 0, 800_000, 300_000]}],
+              "gold": {"text": "Read the graph.", "reviewer": "independent"}}
+    replacement = {"unit_id": "new", "refs": [{"bbox": [0, 0, 500_000, 200_000]}],
+                   "source_text": "Read the graph", "text": "Read the graph",
+                   "reason": "FIGURE_REQUIRED", "transforms": []}
+    evidence, = reprocessed_evidence({"units": [replacement], "reprocessed_gold": [anchor]})
+    assert evidence["reason"] == "FIGURE_REQUIRED"
+    assert evidence["source_text"] == replacement["source_text"]
+    assert evidence["reprocessed_unit_ids"] == ["new"]
+
+
 def test_overlapping_reference_regions_keep_their_shared_physical_line():
     def line(text, top):
         return {"source_words": [{"text": text, "bbox": [.12, top, .5, top + .025]}]}

@@ -1,6 +1,6 @@
 from src.analyzers.reading_order import ReadingOrderAnalyzer
-from src.corpus.extract import CorpusOCR, _reading_nodes
-from src.corpus.ocr_layout import spread_regions
+from src.corpus.extract import CorpusOCR, _accept_spread_page, _math_spread, _reading_nodes
+from src.corpus.ocr_layout import spread_gutter, spread_regions
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
 from src.krm.models import (ContainerUnit, KnowledgeDocument, ListBlock, ListItemBlock, NormalizedRect,
@@ -23,6 +23,7 @@ def test_scanned_spread_keeps_the_index_columns_and_facing_answers_separate():
     rows = sorted([title, *index_left, *index_right, *answers, footer], key=lambda line: line["bbox"][1])
 
     regions = spread_regions(rows, 2400, 1800)
+    assert spread_gutter(rows, 2400, 1800) == 512.5
     assert regions == [[title], index_left, index_right, [footer], answers]
     assert not spread_regions(rows, 1800, 2400)
     assert not spread_regions([*rows, _line("A line across the binding", 400, 270, 610, 285)], 2400, 1800)
@@ -51,3 +52,34 @@ def test_corpus_exports_a_list_paragraph_at_its_lists_reading_position():
     assert [node.id for node in _reading_nodes(doc, graph) if isinstance(node, ParagraphBlock)] == [
         before.id, item.id, after.id,
     ]
+
+
+def test_math_spread_restores_word_coordinates_and_keeps_uncovered_side(monkeypatch):
+    from src.corpus import extract
+
+    left = _line("x? + y", 100, 100, 350, 125)
+    right = _line("Other side", 610, 150, 900, 180)
+    detail = {**_line("x² + y", 200, 100, 700, 125),
+              "source_words": [_line("x²", 200, 100, 305, 125)]}
+    clips = []
+
+    def raster(_, __, clip, max_edge, max_scale, *, scale_to_clip):
+        assert scale_to_clip
+        clips.append(clip)
+        return clip
+
+    monkeypatch.setattr(extract, "_ocr_image", raster)
+    monkeypatch.setattr(extract, "_try_math_ocr", lambda clip, _, **kwargs: [detail] if clip.x0 == .10 else [])
+    actual, pages = _math_spread("scan.pdf", 0, NormalizedRect(.10, .15, .90, .90), [left, right], 500)
+    assert pages == 1
+    assert clips == [NormalizedRect(.10, .15, .50, .90), NormalizedRect(.50, .15, .90, .90)]
+    assert actual == [{**_line("x² + y", 100, 100, 350, 125),
+                       "source_words": [_line("x²", 100, 100, 152, 125)]}, right]
+
+
+def test_spread_retry_cannot_replace_answers_when_numbered_items_disappear():
+    baseline = [_line(f"{1020 + i}. The answer", 100, 100 + 35 * i, 600, 125 + 35 * i)
+                for i in range(10)]
+    unreadable_label = {**baseline[1], "text": "The answer"}
+    assert _accept_spread_page(baseline, baseline)
+    assert not _accept_spread_page(baseline, [baseline[0], unreadable_label, *baseline[2:]])

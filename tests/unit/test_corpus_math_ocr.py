@@ -1,7 +1,8 @@
 import cv2
 import numpy as np
 
-from src.corpus.math_ocr import Glyph, Line, _centered_stack, has_math_layout, hocr_lines, math_repairs, merge_math_lines
+from src.corpus.math_ocr import (Glyph, Line, _centered_stack, has_math_layout, hocr_lines,
+                                 math_repairs, merge_math_lines, positioned_math_words)
 
 
 def test_hocr_keeps_word_spacing_and_symbol_offsets():
@@ -19,7 +20,8 @@ def test_hocr_keeps_word_spacing_and_symbol_offsets():
     assert hocr_lines(markup) == [
         Line("a* 5", (10, 10, 44, 31), [Glyph("a", (10, 18, 22, 30), 0, 99.5),
                                        Glyph("*", (22, 10, 30, 20), 1, 84),
-                                       Glyph("5", (35, 18, 44, 31), 3, 97)]),
+                                       Glyph("5", (35, 18, 44, 31), 3, 97)],
+             [("a*", (10, 10, 30, 30)), ("5", (35, 18, 44, 31))]),
     ]
 
 
@@ -69,3 +71,16 @@ def test_detail_replaces_only_matching_lines_with_new_math_evidence():
     merged = merge_math_lines(baseline, detail)
     assert merged[0]["text"] == detail[0]["text"] and merged[0]["bbox"] == baseline[0]["bbox"]
     assert merged[1] is baseline[1]
+
+
+def test_a_repaired_fraction_keeps_its_printed_extent():
+    raw = [("а)", (1, 3, 12, 20)), ("34", (20, 0, 42, 25)), ("доли", (48, 3, 98, 20))]
+    assert positioned_math_words(raw, "а) 3 1/4 доли") == [
+        raw[0], ("3 1/4", raw[1][1]), raw[2],
+    ]
+    assert positioned_math_words(raw, "а) 34 целых доли") == []
+
+
+def test_literal_expressions_activate_math_ocr_when_digits_are_missing():
+    assert has_math_layout([{"text": "x? + x − y’"}] * 5)
+    assert not has_math_layout([{"text": "Через лес — к реке — по дороге."}] * 8)

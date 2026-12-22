@@ -57,20 +57,20 @@ def _page_regions(lines: list[dict]) -> list[list[dict]]:
     return [region for region in (header, left, right, footer) if region]
 
 
-def spread_regions(lines: list[dict], width: int, height: int) -> list[list[dict]]:
-    """Return reading regions only when a landscape scan has a clear centre gutter.
+def spread_gutter(lines: list[dict], width: int, height: int) -> float | None:
+    """Locate the binding when a landscape scan has a clear centre gutter.
 
     Tesseract boxes use a 0–1000 coordinate grid. A few marks in the binding
     may be present, but a printed line through the binding makes the split
     unsafe. Each side needs sustained text, rather than just marginal notes.
     """
     if width < 1.2 * height:
-        return []
+        return None
     body = [line for line in lines if len(line["text"]) >= 15 and
             line["bbox"][2] - line["bbox"][0] >= 100]
     cut = _gutter(body, 410, 590, 36)
     if cut is None:
-        return []
+        return None
     crossings = [line for line in lines if line["bbox"][0] < cut < line["bbox"][2]]
     # An isolated mark touching the top or bottom of the binding is scan
     # debris. A crossing inside the page or a multi-character span is real
@@ -79,6 +79,14 @@ def spread_regions(lines: list[dict], width: int, height: int) -> list[list[dict
         (line["bbox"][1] <= 12 and line["bbox"][3] <= 45)
         or (line["bbox"][1] >= 955 and line["bbox"][3] >= 988)
     ) for line in crossings):
+        return None
+    return cut
+
+
+def spread_regions(lines: list[dict], width: int, height: int) -> list[list[dict]]:
+    """Return the independent reading regions of a confirmed two-page spread."""
+    cut = spread_gutter(lines, width, height)
+    if cut is None:
         return []
     left = [line for line in lines if line["bbox"][2] <= cut]
     right = [line for line in lines if line["bbox"][0] >= cut]

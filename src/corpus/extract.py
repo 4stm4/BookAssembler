@@ -23,13 +23,13 @@ from src.analyzers import create_default_pipeline
 from src.analyzers.access import block_text, lines, page_of, positioned_text
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
 from src.analyzers.ocr import OCRAnalyzer
-from src.analyzers.ocr.rules import _needs_ocr
+from src.analyzers.ocr.rules import _needs_ocr, _rect_from
 from src.analyzers.paragraph.rules import lines_of
 from src.analyzers.pipeline import PipelineRunner
 from src.analyzers.source_io import bound_page_source, resolve_source_path
 from src.corpus.inventory import digest
-from src.corpus.math_ocr import has_math_layout, hocr_lines, math_repairs, merge_math_lines
-from src.corpus.ocr_layout import spread_regions
+from src.corpus.math_ocr import has_math_layout, hocr_lines, math_repairs, merge_math_lines, positioned_math_words
+from src.corpus.ocr_layout import spread_gutter, spread_regions
 from src.corpus.text import nfc, normalize_block
 from src.corpus.word_grid import CorpusWordGrids
 from src.graph.knowledge_graph import KnowledgeGraph
@@ -69,14 +69,15 @@ def page_view(path: Path, fmt: str, index: int, target: Path) -> dict:
     return {"rotation": rotation, "printed_label": label or None, "coordinate_origin": "pdf-top-left"}
 
 
-def _ocr_image(path: str, page: int, region, max_edge: int, max_scale: float):
+def _ocr_image(path: str, page: int, region, max_edge: int, max_scale: float, *, scale_to_clip=False):
     with fitz.open(path) as pdf:
         source = pdf[page]
-        scale = min(max_scale, max_edge / max(source.rect.width, source.rect.height))
         clip = None if region is None else fitz.Rect(
             region.x0 * source.rect.width, region.y0 * source.rect.height,
             region.x1 * source.rect.width, region.y1 * source.rect.height,
         )
+        bounds = clip if scale_to_clip and clip is not None else source.rect
+        scale = min(max_scale, max_edge / max(bounds.width, bounds.height))
         return source.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip,
                                  colorspace=fitz.csGRAY, alpha=False)
 
@@ -85,9 +86,9 @@ def _ocr_box(box, width: int, height: int) -> list[int]:
     return [round(1000 * value / size) for value, size in zip(box, (width, height) * 2, strict=True)]
 
 
-def _math_ocr(image, baseline: list[dict]):
+def _math_ocr(image, baseline: list[dict], *, segmentation: str = "3"):
     png = image.tobytes("png")
-    hocr = subprocess.run(["tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm", "3",
+    hocr = subprocess.run(["tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm", segmentation,
                            "-c", "hocr_char_boxes=1", "hocr"],
                           input=png, capture_output=True, timeout=90, check=True,
                           env={**os.environ, "OMP_THREAD_LIMIT": "1"})
@@ -103,16 +104,76 @@ def _math_ocr(image, baseline: list[dict]):
     recognized = []
     for line in lines:
         value, stack_count, exponent_count = edits.get(line.box, (line.text, 0, 0))
+        words = positioned_math_words(line.words, value)
         recognized.append({"text": value, "bbox": _ocr_box(line.box, image.width, image.height),
+                           "source_words": [{"text": word, "bbox": _ocr_box(box, image.width, image.height)}
+                                            for word, box in words],
                            "math_repairs": (stack_count, exponent_count)})
     return recognized
 
 
-def _try_math_ocr(image, recognized: list[dict]) -> list[dict]:
+def _try_math_ocr(image, recognized: list[dict], *, segmentation: str = "3") -> list[dict]:
     try:
-        return _math_ocr(image, recognized) or []
+        return _math_ocr(image, recognized, segmentation=segmentation) or []
     except (OSError, subprocess.SubprocessError, ParseError):
         return []
+
+
+def _remap_ocr_lines(lines: list[dict], start: float, end: float) -> list[dict]:
+    """Map horizontal coordinates from one physical page to the source spread."""
+    def box_at(box):
+        left, top, right, bottom = box
+        return [round(start + left * (end - start) / 1000), top,
+                round(start + right * (end - start) / 1000), bottom]
+
+    return [{**line, "bbox": box_at(line["bbox"]), "source_words": [
+        {**word, "bbox": box_at(word["bbox"])} for word in line.get("source_words", [])
+    ]} for line in lines]
+
+
+def _covered_ocr_lines(baseline: list[dict], detail: list[dict]) -> bool:
+    def covered(box):
+        x0, y0, x1, y1 = box
+        return any(min(x1, c) - max(x0, a) >= .45 * (x1 - x0)
+                   and min(y1, d) - max(y0, b) >= .42 * (y1 - y0)
+                   for a, b, c, d in (item["bbox"] for item in detail))
+
+    return sum(covered(item["bbox"]) for item in baseline) >= .87 * len(baseline)
+
+
+def _exercise_numbers(lines):
+    return {number for row in lines for number in re.findall(r"(?<![\w.,])([1-9]\d{2,4})\*?\.(?!\d)", row["text"])}
+
+
+def _accept_spread_page(side, detail):
+    if not detail or not _covered_ocr_lines(side, detail):
+        return False
+    before = _exercise_numbers(side)
+    # A denser-looking re-read may have dropped whole answers. Exercise
+    # labels provide independent anchors in addition to the line boxes.
+    return len(before) < 5 or len(before & _exercise_numbers(detail)) >= .96 * len(before)
+
+
+def _math_spread(path, page, region, lines, cut):
+    source = region or NormalizedRect(0, 0, 1, 1)
+    width = source.x1 - source.x0
+    recognized = []
+    improved = 0
+    for start, end in ((0, cut), (cut, 1000)):
+        side = [row for row in lines if start <= row["bbox"][0] and row["bbox"][2] <= end]
+        clip = NormalizedRect(source.x0 + width * start / 1000, source.y0,
+                              source.x0 + width * end / 1000, source.y1)
+        image = _ocr_image(path, page, clip, 3400, 7, scale_to_clip=True)
+        detail = _remap_ocr_lines(_try_math_ocr(image, side), start, end)
+        if not _accept_spread_page(side, detail):
+            uniform = _try_math_ocr(image, side, segmentation="6")
+            detail = _remap_ocr_lines(uniform, start, end)
+        if _accept_spread_page(side, detail):
+            recognized.extend(detail)
+            improved += 1
+        else:
+            recognized.extend(side)
+    return recognized, improved
 
 
 def _tesseract(path: str, page: int, region=None) -> tuple[str, dict]:
@@ -146,17 +207,33 @@ def _tesseract(path: str, page: int, region=None) -> tuple[str, dict]:
         bounds = (min(box[0] for box in boxes), min(box[1] for box in boxes),
                   max(box[0] + box[2] for box in boxes), max(box[1] + box[3] for box in boxes))
         recognized.append({"text": " ".join(row["text"] for row in entries),
-                           "bbox": _ocr_box(bounds, image.width, image.height)})
+                           "bbox": _ocr_box(bounds, image.width, image.height),
+                           "source_words": [{"text": row["text"],
+                                             "bbox": _ocr_box((x, y, x + w, y + h), image.width, image.height)}
+                                            for row, (x, y, w, h) in zip(entries, boxes, strict=True)]})
     if has_math_layout(recognized):
         local_math = {tuple(line["bbox"]): line for line in _try_math_ocr(image, recognized)
                       if any(line["math_repairs"])}
         recognized = [local_math.get(tuple(line["bbox"]), line) for line in recognized]
-        retry_image = _ocr_image(path, page, region, 3900, 5.5)
-        detailed = _try_math_ocr(retry_image, recognized)
-        merged = merge_math_lines(recognized, detailed)
-        details["math_detail_lines"] = sum(before is not after for before, after in zip(recognized, merged, strict=True))
-        if detailed:
-            details["math_detail_width"] = retry_image.width
+        cut = spread_gutter(recognized, image.width, image.height)
+        merged, improved = _math_spread(path, page, region, recognized, cut) if cut is not None else ([], 0)
+        if improved:
+            details["math_spread_pages"] = improved
+        if improved < 2:
+            retry_image = _ocr_image(path, page, region, 3900, 5.5)
+            detailed = _try_math_ocr(retry_image, recognized)
+            fallback = merge_math_lines(recognized, detailed)
+            if improved:
+                # Restore the detailed symbols on the side that fell back
+                # to the first pass without replacing the other side.
+                by_line = {id(line): new for line, new in zip(recognized, fallback, strict=True)}
+                merged = [by_line.get(id(line), line) for line in merged]
+            else:
+                merged = fallback
+            if detailed:
+                details["math_detail_width"] = retry_image.width
+            enriched = {id(new) for old, new in zip(recognized, fallback, strict=True) if new is not old}
+            details["math_detail_lines"] = sum(id(line) in enriched for line in merged)
         counts = [line.pop("math_repairs", (0, 0)) for line in merged]
         details["math_repairs"] = {"fractions": sum(n for n, _ in counts), "powers": sum(m for _, m in counts)}
         recognized = merged
@@ -187,11 +264,33 @@ class CorpusOCR(OCRAnalyzer):
                     uri = doc.source_uri or ""
                     regions = spread_regions(details["raw_lines"], details["width"], details["height"])
                     if not regions or not self._replace_spread(node, parent, regions, uri):
-                        self._replace(node, parent, reply, uri)
+                        self._replace_positioned(node, parent, details["raw_lines"], uri)
                 else:
                     doc.metadata["ocr_missing_pages"] = [index + 1]
         if attempts:
             doc.metadata["corpus_ocr_attempts"] = attempts
+
+    def _replace_positioned(self, node, parent, lines, uri):
+        at = parent.children.index(node)
+        reply = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
+        if not self._replace(node, parent, reply, uri):
+            return False
+        region = getattr(getattr(node, "visual_layout", None), "bounding_box", None) or NormalizedRect(0, 0, 1, 1)
+
+        def coords(box):
+            return (box.x0, box.y0, box.x1, box.y1)
+
+        by_line = {(line["text"], coords(_rect_from(line["bbox"], region))): line.get("source_words", [])
+                   for line in lines}
+        for block in parent.children[at:parent.children.index(node)]:
+            for inline in block.inlines:
+                box = inline.visual_layout.bounding_box
+                words = by_line.get((inline.spans[0].text, coords(box)), [])
+                if words:
+                    inline.metadata["source_words"] = [
+                        {**word, "bbox": list(coords(_rect_from(word["bbox"], region)))} for word in words
+                    ]
+        return True
 
     def _replace_spread(self, node, parent, regions, uri: str) -> bool:
         # Keep physically separate text flows apart during table detection.
@@ -203,8 +302,7 @@ class CorpusOCR(OCRAnalyzer):
             flow = ContainerUnit(id=derive_composite_id("ocr-flow", node.id, str(index)),
                                  metadata={"ocr_spread_flow": True, "ocr_math_flow": has_math_layout(lines)},
                                  children=[placeholder])
-            reply = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
-            if not self._replace(placeholder, flow, reply, uri):
+            if not self._replace_positioned(placeholder, flow, lines, uri):
                 return False
             flow.children.remove(placeholder)
             flows.append(flow)
@@ -334,7 +432,7 @@ def _reading_nodes(doc, graph):
     return sorted(nodes, key=lambda node: ranks.get(node.id, unmapped))
 
 
-def _djvu_line_geometry(node) -> list[dict]:
+def _positioned_line_geometry(node) -> list[dict]:
     rows = []
     for inline in node.inlines:
         layout = inline.visual_layout
@@ -342,9 +440,9 @@ def _djvu_line_geometry(node) -> list[dict]:
             continue
         box = layout.bounding_box
         words = (inline.metadata or {}).get("source_words") or []
-        if words:
-            rows.append({"bbox": [box.x0, box.y0, box.x1, box.y1],
-                         "text": positioned_text(words), "source_words": words})
+        rows.append({"bbox": [box.x0, box.y0, box.x1, box.y1],
+                     "text": positioned_text(words) if words else "".join(span.text for span in inline.spans),
+                     "source_words": words})
     return sorted(rows, key=lambda row: row["bbox"][1])
 
 
@@ -424,7 +522,9 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
         if role in {"container", "structure"} and not box:
             continue
         clean = normalize_block(value, soft_lines=role not in {"table", "formula", "code", "exercise", "problem"})
-        method = ("tesseract" if (node.metadata or {}).get("ocr_source") else
+        positioned = _positioned_line_geometry(node) if line_geometry else []
+        has_words = any(line["source_words"] for line in positioned)
+        method = ("tesseract" if ((node.metadata or {}).get("ocr_source") or fmt == "pdf" and has_words) else
                   (node.metadata or {}).get("extraction_method", "pdf_text_layer" if fmt == "pdf" else "djvu_hidden_text"))
         ref = {"source_sha256": sha, "snapshot_krm_id": snapshot, "krm_id": node.id,
                "page_index": index, "bbox": box,
@@ -438,8 +538,8 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
                               for box, source_line in line_geometry],
             "transforms": [{"rule": "nfc_soft_lines" if value != clean else "nfc", "version": 1}],
         }
-        if method == "djvu_hidden_text" and line_geometry:
-            row["line_geometry"] = _djvu_line_geometry(node)
+        if has_words:
+            row["line_geometry"] = positioned
         if isinstance(node, TableBlock):
             row["table"] = [[{"row_span": cell.row_span, "column_span": cell.col_span,
                               "text": " ".join(block_text(part) for part in cell.content)}

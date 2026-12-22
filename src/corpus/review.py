@@ -249,7 +249,10 @@ def _positioned_region_lines(unit: dict, region: list[int]) -> list[_RegionLine]
     for line in lines:
         positioned = line.get("source_words", [])
         if not positioned:
-            continue
+            box = [round(value * 1_000_000) for value in line.get("bbox", [])]
+            if len(box) != 4 or intersection(box, region) * 10 < area(box) * 9:
+                continue
+            positioned = [{"text": line["text"], "bbox": line["bbox"]}]
         # Decide once for the whole line. A cut may leave the tails of
         # the preceding line visible or clip the descenders of this one.
         upper = median((3 * w["bbox"][1] + w["bbox"][3]) / 4 for w in positioned) * 1_000_000
@@ -302,35 +305,46 @@ def reprocessed_evidence(page):
     for anchor in anchors:
         region = anchor["refs"][0].get("bbox")
         other_regions = occupied + [row["refs"][0].get("bbox") for row in anchors if row is not anchor]
-        candidates = []
+        candidates, figure_dependent = [], []
         previous_line = None
         if region:
             for row in page["units"]:
                 box = row["refs"][0].get("bbox")
-                if not box or row["reason"] or not row["text"].strip() or row.get("gold"):
+                if (not box or row["reason"] not in {None, "FIGURE_REQUIRED"}
+                        or not row["text"].strip() or row.get("gold")):
                     continue
                 if any(same_reviewer(edit, anchor["gold"]) for edit in row["transforms"]):
                     continue
-                lines = _positioned_region_lines(row, region)
+                matches = figure_dependent if row["reason"] == "FIGURE_REQUIRED" else candidates
+                # Preserve the normal rendered block when an assessment
+                # region contains it. Word positions are needed when a
+                # small rectangle cuts into a larger OCR paragraph.
+                by_word = (row["refs"][0].get("extraction_method") != "tesseract"
+                           or intersection(region, box) * 10 < area(box) * 9
+                           or any(other and intersection(other, box) * 2 > area(box) for other in other_regions))
+                lines = _positioned_region_lines(row, region) if by_word else None
                 if lines is not None:
                     texts = []
                     for line in lines:
                         if not _neighboring_bottom_line(line, previous_line, region, other_regions):
                             texts.append(line.text)
-                            previous_line = line
+                            if matches is candidates:
+                                previous_line = line
                     if texts:
                         part = "\n".join(texts)
-                        candidates.append((row["unit_id"], part, part))
+                        matches.append((row["unit_id"], part, part))
                     continue
                 if intersection(region, box) * 10 < area(box) * 9:
                     continue
                 if any(other and intersection(other, box) * 2 > area(box) for other in other_regions):
                     continue
-                candidates.append((row["unit_id"], row["text"], row["source_text"]))
-        yield {**anchor, "reason": None if candidates else "OCR_MISSING_REGION",
-               "text": "\n".join(text for _, text, _ in candidates),
-               "source_text": "\n".join(raw for _, _, raw in candidates),
-               "reprocessed_unit_ids": [unit_id for unit_id, _, _ in candidates]}
+                matches.append((row["unit_id"], row["text"], row["source_text"]))
+        reason = None if candidates else "FIGURE_REQUIRED" if figure_dependent else "OCR_MISSING_REGION"
+        evidence = candidates or figure_dependent
+        yield {**anchor, "reason": reason,
+               "text": "\n".join(text for _, text, _ in evidence),
+               "source_text": "\n".join(raw for _, _, raw in evidence),
+               "reprocessed_unit_ids": [unit_id for unit_id, _, _ in evidence]}
 
 
 def apply_missing_gold(_, page, run, body: MissingDecision, gold: dict):

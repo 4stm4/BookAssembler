@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from statistics import median
 from xml.etree import ElementTree
@@ -13,13 +13,24 @@ import numpy as np
 
 Box = tuple[int, int, int, int]
 _OPERATORS = frozenset("=+−—-*/×÷^")
-_VARIABLES = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZахувсертокмАХУВСЕРТОКМ)")
+_POWER_BASES = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZахувсертокмАХУВСЕРТОКМ0123456789)")
 _SUPER = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
 _AMBIGUOUS_EXPONENT = frozenset("0123456789*?°'’\"”®^")
+_ALGEBRA_OPERAND = re.compile(
+    r"(?<![^\W\d_])[a-zахувсертокм](?:[0-9⁰¹²³⁴⁵⁶⁷⁸⁹?°'’*]{0,2})?(?![^\W\d_])", re.I,
+)
 
 
 def math_line(text: str) -> bool:
-    return sum(c.isdecimal() for c in text) >= 3 and sum(c in _OPERATORS for c in text) >= 2
+    operators = sum(c in _OPERATORS for c in text)
+    if operators < 2:
+        return False
+    if sum(c.isdecimal() for c in text) >= 3:
+        return True
+    # In literal algebra the only digits may be the exponents that OCR
+    # confused with punctuation. Require mathematical punctuation and
+    # more than one short variable, not isolated letters in prose.
+    return any(c in text for c in "=+−*^") and len(_ALGEBRA_OPERAND.findall(text)) >= 2
 
 
 def has_math_layout(lines: list[dict]) -> bool:
@@ -52,6 +63,10 @@ def merge_math_lines(standard: list[dict], detail: list[dict]) -> list[dict]:
             _, index, candidate = match
             used.add(index)
             line = {**line, "text": candidate["text"], "math_repairs": candidate["math_repairs"]}
+            if "source_words" in candidate:
+                line["source_words"] = candidate["source_words"]
+            else:
+                line.pop("source_words", None)
         out.append(line)
     return out
 
@@ -69,6 +84,7 @@ class Line:
     text: str
     box: Box
     glyphs: list[Glyph]
+    words: list[tuple[str, Box]] = field(default_factory=list)
 
 
 def _box(value: str, key: str) -> Box | None:
@@ -82,7 +98,7 @@ def hocr_lines(markup: bytes) -> list[Line]:
     for element in document.iter():
         if element.get("class") != "ocr_line":
             continue
-        text, glyphs, boxes = "", [], []
+        text, glyphs, words = "", [], []
         for word in element.iter():
             if word.get("class") != "ocrx_word":
                 continue
@@ -103,12 +119,32 @@ def hocr_lines(markup: bytes) -> list[Line]:
                     glyphs.append(Glyph(symbol, char_box, at, float(confidence[1])))
                 at += len(symbol)
             text += value
-            boxes.append(box)
+            words.append((value, box))
         if text:
+            boxes = [box for _, box in words]
             line_box = (min(b[0] for b in boxes), min(b[1] for b in boxes),
                         max(b[2] for b in boxes), max(b[3] for b in boxes))
-            lines.append(Line(text, line_box, glyphs))
+            lines.append(Line(text, line_box, glyphs, words))
     return lines
+
+
+def positioned_math_words(words: list[tuple[str, Box]], text: str) -> list[tuple[str, Box]]:
+    """Keep independently positioned words after the glyph-level math edits."""
+    before = [word for word, _ in words]
+    after = text.split()
+    out = []
+    for op, a, b, c, d in SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+        if op == "equal" or (op == "replace" and b - a == d - c):
+            out.extend((value, box) for value, (_, box) in zip(after[c:d], words[a:b], strict=True))
+        elif op == "replace":
+            boxes = [box for _, box in words[a:b]]
+            out.append((" ".join(after[c:d]), (min(box[0] for box in boxes), min(box[1] for box in boxes),
+                                               max(box[2] for box in boxes), max(box[3] for box in boxes))))
+        elif op == "insert":
+            # A glyph which was absent from OCR has no independent word
+            # box. Preserve the line box for this exceptional line.
+            return []
+    return out
 
 
 def _shape(ink: np.ndarray, box: Box) -> np.ndarray:
@@ -258,7 +294,7 @@ def math_repairs(gray: np.ndarray, lines: list[Line]) -> dict[Box, tuple[str, in
                 stacks.extend(top + bottom)
         powers = []
         for base, following in zip(line.glyphs, line.glyphs[1:]) if formula else ():
-            if (base.text not in _VARIABLES or following.text not in _AMBIGUOUS_EXPONENT
+            if (base.text not in _POWER_BASES or following.text not in _AMBIGUOUS_EXPONENT
                     or following.at > base.at + 2 or base.box[3] - base.box[1] < .62 * height):
                 continue
             x0, y0, x1, y1 = following.box
