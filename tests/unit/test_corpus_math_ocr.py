@@ -1,7 +1,7 @@
 import cv2
 import numpy as np
 
-from src.corpus.math_ocr import Glyph, Line, _centered_stack, has_math_layout, hocr_lines, math_repairs
+from src.corpus.math_ocr import Glyph, Line, _centered_stack, has_math_layout, hocr_lines, math_repairs, merge_math_lines
 
 
 def test_hocr_keeps_word_spacing_and_symbol_offsets():
@@ -55,3 +55,17 @@ def test_marks_on_an_ordinary_baseline_are_not_a_stacked_fraction():
     assert _centered_stack([(22, 84, 35, 98)], [(23, 104, 35, 121)], bar, 112, 20)
     assert not _centered_stack([(22, 84, 35, 98)], [(23, 103, 35, 112)], bar, 112, 20)
     assert not _centered_stack([(15, 84, 29, 98)], [(23, 104, 35, 121)], bar, 112, 20)
+
+
+def test_detail_replaces_only_matching_lines_with_new_math_evidence():
+    baseline = [
+        {"bbox": [10, 100, 460, 130], "text": "12. a) x = 5; b) y = ?; c) z = 2."},
+        {"bbox": [10, 140, 460, 160], "text": "The answers are on the last page."},
+    ]
+    detail = [
+        {"bbox": [12, 99, 462, 131], "text": "12. a) x = 5; b) y = 1/2; c) z = 2.", "math_repairs": (1, 0)},
+        {"bbox": [11, 141, 462, 161], "text": "The answer is on the last page.", "math_repairs": (0, 0)},
+    ]
+    merged = merge_math_lines(baseline, detail)
+    assert merged[0]["text"] == detail[0]["text"] and merged[0]["bbox"] == baseline[0]["bbox"]
+    assert merged[1] is baseline[1]

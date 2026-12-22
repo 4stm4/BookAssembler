@@ -28,7 +28,7 @@ from src.analyzers.paragraph.rules import lines_of
 from src.analyzers.pipeline import PipelineRunner
 from src.analyzers.source_io import bound_page_source, resolve_source_path
 from src.corpus.inventory import digest
-from src.corpus.math_ocr import has_math_layout, hocr_lines, math_repairs
+from src.corpus.math_ocr import has_math_layout, hocr_lines, math_repairs, merge_math_lines
 from src.corpus.ocr_layout import spread_regions
 from src.corpus.text import nfc, normalize_block
 from src.graph.knowledge_graph import KnowledgeGraph
@@ -68,16 +68,54 @@ def page_view(path: Path, fmt: str, index: int, target: Path) -> dict:
     return {"rotation": rotation, "printed_label": label or None, "coordinate_origin": "pdf-top-left"}
 
 
-def _tesseract(path: str, page: int, region=None) -> tuple[str, dict]:
+def _ocr_image(path: str, page: int, region, max_edge: int, max_scale: float):
     with fitz.open(path) as pdf:
         source = pdf[page]
-        scale = min(3.4, 2500 / max(source.rect.width, source.rect.height))
+        scale = min(max_scale, max_edge / max(source.rect.width, source.rect.height))
         clip = None if region is None else fitz.Rect(
             region.x0 * source.rect.width, region.y0 * source.rect.height,
             region.x1 * source.rect.width, region.y1 * source.rect.height,
         )
-        image = source.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip,
-                                  colorspace=fitz.csGRAY, alpha=False)
+        return source.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip,
+                                 colorspace=fitz.csGRAY, alpha=False)
+
+
+def _ocr_box(box, width: int, height: int) -> list[int]:
+    return [round(1000 * value / size) for value, size in zip(box, (width, height) * 2, strict=True)]
+
+
+def _math_ocr(image, baseline: list[dict]):
+    png = image.tobytes("png")
+    hocr = subprocess.run(["tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm", "3",
+                           "-c", "hocr_char_boxes=1", "hocr"],
+                          input=png, capture_output=True, timeout=90, check=True,
+                          env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+    lines = hocr_lines(hocr.stdout)
+    # A sharper raster may still make page segmentation worse. Retain the
+    # original OCR if the retry loses a significant part of its coverage.
+    if (len(lines) < .85 * len(baseline)
+            or sum(len(line.text) for line in lines) < .9 * sum(len(line["text"]) for line in baseline)):
+        return None
+
+    gray = np.frombuffer(image.samples, dtype=np.uint8).reshape(image.height, image.width)
+    edits = math_repairs(gray, lines)
+    recognized = []
+    for line in lines:
+        value, stack_count, exponent_count = edits.get(line.box, (line.text, 0, 0))
+        recognized.append({"text": value, "bbox": _ocr_box(line.box, image.width, image.height),
+                           "math_repairs": (stack_count, exponent_count)})
+    return recognized
+
+
+def _try_math_ocr(image, recognized: list[dict]) -> list[dict]:
+    try:
+        return _math_ocr(image, recognized) or []
+    except (OSError, subprocess.SubprocessError, ParseError):
+        return []
+
+
+def _tesseract(path: str, page: int, region=None) -> tuple[str, dict]:
+    image = _ocr_image(path, page, region, 2500, 3.4)
     raw = image.samples
     ink = sum(value < 96 for value in raw[::4])
     png = image.tobytes("png")
@@ -104,32 +142,23 @@ def _tesseract(path: str, page: int, region=None) -> tuple[str, dict]:
     recognized = []
     for entries in lines.values():
         boxes = [(int(row["left"]), int(row["top"]), int(row["width"]), int(row["height"])) for row in entries]
-        recognized.append({
-            "text": " ".join(row["text"] for row in entries),
-            "bbox": [round(1000 * min(box[0] for box in boxes) / image.width),
-                     round(1000 * min(box[1] for box in boxes) / image.height),
-                     round(1000 * max(box[0] + box[2] for box in boxes) / image.width),
-                     round(1000 * max(box[1] + box[3] for box in boxes) / image.height)],
-        })
+        bounds = (min(box[0] for box in boxes), min(box[1] for box in boxes),
+                  max(box[0] + box[2] for box in boxes), max(box[1] + box[3] for box in boxes))
+        recognized.append({"text": " ".join(row["text"] for row in entries),
+                           "bbox": _ocr_box(bounds, image.width, image.height)})
     if has_math_layout(recognized):
-        try:
-            hocr = subprocess.run(["tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm", "3",
-                                   "-c", "hocr_char_boxes=1", "hocr"],
-                                  input=png, capture_output=True, timeout=90, check=True,
-                                  env={**os.environ, "OMP_THREAD_LIMIT": "1"})
-            gray = np.frombuffer(raw, dtype=np.uint8).reshape(image.height, image.width)
-            repairs = math_repairs(gray, hocr_lines(hocr.stdout))
-        except (OSError, subprocess.SubprocessError, ParseError):
-            repairs = {}
-        normalized = {tuple(round(1000 * p / size) for p, size in zip(box, (image.width, image.height) * 2)): result
-                      for box, result in repairs.items()}
-        fractions, powers = 0, 0
-        for line in recognized:
-            if correction := normalized.get(tuple(line["bbox"])):
-                line["text"], n, m = correction
-                fractions += n
-                powers += m
-        details["math_repairs"] = {"fractions": fractions, "powers": powers}
+        local_math = {tuple(line["bbox"]): line for line in _try_math_ocr(image, recognized)
+                      if any(line["math_repairs"])}
+        recognized = [local_math.get(tuple(line["bbox"]), line) for line in recognized]
+        retry_image = _ocr_image(path, page, region, 3900, 5.5)
+        detailed = _try_math_ocr(retry_image, recognized)
+        merged = merge_math_lines(recognized, detailed)
+        details["math_detail_lines"] = sum(before is not after for before, after in zip(recognized, merged, strict=True))
+        if detailed:
+            details["math_detail_width"] = retry_image.width
+        counts = [line.pop("math_repairs", (0, 0)) for line in merged]
+        details["math_repairs"] = {"fractions": sum(n for n, _ in counts), "powers": sum(m for _, m in counts)}
+        recognized = merged
     details["status"] = "recognized" if recognized else "unreadable"
     details["raw_lines"] = recognized
     return "\n".join(json.dumps(line, ensure_ascii=False) for line in recognized), details

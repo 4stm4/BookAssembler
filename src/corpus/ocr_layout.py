@@ -69,7 +69,16 @@ def spread_regions(lines: list[dict], width: int, height: int) -> list[list[dict
     body = [line for line in lines if len(line["text"]) >= 15 and
             line["bbox"][2] - line["bbox"][0] >= 100]
     cut = _gutter(body, 410, 590, 36)
-    if cut is None or any(line["bbox"][0] < cut < line["bbox"][2] for line in lines):
+    if cut is None:
+        return []
+    crossings = [line for line in lines if line["bbox"][0] < cut < line["bbox"][2]]
+    # An isolated mark touching the top or bottom of the binding is scan
+    # debris. A crossing inside the page or a multi-character span is real
+    # layout evidence and must prevent the split.
+    if any(len(line["text"].strip()) != 1 or not (
+        (line["bbox"][1] <= 12 and line["bbox"][3] <= 45)
+        or (line["bbox"][1] >= 955 and line["bbox"][3] >= 988)
+    ) for line in crossings):
         return []
     left = [line for line in lines if line["bbox"][2] <= cut]
     right = [line for line in lines if line["bbox"][0] >= cut]

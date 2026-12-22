@@ -26,6 +26,8 @@ def test_scanned_spread_keeps_the_index_columns_and_facing_answers_separate():
     assert regions == [[title], index_left, index_right, [footer], answers]
     assert not spread_regions(rows, 1800, 2400)
     assert not spread_regions([*rows, _line("A line across the binding", 400, 270, 610, 285)], 2400, 1800)
+    assert spread_regions([*rows, _line("t", 485, 0, 530, 38)], 2400, 1800) == regions
+    assert not spread_regions([*rows, _line("x", 485, 250, 530, 262)], 2400, 1800)
 
     scan = UnknownBlock(visual_layout=VisualLayout(NormalizedRect(0, 0, 1, 1), page_or_screen_index=0),
                         metadata={"needs_ocr": True})

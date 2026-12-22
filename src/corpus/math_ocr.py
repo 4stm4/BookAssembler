@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from statistics import median
 from xml.etree import ElementTree
 
@@ -23,6 +24,36 @@ def math_line(text: str) -> bool:
 
 def has_math_layout(lines: list[dict]) -> bool:
     return sum(math_line(line["text"]) for line in lines) >= 5
+
+
+def merge_math_lines(standard: list[dict], detail: list[dict]) -> list[dict]:
+    """Use detail only for a matching line that gains verified math symbols."""
+    out = []
+    used = set()
+    for line in standard:
+        x0, y0, x1, y1 = line["bbox"]
+        counts = line.get("math_repairs", (0, 0))
+        match = None
+        for index, candidate in enumerate(detail):
+            if index in used:
+                continue
+            observed = candidate["math_repairs"]
+            if observed == counts or any(new < old for new, old in zip(observed, counts, strict=True)):
+                continue
+            a, b, c, d = candidate["bbox"]
+            overlap_x = min(x1, c) - max(x0, a)
+            overlap_y = min(y1, d) - max(y0, b)
+            if overlap_x < .85 * max(x1 - x0, c - a) or overlap_y < .65 * max(y1 - y0, d - b):
+                continue
+            similarity = SequenceMatcher(None, line["text"], candidate["text"], autojunk=False).ratio()
+            if similarity >= .70 and (match is None or similarity > match[0]):
+                match = similarity, index, candidate
+        if match:
+            _, index, candidate = match
+            used.add(index)
+            line = {**line, "text": candidate["text"], "math_repairs": candidate["math_repairs"]}
+        out.append(line)
+    return out
 
 
 @dataclass(frozen=True)
