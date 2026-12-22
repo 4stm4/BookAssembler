@@ -355,7 +355,9 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
         doc = PdfSourceAdapter().parse(stream, uri, {"max_pages": 1, "separate_positioned_runs": True})
     if fmt == "djvu":
         root = doc.root_containers[0]
-        embedded = hidden_blocks(source, index, uri, root.id)
+        image = _ocr_image(str(view), 0, None, 2400, 8)
+        gray = np.frombuffer(image.samples, dtype=np.uint8).reshape(image.height, image.width)
+        embedded = hidden_blocks(source, index, uri, root.id, gray)
         for block in embedded:
             for node in walk(block):
                 if node.visual_layout:

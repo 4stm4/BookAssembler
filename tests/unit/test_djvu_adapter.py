@@ -1,8 +1,11 @@
 from pathlib import Path
 
+import cv2
+import numpy as np
 import pytest
 
 from src.adapters.djvu_adapter import hidden_blocks
+from src.adapters.djvu_ink import DjvuInk
 from src.analyzers.access import block_text
 
 
@@ -61,3 +64,57 @@ width=500 height=800
     blocks = hidden_blocks(Path("scan.djvu"), 0, "urn:test", "root")
     assert [block_text(block) for block in blocks] == ["One line.", "Another line."]
     assert blocks[1].visual_layout.bounding_box.x0 == .144
+
+
+@pytest.mark.parametrize("has_dash", [True, False])
+def test_physical_hyphen_divides_a_wrapped_hidden_word(monkeypatch, has_dash):
+    layer = '''
+width=900 height=600
+(page 100 387 820 451
+ (word 650 430 775 450 "are")
+ (char 776 431 786 451 " ")
+ (word 101 388 812 451 "returning")
+ (char 180 388 191 408 " ")
+ (word 195 388 240 407 "today"))
+'''
+    monkeypatch.setattr("src.adapters.djvu_adapter.djvu_command", lambda *_: layer.strip())
+    scan = np.full((600, 900), 255, np.uint8)
+    for x in (787, 799):
+        cv2.rectangle(scan, (x, 151), (x + 7, 166), 0, -1)
+    if has_dash:
+        cv2.line(scan, (809, 159), (818, 159), 0, 2)
+    for index in range(7):
+        x = 102 + 11 * index
+        cv2.rectangle(scan, (x, 194), (x + 7, 209), 0, -1)
+    first, second = hidden_blocks(Path("scan.djvu"), 0, "urn:test", "root", scan)
+    assert block_text(first) == ("are re-" if has_dash else "are")
+    assert block_text(second) == ("turning today" if has_dash else "returning today")
+    if has_dash:
+        assert first.inlines[0].metadata["source_words"][-1]["bbox"][0] == pytest.approx(786 / 900)
+        assert second.inlines[0].metadata["source_words"][0]["bbox"][0] == pytest.approx(101 / 900)
+
+
+def test_djvu_repairs_crosses_only_with_printed_vertical_and_horizontal_arms():
+    scan = np.full((65, 130), 255, np.uint8)
+    for x in (20, 85):
+        cv2.line(scan, (x - 9, 30), (x + 9, 30), 0, 2)
+    cv2.line(scan, (20, 21), (20, 39), 0, 2)
+    read = DjvuInk(scan, 130, 65)
+    cross, minus = (9, 23, 31, 46), (74, 23, 96, 46)
+    assert read.math_text([("-[—", cross), ("-[—", minus)]) == {cross: "+"}
+
+
+def test_djvu_mixed_fraction_uses_raised_and_lowered_digit_geometry():
+    scan = np.full((80, 245), 255, np.uint8)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    for x in (12, 92):
+        cv2.putText(scan, "4", (x, 47), font, 1.05, 0, 2)
+        cv2.putText(scan, "1", (x + 25, 31), font, .62, 0, 2)
+        cv2.line(scan, (x + 47, 16), (x + 35, 54), 0, 2)
+        cv2.putText(scan, "2", (x + 47, 54), font, .62, 0, 2)
+    cv2.putText(scan, "41/2", (171, 45), font, .75, 0, 2)
+    first, second, plain = (10, 24, 75, 66), (90, 24, 155, 66), (169, 29, 236, 59)
+    read = DjvuInk(scan, 245, 80)
+    assert read.math_text([("41/2", first), ("4*/2", second), ("41/2", plain)]) == {
+        first: "4 1/2", second: "4 1/2",
+    }

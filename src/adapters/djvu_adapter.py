@@ -10,7 +10,10 @@ from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 
+import numpy as np
+
 from src.adapters.base import AdapterCapabilities, BaseSourceAdapter, SourceAdapterParseError
+from src.adapters.djvu_ink import DjvuInk
 from src.artifacts.store import sha256_file
 from src.krm.identity import derive_source_id
 from src.krm.models import (ContainerUnit, KnowledgeDocument, NormalizedRect, ProvenanceInfo,
@@ -112,7 +115,21 @@ def _wrap_box(token: _Token, before: _Token | None, after: _Token | None,
     return token
 
 
-def _flat_rows(tokens: list[_Token], width: int):
+def _split_wrapped_word(token: _Token, adjusted: _Token, before: _Token | None,
+                        after: _Token | None, height: float, ink: DjvuInk | None):
+    if (ink is None or not before or not after or not token.text.strip().isalpha()
+            or not before.text.isspace() or not after.text.isspace()
+            or token == adjusted or before.center - after.center < .9 * height
+            or not before.box[2] < token.box[2] or adjusted.box[3] > before.box[1]):
+        return None
+    upper = (before.box[2], before.box[1], token.box[2], token.box[3])
+    if split := ink.wrap_split(token.text.strip(), upper, adjusted.box):
+        text = token.text.strip()
+        return _Token(text[:split] + "-", upper), _Token(text[split:], adjusted.box)
+    return None
+
+
+def _flat_rows(tokens: list[_Token], width: int, ink: DjvuInk | None):
     # Some OCR layers have no line or paragraph zones at all, but retain
     # word/space geometry and put line breaks in the words' strings.
     heights = [t.height for t in tokens if t.text.strip() and t.height > 0]
@@ -127,12 +144,16 @@ def _flat_rows(tokens: list[_Token], width: int):
             row = []
         if not value:
             continue
-        token = _wrap_box(original, tokens[i - 1] if i else None,
-                          tokens[i + 1] if i + 1 < len(tokens) else None, width, typical)
+        before = tokens[i - 1] if i else None
+        after = tokens[i + 1] if i + 1 < len(tokens) else None
+        token = _wrap_box(original, before, after, width, typical)
+        if row and (parts := _split_wrapped_word(original, token, before, after, typical, ink)):
+            prefix, token = parts
+            row.append(prefix)
         if row and abs(token.center - median(t.center for t in row)) > .8 * typical:
             yield row
             row = []
-        row.append(_Token(value, token.box))
+        row.append(_Token(token.text.strip(), token.box))
         if "\n" in original.text[len(original.text.rstrip()):]:
             yield row
             row = []
@@ -140,7 +161,7 @@ def _flat_rows(tokens: list[_Token], width: int):
         yield row
 
 
-def _rows(node: list, width: int):
+def _rows(node: list, width: int, ink: DjvuInk | None):
     children = [c for c in node[5:] if isinstance(c, list) and len(c) >= 6]
     if node[0] == "line":
         words = [_token(c) for c in children if c[0] == "word" and _text(c).strip()]
@@ -154,10 +175,10 @@ def _rows(node: list, width: int):
         if child[0] in {"word", "char"}:
             flat.append(_token(child))
         else:
-            yield from _flat_rows(flat, width)
+            yield from _flat_rows(flat, width, ink)
             flat = []
-            yield from _rows(child, width)
-    yield from _flat_rows(flat, width)
+            yield from _rows(child, width, ink)
+    yield from _flat_rows(flat, width, ink)
 
 
 def _normalized(token: _Token, width: int, height: int) -> NormalizedRect | None:
@@ -168,7 +189,8 @@ def _normalized(token: _Token, width: int, height: int) -> NormalizedRect | None
     return NormalizedRect(*bounds) if bounds[0] < bounds[2] and bounds[1] < bounds[3] else None
 
 
-def hidden_blocks(path: Path, index: int, uri: str, parent_id: str) -> list[UnknownBlock]:
+def hidden_blocks(path: Path, index: int, uri: str, parent_id: str,
+                  gray: np.ndarray | None = None) -> list[UnknownBlock]:
     raw = djvu_command("djvused", "-u", "-e", f"select {index + 1}; size; print-txt", str(path))
     size, _, layer = raw.partition("\n")
     dimensions = _SIZE.fullmatch(size.strip())
@@ -178,9 +200,13 @@ def hidden_blocks(path: Path, index: int, uri: str, parent_id: str) -> list[Unkn
     width, height = map(int, dimensions.groups())
     if width <= 0 or height <= 0:
         return []
+    ink = DjvuInk(gray, width, height) if gray is not None else None
+    rows = list(_rows(tree, width, ink))
+    corrected = ink.math_text([(token.text.strip(), token.box) for row in rows for token in row]) if ink else {}
     result = []
-    for ordinal, row in enumerate(_rows(tree, width)):
-        words = [(t.text.strip(), b) for t in row if t.text.strip() and (b := _normalized(t, width, height))]
+    for ordinal, row in enumerate(rows):
+        words = [(corrected.get(t.box, t.text.strip()), b)
+                 for t in row if t.text.strip() and (b := _normalized(t, width, height))]
         if not words:
             continue
         box = NormalizedRect(min(b.x0 for _, b in words), min(b.y0 for _, b in words),
