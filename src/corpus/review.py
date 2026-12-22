@@ -1,5 +1,6 @@
 """Schema and shared mutations for corpus review decisions."""
 
+from dataclasses import dataclass
 from statistics import median
 from typing import Annotated, Any, Literal
 
@@ -227,7 +228,17 @@ def recovered_missing_gold(page):
     return resolved, remaining
 
 
-def _region_words(unit: dict, region: list[int]) -> str | None:
+@dataclass(frozen=True)
+class _RegionLine:
+    text: str
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    ends_clause: bool
+
+
+def _positioned_region_lines(unit: dict, region: list[int]) -> list[_RegionLine] | None:
     """Read the physical portion of a word-positioned OCR block in a region."""
     lines = unit.get("line_geometry", [])
     if (not any(line.get("source_words") for line in lines)
@@ -245,15 +256,41 @@ def _region_words(unit: dict, region: list[int]) -> str | None:
             continue
         words = []
         for word in positioned:
-            box = [round(value * 1_000_000) for value in word["bbox"]]
-            if not 2 * region[0] <= box[0] + box[2] < 2 * region[2]:
-                continue
-            # Word boxes already bound the portion being compared.
-            # Independent reference areas may both contain this word.
-            words.append(word["text"])
+            left = round(word["bbox"][0] * 1_000_000)
+            right = round(word["bbox"][2] * 1_000_000)
+            if 2 * region[0] <= left + right < 2 * region[2]:
+                words.append(word)
         if words:
-            out.append(" ".join(words))
-    return "\n".join(out)
+            end = words[-1]["text"].rstrip("»”\"')]")
+            out.append(_RegionLine(
+                " ".join(word["text"] for word in words),
+                min(word["bbox"][0] for word in words) * 1_000_000,
+                median(word["bbox"][1] for word in positioned) * 1_000_000,
+                max(word["bbox"][2] for word in words) * 1_000_000,
+                median(word["bbox"][3] for word in positioned) * 1_000_000,
+                words[-1] is positioned[-1] and end.endswith((".", ";", "?", "!", "…")),
+            ))
+    return out
+
+
+def _neighboring_bottom_line(line: _RegionLine, previous: _RegionLine | None,
+                             region: list[int], other_regions: list) -> bool:
+    height = line.y1 - line.y0
+    if region[3] >= line.y1 - height / 4:
+        return False
+    # A line whose middle lies beyond the cut can start the next region.
+    # Keep it shared when both regions cover its body.
+    if region[3] <= line.y0 + height / 2 and any(
+        box and box[0] <= line.x0 and line.x1 <= box[2] and box[1] <= line.y0 and line.y1 <= box[3]
+        for box in other_regions
+    ):
+        return True
+    # A clipped continuation may belong to the current region. When a
+    # complete line already ends a clause, the clipped start below it is
+    # weaker evidence. Check adjacency even across OCR block boundaries.
+    return bool(previous and previous.ends_clause
+                and region[1] <= previous.y0 < previous.y1 <= line.y0 <= previous.y1 + height
+                and max(line.x0, previous.x0) < min(line.x1, previous.x1))
 
 
 def reprocessed_evidence(page):
@@ -265,6 +302,7 @@ def reprocessed_evidence(page):
         region = anchor["refs"][0].get("bbox")
         other_regions = occupied + [row["refs"][0].get("bbox") for row in anchors if row is not anchor]
         candidates = []
+        previous_line = None
         if region:
             for row in page["units"]:
                 box = row["refs"][0].get("bbox")
@@ -272,9 +310,15 @@ def reprocessed_evidence(page):
                     continue
                 if any(same_reviewer(edit, anchor["gold"]) for edit in row["transforms"]):
                     continue
-                part = _region_words(row, region)
-                if part is not None:
-                    if part:
+                lines = _positioned_region_lines(row, region)
+                if lines is not None:
+                    texts = []
+                    for line in lines:
+                        if not _neighboring_bottom_line(line, previous_line, region, other_regions):
+                            texts.append(line.text)
+                            previous_line = line
+                    if texts:
+                        part = "\n".join(texts)
                         candidates.append((row["unit_id"], part, part))
                     continue
                 if intersection(region, box) * 10 < area(box) * 9:

@@ -122,13 +122,48 @@ def test_overlapping_reference_regions_keep_their_shared_physical_line():
         "reason": None, "transforms": [],
         "line_geometry": [line("First line", .2), line("Shared line", .25), line("Last line", .3)],
     }
-    first = {"unit_id": "first-region", "refs": [{"bbox": [100_000, 190_000, 600_000, 280_000]}],
+    first = {"unit_id": "first-region", "refs": [{"bbox": [100_000, 190_000, 600_000, 272_000]}],
              "gold": {"text": "First line\nShared line", "reviewer": "independent"}}
     second = {"unit_id": "second-region", "refs": [{"bbox": [100_000, 240_000, 600_000, 335_000]}],
               "gold": {"text": "Shared line\nLast line", "reviewer": "independent"}}
     evidence = list(reprocessed_evidence({"units": [unit], "reprocessed_gold": [first, second]}))
     assert [row["text"] for row in evidence] == ["First line\nShared line", "Shared line\nLast line"]
     assert all(row["reprocessed_unit_ids"] == ["paragraph"] for row in evidence)
+
+
+def positioned_unit(unit_id, text, top, bottom, *, left=.12, right=.52):
+    return {"unit_id": unit_id, "refs": [{"bbox": [round(v * 1e6) for v in (left, top, right, bottom)]}],
+            "text": text, "source_text": text, "reason": None, "transforms": [],
+            "line_geometry": [{"source_words": [{"text": text, "bbox": [left, top, right, bottom]}]}]}
+
+
+@pytest.mark.parametrize(("first", "left", "bottom", "keeps_last"), [
+    ("This clause ends;", .12, 261_000, False),
+    ("This sentence ends.", .12, 261_000, False),
+    ("This line continues", .12, 255_000, True),
+    ("This sentence ends.", .60, 261_000, True),
+    ("This sentence ends.", .12, 266_000, True),
+])
+def test_region_trims_only_a_marginal_line_following_a_complete_clause(first, left, bottom, keeps_last):
+    units = [positioned_unit("first-line", first, .21, .229),
+             positioned_unit("last-line", "with other words", .246, .267, left=left, right=left + .25)]
+    anchor = {"unit_id": "region", "refs": [{"bbox": [80_000, 200_000, 950_000, bottom]}],
+              "gold": {"text": "Independent transcription", "reviewer": "independent"}}
+    evidence, = reprocessed_evidence({"units": units, "reprocessed_gold": [anchor]})
+    assert evidence["text"] == (f"{first}\nwith other words" if keeps_last else first)
+    assert evidence["reprocessed_unit_ids"] == (["first-line", "last-line"] if keeps_last else ["first-line"])
+
+
+def test_region_drops_the_clipped_start_of_a_fully_contained_neighbor():
+    units = [positioned_unit("first-line", "Starting with", .21, .229),
+             positioned_unit("neighbor-line", "other words here", .246, .267)]
+    first = {"unit_id": "first-region", "refs": [{"bbox": [80_000, 200_000, 950_000, 255_000]}],
+             "gold": {"text": "Independent first result", "reviewer": "independent"}}
+    neighbor = {"unit_id": "next-region", "refs": [{"bbox": [80_000, 241_000, 950_000, 274_000]}],
+                "gold": {"text": "Independent next result", "reviewer": "independent"}}
+    current, following = reprocessed_evidence({"units": units, "reprocessed_gold": [first, neighbor]})
+    assert current["text"] == "Starting with"
+    assert following["text"] == "other words here"
 
 
 def test_T13_idempotency_is_transactional_after_process_reopen(tmp_path):
