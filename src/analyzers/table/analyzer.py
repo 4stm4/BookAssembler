@@ -867,9 +867,9 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                         continue
 
                     grid = _merge_orphan_rows(grid)
-                    if not has_separators and all(len(row) == 1 for row in grid) and _sentence_column([
-                        _cell_text(row[0]) for row in grid
-                    ]):
+                    if all(len(row) == 1 for row in grid) and _sentence_column(
+                        [_cell_text(row[0]) for row in grid], has_separators=has_separators,
+                    ):
                         continue
                     if ((container.metadata or {}).get("ocr_math_flow") and not has_separators
                             and not _repeated_columns(grid)):

@@ -227,7 +227,7 @@ def recovered_missing_gold(page):
     return resolved, remaining
 
 
-def _region_words(unit: dict, region: list[int], other_regions: list) -> str | None:
+def _region_words(unit: dict, region: list[int]) -> str | None:
     """Read the physical portion of a word-positioned OCR block in a region."""
     lines = unit.get("line_geometry", [])
     if (not any(line.get("source_words") for line in lines)
@@ -248,9 +248,8 @@ def _region_words(unit: dict, region: list[int], other_regions: list) -> str | N
             box = [round(value * 1_000_000) for value in word["bbox"]]
             if not 2 * region[0] <= box[0] + box[2] < 2 * region[2]:
                 continue
-            shared = intersection(region, box)
-            if any(other and intersection(other, box) >= shared for other in other_regions):
-                continue
+            # Word boxes already bound the portion being compared.
+            # Independent reference areas may both contain this word.
             words.append(word["text"])
         if words:
             out.append(" ".join(words))
@@ -273,7 +272,7 @@ def reprocessed_evidence(page):
                     continue
                 if any(same_reviewer(edit, anchor["gold"]) for edit in row["transforms"]):
                     continue
-                part = _region_words(row, region, other_regions)
+                part = _region_words(row, region)
                 if part is not None:
                     if part:
                         candidates.append((row["unit_id"], part, part))

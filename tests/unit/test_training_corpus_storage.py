@@ -112,6 +112,25 @@ def test_reprocessed_region_compares_only_words_inside_its_original_rectangle():
     assert other["text"] == "outside"
 
 
+def test_overlapping_reference_regions_keep_their_shared_physical_line():
+    def line(text, top):
+        return {"source_words": [{"text": text, "bbox": [.12, top, .5, top + .025]}]}
+
+    unit = {
+        "unit_id": "paragraph", "refs": [{"bbox": [120_000, 200_000, 500_000, 325_000]}],
+        "text": "First line Shared line Last line", "source_text": "First line Shared line Last line",
+        "reason": None, "transforms": [],
+        "line_geometry": [line("First line", .2), line("Shared line", .25), line("Last line", .3)],
+    }
+    first = {"unit_id": "first-region", "refs": [{"bbox": [100_000, 190_000, 600_000, 280_000]}],
+             "gold": {"text": "First line\nShared line", "reviewer": "independent"}}
+    second = {"unit_id": "second-region", "refs": [{"bbox": [100_000, 240_000, 600_000, 335_000]}],
+              "gold": {"text": "Shared line\nLast line", "reviewer": "independent"}}
+    evidence = list(reprocessed_evidence({"units": [unit], "reprocessed_gold": [first, second]}))
+    assert [row["text"] for row in evidence] == ["First line\nShared line", "Shared line\nLast line"]
+    assert all(row["reprocessed_unit_ids"] == ["paragraph"] for row in evidence)
+
+
 def test_T13_idempotency_is_transactional_after_process_reopen(tmp_path):
     store = Store(tmp_path)
     config = {"request_id": "unique", "profile_id": "clm_v1"}

@@ -81,6 +81,22 @@ class TestRejectedRunKeepsBlocks:
         assert len(c.children) == 6
         assert all(type(ch).__name__ == "ParagraphBlock" and not ch.is_tombstoned for ch in c.children)
 
+    def test_wrapped_paragraph_above_written_addition_is_not_a_table(self):
+        doc, c = self._doc([
+            "We can add these numbers by",
+            "writing them one below the other",
+            "and keeping digits with the same",
+            "place value in the same column",
+            "as shown:",
+            "3,028 3,0280",
+            "+ 0,61 + 0,6100",
+            "12,1402 12,1402",
+            "---------------",
+            "15,7782 15,7782",
+        ])
+        self._run(doc)
+        assert all(type(ch).__name__ == "ParagraphBlock" and not ch.is_tombstoned for ch in c.children)
+
     def test_index_column_on_a_spread_is_not_a_one_column_table(self):
         doc, c = self._doc([
             "Absolute measurement 101", "Adding two variables 45", "Binary division method 25",

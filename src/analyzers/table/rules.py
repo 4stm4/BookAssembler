@@ -1277,8 +1277,20 @@ def _reads_as_prose(rows: List[List[Tuple[str, Any]]]) -> bool:
     return width > 0 and 2 * sum(prose_line(row) for row in boxed) > len(boxed)
 
 
-def _sentence_column(rows: List[str]) -> bool:
-    """Short sentences printed one below another are a reading passage."""
+def _sentence_column(rows: List[str], *, has_separators: bool = False) -> bool:
+    """Recognize prose in a one-column candidate, including worked examples."""
+    word_counts = [sum(word.isalpha() for word in re.findall(r"\w+", row)) for row in rows]
+    if len(rows) >= 5 and all(
+        count < 3 and any(ch.isdigit() for ch in row)
+        for row, count in zip(rows[-2:], word_counts[-2:])
+    ):
+        # Stacked arithmetic has a rule under its operands. A run of wrapped
+        # prose leading into it still belongs to the reading flow.
+        for start in range(len(rows) - 4):
+            if min(word_counts[start:start + 3]) >= 4 and _carried_on(rows[start:start + 3]):
+                return True
+    if has_separators:
+        return False
     sentences = 2 * sum(
         len(text.split()) >= 3 and text.rstrip().endswith((".", "?", "!", "…")) for text in rows
     ) > len(rows)
