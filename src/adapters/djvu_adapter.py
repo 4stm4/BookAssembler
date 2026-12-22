@@ -202,7 +202,7 @@ def hidden_blocks(path: Path, index: int, uri: str, parent_id: str,
         return []
     ink = DjvuInk(gray, width, height) if gray is not None else None
     rows = list(_rows(tree, width, ink))
-    corrected = ink.math_text([(token.text.strip(), token.box) for row in rows for token in row]) if ink else {}
+    corrected = ink.read_words([(token.text.strip(), token.box) for row in rows for token in row]) if ink else {}
     result = []
     for ordinal, row in enumerate(rows):
         words = [(corrected.get(t.box, t.text.strip()), b)

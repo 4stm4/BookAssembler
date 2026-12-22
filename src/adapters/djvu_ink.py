@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from src.adapters.djvu_letters import historical_endings
+
 Box = tuple[int, int, int, int]
 _FRACTION = re.compile(r"([0-9]+)([*?'‘’°\"]?)/([^/\s])([.,;:)]*)")
 _BROKEN_PLUS = re.compile(r"[-−–—][\[f][-−–—]")
@@ -90,6 +92,45 @@ def _read_digit(shape: np.ndarray, examples: dict[str, list[np.ndarray]]) -> str
     return ""
 
 
+def _ink_outline(shape: np.ndarray) -> np.ndarray:
+    mask = (shape > .40).astype(np.uint8)
+    cv2.fillConvexPoly(mask, cv2.convexHull(cv2.findNonZero(mask)), 1)
+    # The upper outline survives when the counters fill with ink. Near
+    # the baseline, bleed and serifs make the outline less distinctive.
+    rows = mask[1:17]
+    return np.stack((rows.argmax(axis=1), rows[:, ::-1].argmax(axis=1)), axis=1) / mask.shape[1]
+
+
+def _filled_denominators(unread: dict[Box, _Fraction],
+                         full_digits: dict[str, list[np.ndarray]]) -> dict[Box, str]:
+    """Read a filled mark only when two printings support one digit."""
+    if len(unread) < 2 or len(full_digits) < 2:
+        return {}
+    outlines = {digit: [_ink_outline(shape) for shape in samples] for digit, samples in full_digits.items()}
+    comparisons = {}
+    for box, fraction in unread.items():
+        if not fraction.numerator.isdecimal() or fraction.lowered.mean() < .62:
+            continue
+        outline = _ink_outline(fraction.lowered)
+        comparisons[box] = {
+            digit: min(float(np.mean(np.abs(outline - sample))) for sample in samples)
+            for digit, samples in outlines.items()
+        }
+    votes = defaultdict(set)
+    for box, scores in comparisons.items():
+        (first, digit), (second, _) = sorted((cost, digit) for digit, cost in scores.items())[:2]
+        if first > .07 or second - first < .02:
+            continue
+        for peer, other in comparisons.items():
+            if peer == box or unread[peer].numerator != unread[box].numerator:
+                continue
+            if (other[digit] <= .075 and other[digit] <= min(other.values()) + .012
+                    and np.mean(np.abs(unread[box].lowered - unread[peer].lowered)) <= .15):
+                votes[box].add(digit)
+                votes[peer].add(digit)
+    return {box: next(iter(digits)) for box, digits in votes.items() if len(digits) == 1}
+
+
 def _cross(ink: np.ndarray, box: Box) -> bool:
     x0, y0, x1, y1 = box
     height, width = y1 - y0, x1 - x0
@@ -116,6 +157,11 @@ class DjvuInk:
         y0 = max(0, round((self.height - top) * self.y_scale))
         y1 = min(h, round((self.height - bottom) * self.y_scale))
         return self.ink[y0:y1, x0:x1]
+
+    def _padded_crop(self, box: Box) -> np.ndarray:
+        left, bottom, right, top = box
+        pad = round((top - bottom) * .10)
+        return self._crop((left, bottom - pad, right, top + pad))
 
     def wrap_split(self, text: str, upper: Box, lower: Box) -> int | None:
         """Locate a printed hyphen and estimate the break from both ink spans."""
@@ -152,12 +198,11 @@ class DjvuInk:
         """Use print geometry and same-page digit examples for ambiguous math."""
         fractions = {}
         examples = defaultdict(list)
+        integers = []
         repaired = {}
         for text, box in words:
             if _FRACTION.fullmatch(text):
-                x0, y0, x1, y1 = box
-                pad = round((y1 - y0) * .10)
-                if fraction := _fraction(self._crop((x0, y0 - pad, x1, y1 + pad)), text):
+                if fraction := _fraction(self._padded_crop(box), text):
                     fractions[box] = fraction
                     for digit, shape in ((fraction.numerator, fraction.raised), (fraction.denominator, fraction.lowered)):
                         if digit in "0123456789":
@@ -169,14 +214,34 @@ class DjvuInk:
             elif re.fullmatch(r"[0-9]{1,4}[.,]?", text):
                 region = self._crop(box)
                 body = text.rstrip(".,")
+                integers.append((body, box))
                 glyphs = [glyph for glyph in _components(region) if glyph[3] - glyph[1] >= .68 * region.shape[0]]
                 if len(glyphs) == len(body):
                     for digit, glyph in zip(body, glyphs, strict=True):
                         examples[digit].append(_shape(region, glyph))
+        denominators = {
+            box: fraction.denominator if fraction.denominator.isdecimal() else _read_digit(fraction.lowered, examples)
+            for box, fraction in fractions.items()
+        }
+        unread = {box: fraction for box, fraction in fractions.items() if not denominators[box]}
+        if len(unread) >= 2:
+            full_digits = defaultdict(list)
+            for body, box in integers:
+                region = self._padded_crop(box)
+                components = _components(region)
+                height = max((y1 - y0 for _, y0, _, y1 in components), default=0)
+                glyphs = [glyph for glyph in components if glyph[3] - glyph[1] >= .85 * height]
+                if len(glyphs) == len(body):
+                    for digit, glyph in zip(body, glyphs, strict=True):
+                        full_digits[digit].append(_shape(region, glyph))
+            denominators.update(_filled_denominators(unread, full_digits))
         for box, fraction in fractions.items():
             numerator = fraction.numerator if fraction.numerator.isdecimal() else _read_digit(fraction.raised, examples)
-            denominator = fraction.denominator if fraction.denominator.isdecimal() else _read_digit(fraction.lowered, examples)
+            denominator = denominators[box]
             if numerator and denominator:
                 integer = f"{fraction.integer} " if fraction.integer else ""
                 repaired[box] = f"{integer}{numerator}/{denominator}{fraction.suffix}"
         return repaired
+
+    def read_words(self, words: list[tuple[str, Box]]) -> dict[Box, str]:
+        return {**self.math_text(words), **historical_endings(words, self._crop)}
