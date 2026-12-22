@@ -1279,9 +1279,11 @@ def _reads_as_prose(rows: List[List[Tuple[str, Any]]]) -> bool:
 
 def _sentence_column(rows: List[str]) -> bool:
     """Short sentences printed one below another are a reading passage."""
-    return bool(rows) and 2 * sum(
+    sentences = 2 * sum(
         len(text.split()) >= 3 and text.rstrip().endswith((".", "?", "!", "…")) for text in rows
     ) > len(rows)
+    running = 2 * sum(len(text.split()) >= 4 for text in rows) > len(rows) and _carried_on(rows)
+    return sentences or running
 
 
 def _label_rows(block: Any) -> Optional[List[List[Tuple[str, Any, Any]]]]:

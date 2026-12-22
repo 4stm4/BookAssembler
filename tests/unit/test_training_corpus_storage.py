@@ -83,6 +83,35 @@ def test_reprocessed_checkpoint_compares_the_same_gold_against_new_units(tmp_pat
     assert evidence["reprocessed_unit_ids"] == []
 
 
+def test_reprocessed_region_compares_only_words_inside_its_original_rectangle():
+    def word(text, left, top):
+        return {"text": text, "bbox": [left, top, left + .08, top + .04]}
+
+    unit = {
+        "unit_id": "paragraph", "refs": [{"bbox": [100_000, 100_000, 840_000, 380_000]}],
+        "transforms": [], "reason": None,
+        "text": "Header First line outside Second line Footnote",
+        "source_text": "Header First line outside Second line Footnote",
+        "line_geometry": [
+            {"source_words": [word("Header", .1, .1)]},
+            {"source_words": [word("First", .1, .18), word("line", .2, .18), word("outside", .75, .18)]},
+            {"source_words": [word("Second", .1, .24), word("line", .24, .24)]},
+            {"source_words": [word("Footnote", .1, .34)]},
+        ],
+    }
+    anchor = {
+        "unit_id": "saved-region", "refs": [{"bbox": [0, 170_000, 600_000, 285_000]}],
+        "gold": {"text": "First line\nSecond line", "reviewer": "independent"},
+    }
+    neighbor = {**anchor, "unit_id": "other-region", "refs": [{"bbox": [710_000, 160_000, 910_000, 230_000]}]}
+    evidence, other = reprocessed_evidence({"units": [unit], "reprocessed_gold": [anchor, neighbor]})
+    assert evidence == {
+        **anchor, "text": "First line\nSecond line", "source_text": "First line\nSecond line",
+        "reason": None, "reprocessed_unit_ids": ["paragraph"],
+    }
+    assert other["text"] == "outside"
+
+
 def test_T13_idempotency_is_transactional_after_process_reopen(tmp_path):
     store = Store(tmp_path)
     config = {"request_id": "unique", "profile_id": "clm_v1"}

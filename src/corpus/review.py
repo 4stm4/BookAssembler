@@ -1,5 +1,6 @@
 """Schema and shared mutations for corpus review decisions."""
 
+from statistics import median
 from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
@@ -226,6 +227,36 @@ def recovered_missing_gold(page):
     return resolved, remaining
 
 
+def _region_words(unit: dict, region: list[int], other_regions: list) -> str | None:
+    """Read the physical portion of a word-positioned OCR block in a region."""
+    lines = unit.get("line_geometry", [])
+    if (not any(line.get("source_words") for line in lines)
+            or any(t.get("rule") == "correct" and t.get("from") != t.get("to") for t in unit["transforms"])):
+        return None
+    out = []
+    for line in lines:
+        positioned = line.get("source_words", [])
+        if not positioned:
+            continue
+        # Decide once for the whole line. A cut may leave the tails of
+        # the preceding line visible or clip the descenders of this one.
+        upper = median((3 * w["bbox"][1] + w["bbox"][3]) / 4 for w in positioned) * 1_000_000
+        if not region[1] <= upper < region[3]:
+            continue
+        words = []
+        for word in positioned:
+            box = [round(value * 1_000_000) for value in word["bbox"]]
+            if not 2 * region[0] <= box[0] + box[2] < 2 * region[2]:
+                continue
+            shared = intersection(region, box)
+            if any(other and intersection(other, box) >= shared for other in other_regions):
+                continue
+            words.append(word["text"])
+        if words:
+            out.append(" ".join(words))
+    return "\n".join(out)
+
+
 def reprocessed_evidence(page):
     """Compare an unchanged gold reference with replacement units in its original scan area."""
     anchors = page.get("reprocessed_gold", [])
@@ -240,17 +271,22 @@ def reprocessed_evidence(page):
                 box = row["refs"][0].get("bbox")
                 if not box or row["reason"] or not row["text"].strip() or row.get("gold"):
                     continue
+                if any(same_reviewer(edit, anchor["gold"]) for edit in row["transforms"]):
+                    continue
+                part = _region_words(row, region, other_regions)
+                if part is not None:
+                    if part:
+                        candidates.append((row["unit_id"], part, part))
+                    continue
                 if intersection(region, box) * 10 < area(box) * 9:
                     continue
                 if any(other and intersection(other, box) * 2 > area(box) for other in other_regions):
                     continue
-                if any(same_reviewer(edit, anchor["gold"]) for edit in row["transforms"]):
-                    continue
-                candidates.append(row)
+                candidates.append((row["unit_id"], row["text"], row["source_text"]))
         yield {**anchor, "reason": None if candidates else "OCR_MISSING_REGION",
-               "text": "\n".join(row["text"] for row in candidates),
-               "source_text": "\n".join(row["source_text"] for row in candidates),
-               "reprocessed_unit_ids": [row["unit_id"] for row in candidates]}
+               "text": "\n".join(text for _, text, _ in candidates),
+               "source_text": "\n".join(raw for _, _, raw in candidates),
+               "reprocessed_unit_ids": [unit_id for unit_id, _, _ in candidates]}
 
 
 def apply_missing_gold(_, page, run, body: MissingDecision, gold: dict):

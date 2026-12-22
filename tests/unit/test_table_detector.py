@@ -68,6 +68,19 @@ class TestRejectedRunKeepsBlocks:
         assert len(c.children) == 5
         assert all(type(ch).__name__ == "ParagraphBlock" and not ch.is_tombstoned for ch in c.children)
 
+    def test_sentence_wrapping_does_not_make_a_one_column_table(self):
+        doc, c = self._doc([
+            "The price changes when the tailor",
+            "buys a different length of cloth",
+            "of the same kind, as the two",
+            "quantities are proportional.",
+            "The resulting value can be calculated",
+            "from the known price of one unit",
+        ])
+        self._run(doc)
+        assert len(c.children) == 6
+        assert all(type(ch).__name__ == "ParagraphBlock" and not ch.is_tombstoned for ch in c.children)
+
     def test_index_column_on_a_spread_is_not_a_one_column_table(self):
         doc, c = self._doc([
             "Absolute measurement 101", "Adding two variables 45", "Binary division method 25",

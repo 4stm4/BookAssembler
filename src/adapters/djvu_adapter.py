@@ -5,7 +5,9 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
 from tempfile import TemporaryDirectory
 
 from src.adapters.base import AdapterCapabilities, BaseSourceAdapter, SourceAdapterParseError
@@ -39,6 +41,7 @@ def djvu_render_pdf(path: Path, index: int, target: Path) -> None:
 
 _TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[()]|[^\s()]+', re.S)
 _ESCAPE = re.compile(rb'\\([0-7]{1,3}|.)', re.S)
+_SIZE = re.compile(r"width=(\d+)\s+height=(\d+)")
 
 
 def _string(token: str) -> str:
@@ -71,43 +74,126 @@ def _tree(data: str) -> list:
     return stack[0][0] if stack[0] else []
 
 
+@dataclass(frozen=True)
+class _Token:
+    text: str
+    box: tuple[int, int, int, int]
+
+    @property
+    def center(self) -> float:
+        return (self.box[1] + self.box[3]) / 2
+
+    @property
+    def height(self) -> int:
+        return self.box[3] - self.box[1]
+
+
+def _text(node: list) -> str:
+    return "".join(_text(child) if isinstance(child, list) else child for child in node[5:])
+
+
+def _token(node: list) -> _Token:
+    return _Token(_text(node), tuple(map(int, node[1:5])))
+
+
+def _wrap_box(token: _Token, before: _Token | None, after: _Token | None,
+              width: int, height: float) -> _Token:
+    """Use the adjoining space for a word whose OCR box wraps across rows."""
+    left, top, right, bottom = token.box
+    if token.height <= 1.45 * height or right - left < .45 * width:
+        return token
+    if after and after.text.isspace() and 0 < after.box[0] - left < .45 * width:
+        y0, y1 = after.box[1], after.box[3]
+        x0 = max(left, before.box[2]) if before and abs(before.center - after.center) < .7 * height else left
+        if x0 < after.box[0] and y0 < y1:
+            return _Token(token.text, (x0, y0, after.box[0], y1))
+    if before and before.text.isspace() and 0 < right - before.box[2] < .45 * width:
+        return _Token(token.text, (before.box[2], before.box[1], right, before.box[3]))
+    return token
+
+
+def _flat_rows(tokens: list[_Token], width: int):
+    # Some OCR layers have no line or paragraph zones at all, but retain
+    # word/space geometry and put line breaks in the words' strings.
+    heights = [t.height for t in tokens if t.text.strip() and t.height > 0]
+    if not heights:
+        return
+    typical = median(heights)
+    row: list[_Token] = []
+    for i, original in enumerate(tokens):
+        value = original.text.strip()
+        if row and "\n" in original.text[:len(original.text) - len(original.text.lstrip())]:
+            yield row
+            row = []
+        if not value:
+            continue
+        token = _wrap_box(original, tokens[i - 1] if i else None,
+                          tokens[i + 1] if i + 1 < len(tokens) else None, width, typical)
+        if row and abs(token.center - median(t.center for t in row)) > .8 * typical:
+            yield row
+            row = []
+        row.append(_Token(value, token.box))
+        if "\n" in original.text[len(original.text.rstrip()):]:
+            yield row
+            row = []
+    if row:
+        yield row
+
+
+def _rows(node: list, width: int):
+    children = [c for c in node[5:] if isinstance(c, list) and len(c) >= 6]
+    if node[0] == "line":
+        words = [_token(c) for c in children if c[0] == "word" and _text(c).strip()]
+        yield words or [_token(node)]
+        return
+    if not children:
+        yield [_token(node)]
+        return
+    flat = []
+    for child in children:
+        if child[0] in {"word", "char"}:
+            flat.append(_token(child))
+        else:
+            yield from _flat_rows(flat, width)
+            flat = []
+            yield from _rows(child, width)
+    yield from _flat_rows(flat, width)
+
+
+def _normalized(token: _Token, width: int, height: int) -> NormalizedRect | None:
+    x0, y0, x1, y1 = token.box
+    # The page zone describes the extent of recognized text, which can
+    # start well inside the physical raster. DjVu coordinates are absolute.
+    bounds = [min(1.0, max(0.0, p)) for p in (x0 / width, 1 - y1 / height, x1 / width, 1 - y0 / height)]
+    return NormalizedRect(*bounds) if bounds[0] < bounds[2] and bounds[1] < bounds[3] else None
+
+
 def hidden_blocks(path: Path, index: int, uri: str, parent_id: str) -> list[UnknownBlock]:
-    tree = _tree(djvu_command("djvused", "-u", "-e", f"select {index + 1}; print-txt", str(path)))
-    if len(tree) < 6 or tree[0] != "page":
+    raw = djvu_command("djvused", "-u", "-e", f"select {index + 1}; size; print-txt", str(path))
+    size, _, layer = raw.partition("\n")
+    dimensions = _SIZE.fullmatch(size.strip())
+    tree = _tree(layer)
+    if dimensions is None or len(tree) < 6 or tree[0] != "page":
         return []
-    lx, ly, rx, ry = map(int, tree[1:5])
-    if rx <= lx or ry <= ly:
+    width, height = map(int, dimensions.groups())
+    if width <= 0 or height <= 0:
         return []
-
-    def leaves(node: list):
-        for child in node[5:]:
-            if isinstance(child, list):
-                yield from leaves(child)
-            elif child.strip():
-                yield child.strip()
-
-    def lines(node: list):
-        if node[0] in {"line", "word", "char"} or all(isinstance(item, str) for item in node[5:]):
-            text = " ".join(leaves(node))
-            if text:
-                x0, y0, x1, y1 = map(int, node[1:5])
-                raw = ((x0 - lx) / (rx - lx), (ry - y1) / (ry - ly),
-                       (x1 - lx) / (rx - lx), (ry - y0) / (ry - ly))
-                box = [min(1.0, max(0.0, coordinate)) for coordinate in raw]
-                if box[0] < box[2] and box[1] < box[3]:
-                    yield text, NormalizedRect(*box)
-            return
-        for child in node[5:]:
-            if isinstance(child, list) and len(child) >= 6:
-                yield from lines(child)
-
     result = []
-    for ordinal, (text, box) in enumerate(lines(tree)):
+    for ordinal, row in enumerate(_rows(tree, width)):
+        words = [(t.text.strip(), b) for t in row if t.text.strip() and (b := _normalized(t, width, height))]
+        if not words:
+            continue
+        box = NormalizedRect(min(b.x0 for _, b in words), min(b.y0 for _, b in words),
+                             max(b.x1 for _, b in words), max(b.y1 for _, b in words))
+        text = " ".join(t for t, _ in words)
         layout = VisualLayout(box, page_or_screen_index=index)
         result.append(UnknownBlock(
             id=derive_source_id("djvu-text", uri, index, box, text, ordinal),
             parent_container_id=parent_id, visual_layout=layout,
-            inlines=[TextLineInline(visual_layout=layout, spans=[StyledTextSpan(text=text, visual_layout=layout)])],
+            inlines=[TextLineInline(visual_layout=layout, spans=[StyledTextSpan(text=text, visual_layout=layout)],
+                                    metadata={"source_words": [
+                                        {"bbox": [b.x0, b.y0, b.x1, b.y1], "text": word} for word, b in words
+                                    ]})],
             metadata={"extraction_method": "djvu_hidden_text"},
         ))
     return result

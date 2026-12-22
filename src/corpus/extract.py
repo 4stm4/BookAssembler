@@ -334,6 +334,20 @@ def _reading_nodes(doc, graph):
     return sorted(nodes, key=lambda node: ranks.get(node.id, unmapped))
 
 
+def _djvu_line_geometry(node) -> list[dict]:
+    rows = []
+    for inline in node.inlines:
+        layout = inline.visual_layout
+        if not layout or not layout.bounding_box:
+            continue
+        box = layout.bounding_box
+        words = (inline.metadata or {}).get("source_words") or []
+        if words:
+            rows.append({"bbox": [box.x0, box.y0, box.x1, box.y1],
+                         "text": " ".join(word["text"] for word in words), "source_words": words})
+    return sorted(rows, key=lambda row: row["bbox"][1])
+
+
 def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, serialize) -> dict:
     transform = page_view(source, fmt, index, view)
     uri = f"urn:sha256:{sha}#page={index}"
@@ -422,6 +436,8 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
                               for box, source_line in line_geometry],
             "transforms": [{"rule": "nfc_soft_lines" if value != clean else "nfc", "version": 1}],
         }
+        if method == "djvu_hidden_text" and line_geometry:
+            row["line_geometry"] = _djvu_line_geometry(node)
         if isinstance(node, TableBlock):
             row["table"] = [[{"row_span": cell.row_span, "column_span": cell.col_span,
                               "text": " ".join(block_text(part) for part in cell.content)}
