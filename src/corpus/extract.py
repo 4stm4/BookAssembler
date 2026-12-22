@@ -33,7 +33,9 @@ from src.corpus.math_layout import exercise_text, mark_exercise_lines, remove_ed
 from src.corpus.math_ocr import (has_math_layout, hocr_lines, math_repairs, merge_math_lines,
                                 positioned_math_words, reread_equations)
 from src.corpus.ocr_layout import spread_gutter, spread_regions
+from src.corpus.printed_math import restore_printed_math
 from src.corpus.text import nfc, normalize_block
+from src.corpus.vision_ocr import LocalVision, reread_spread
 from src.corpus.word_grid import CorpusWordGrids
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
@@ -106,6 +108,23 @@ def _read_equation(gray):
     except (OSError, subprocess.SubprocessError, ParseError):
         return None
     return result[0] if len(result) == 1 else None
+
+
+def _read_raised_digit(ink):
+    scale = 44 / ink.shape[0]
+    digit = cv2.resize(255 - 255 * ink, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    tile = cv2.copyMakeBorder(digit, 16, 16, 20, 20, cv2.BORDER_CONSTANT, value=255)
+    ok, png = cv2.imencode(".png", tile)
+    if not ok:
+        return ""
+    try:
+        result = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "10",
+                                 "-c", "tessedit_char_whitelist=0123456789"], input=png.tobytes(),
+                                capture_output=True, timeout=4, check=True,
+                                env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.decode("ascii", errors="ignore").strip()
 
 
 def _math_ocr(image, baseline: list[dict], *, segmentation: str = "3", equations: bool = False):
@@ -195,7 +214,7 @@ def _math_spread(path, page, region, lines, cut):
     return recognized, improved
 
 
-def _tesseract(path: str, page: int, region=None) -> tuple[str, dict]:
+def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None = None) -> tuple[str, dict]:
     image = _ocr_image(path, page, region, 2500, 3.4)
     raw = image.samples
     ink = sum(value < 96 for value in raw[::4])
@@ -257,16 +276,24 @@ def _tesseract(path: str, page: int, region=None) -> tuple[str, dict]:
         details["math_repairs"] = {"fractions": sum(n for n, _ in counts), "powers": sum(m for _, m in counts)}
         recognized = merged
         if cut is not None:
+            raster = _ocr_image(path, page, region, 3900, 5.5)
+            gray = np.frombuffer(raster.samples, dtype=np.uint8).reshape(raster.height, raster.width)
             split = []
             for side in ([line for line in recognized if line["bbox"][2] <= cut],
                          [line for line in recognized if line["bbox"][0] >= cut]):
                 remove_edge_strokes(side)
+                split.append(side)
+            details["printed_marks"] = sum(restore_printed_math(gray, side, read_digit=_read_raised_digit)
+                                           for side in split)
+            if vision:
+                details["vision"] = reread_spread(gray, [line for side in split for line in side], vision)
+            for side in split:
                 if sum(bool(re.search(r"[а-яё]{4,}", line["text"], re.I)) for line in side) >= 4:
                     mark_exercise_lines(side)
                     for line in side:
                         line["exercise_layout"] = True
-                split.extend(side)
-            recognized = split + [line for line in recognized if line["bbox"][0] < cut < line["bbox"][2]]
+            recognized = [line for side in split for line in side] + [
+                line for line in recognized if line["bbox"][0] < cut < line["bbox"][2]]
     details["status"] = "recognized" if recognized else "unreadable"
     details["raw_lines"] = recognized
     return "\n".join(json.dumps(line, ensure_ascii=False) for line in recognized), details
@@ -274,6 +301,10 @@ def _tesseract(path: str, page: int, region=None) -> tuple[str, dict]:
 
 class CorpusOCR(OCRAnalyzer):
     """Use the existing OCR-to-KRM writer with a local OCR provider."""
+
+    def __init__(self, vision: LocalVision | None = None):
+        super().__init__()
+        self.vision = vision
 
     def run(self, doc, rg, kg, context=None):
         path = resolve_source_path(doc)
@@ -286,7 +317,8 @@ class CorpusOCR(OCRAnalyzer):
                     continue
                 index = page_of(node)
                 region = getattr(node.visual_layout, "bounding_box", None)
-                reply, details = _tesseract(path, index, region)
+                reply, details = (_tesseract(path, index, region, vision=self.vision) if self.vision else
+                                  _tesseract(path, index, region))
                 attempts.append(details)
                 if details["status"] == "blank":
                     node.is_tombstoned = True
@@ -480,7 +512,8 @@ def _positioned_line_geometry(node) -> list[dict]:
     return sorted(rows, key=lambda row: row["bbox"][1])
 
 
-def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, serialize) -> dict:
+def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, serialize,
+                 *, vision: LocalVision | None = None) -> dict:
     transform = page_view(source, fmt, index, view)
     uri = f"urn:sha256:{sha}#page={index}"
     with view.open("rb") as stream:
@@ -502,7 +535,7 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
             if not value or "\ufffd" in value:
                 node.metadata = {**(node.metadata or {}), "needs_ocr": True}
     before = {node.id: _node_text(node)[1] for node in walk(doc)}
-    analyzers = [CorpusOCR() if isinstance(analyzer, OCRAnalyzer) else analyzer
+    analyzers = [CorpusOCR(vision) if isinstance(analyzer, OCRAnalyzer) else analyzer
                  for analyzer in create_default_pipeline() if analyzer.manifest.name not in LOCAL_ANALYZERS_EXCLUDED]
     if fmt == "pdf":
         analyzers.insert(-1, CorpusRuledTables())
@@ -556,7 +589,8 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
         if role in {"container", "structure"} and not box:
             continue
         clean = normalize_block(value, soft_lines=role not in {"table", "formula", "code", "exercise", "problem"})
-        positioned = _positioned_line_geometry(node) if line_geometry else []
+        positioned = (_positioned_line_geometry(node) if line_geometry else
+                      (node.metadata or {}).get("positioned_ocr_lines", []))
         has_words = any(line["source_words"] for line in positioned)
         exercise_layout = any(line.get("exercise_layout") for line in positioned)
         if exercise_layout:

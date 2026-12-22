@@ -1,6 +1,6 @@
 """formula: The analyzer itself: orchestration and KRM writes."""
 
-from src.analyzers.access import block_text
+from src.analyzers.access import block_text, positioned_text
 from typing import Any, Dict, List, Optional, Tuple
 from src.analyzers.base import (
     AnalyzerManifest,
@@ -93,6 +93,17 @@ class FormulaDetectorAnalyzer(BaseAnalyzer):
             )
             formula.id = child.id  # RFC 0001 §2.3
             formula.metadata = dict(child.metadata or {})
+            positioned = []
+            for line in child.inlines:
+                layout = line.visual_layout
+                words = (line.metadata or {}).get("source_words")
+                if not (words and layout and (box := layout.bounding_box)):
+                    continue
+                positioned.append({"bbox": [box.x0, box.y0, box.x1, box.y1],
+                                   "text": positioned_text(words), "source_words": words,
+                                   "exercise_layout": bool((line.metadata or {}).get("exercise_layout"))})
+            if positioned:
+                formula.metadata["positioned_ocr_lines"] = positioned
             formula.metadata["needs_vision_ocr"] = True
             signal = "font" if math_font else ("font_role" if font_role_math else "density")
             formula.metadata["detector_signal"] = signal

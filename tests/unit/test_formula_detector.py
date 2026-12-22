@@ -111,3 +111,19 @@ def test_identity_preserved() -> None:
     node = doc.root_containers[0].children[0]
     assert isinstance(node, FormulaBlock)
     assert node.id == original_id  # RFC 0001 §2.3
+
+
+def test_display_formula_preserves_independently_positioned_ocr_text() -> None:
+    formula = _para("б) x² + 2x = 8")
+    line = formula.inlines[0]
+    line.visual_layout = VisualLayout(bounding_box=NormalizedRect(.1, .3, .7, .4))
+    words = [{"text": "б)", "bbox": [.1, .3, .13, .4]},
+             {"text": "x² + 2x = 8", "bbox": [.16, .3, .7, .4]}]
+    line.metadata = {"exercise_layout": True, "source_words": words}
+    doc = _doc([formula])
+    FormulaDetectorAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())
+    result, = doc.root_containers[0].children
+    assert isinstance(result, FormulaBlock)
+    assert result.metadata["positioned_ocr_lines"] == [{
+        "bbox": [.1, .3, .7, .4], "text": "б) x² + 2x = 8", "source_words": words, "exercise_layout": True,
+    }]

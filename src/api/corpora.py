@@ -27,6 +27,7 @@ from src.corpus.review import (GoldRequest, MissingRequest, PageReviewRequest, R
                                validate_review, worksheet_changes)
 from src.corpus.storage import Conflict, Store
 from src.corpus.text import cer, compose_pages, nfc, quality, words
+from src.corpus.vision_ocr import local_vision
 
 PROFILE = Literal["clm_v1", "mlm_v1", "span_v1", "ru_norm_v1", "correction_v1", "qa_v1"]
 SPLIT = Literal["train", "valid", "test"]
@@ -226,6 +227,7 @@ def corpus_router(bridge, serialize):
     worker_lock = asyncio.Lock()
     publication_lock = asyncio.Lock()
     build_revision = os.environ.get("KAE_CORPUS_BUILD_REVISION", "unversioned-working-tree")
+    vision = local_vision()
 
     async def enqueue(record: dict) -> None:
         await bridge.submit_kae_job("corpus_" + record["kind"], {
@@ -322,11 +324,17 @@ def corpus_router(bridge, serialize):
                         return {"run_id": key}
                     if (sha, index) in completed:
                         continue
-                    cache_key = digest([sha, index, "extract.v2", build_revision, fitz.VersionBind, "tess-rus-eng"])
+                    identity = [sha, index, "extract.v2", build_revision, fitz.VersionBind, "tess-rus-eng"]
+                    if vision:
+                        identity.append(vision.cache_identity)
+                    cache_key = digest(identity)
                     extracted = store.cached_page(cache_key)
                     if extracted is None:
                         def process():
                             with tempfile.TemporaryDirectory(prefix="kae-page-") as work:
+                                if vision:
+                                    return extract_page(source, fmt, sha, index, Path(work) / "page.pdf", serialize,
+                                                        vision=vision)
                                 return extract_page(source, fmt, sha, index, Path(work) / "page.pdf", serialize)
 
                         try:
@@ -334,7 +342,9 @@ def corpus_router(bridge, serialize):
                         except Exception as exc:
                             extracted = {"page_index": index, "status": "failed", "units": [], "ocr": [],
                                          "failures": [["page", f"{type(exc).__name__}: {exc}"]]}
-                    if not store.checkpoint(key, attempt, sha, index, extracted, cache_key):
+                    cacheable = not any(batch["status"] == "unavailable" for entry in extracted["ocr"]
+                                        for batch in entry.get("vision", {}).get("attempts", []))
+                    if not store.checkpoint(key, attempt, sha, index, extracted, cache_key if cacheable else None):
                         return {"run_id": key}
                     completed.add((sha, index))
                     total = sum(len(entry["pages"]) if entry["pages"] is not None else

@@ -20,6 +20,7 @@ _PROSE = re.compile(r"([а-яё]{4,}|(?<!\w)(?:при|что|или|на|до|д
                     r"|(?<=[км]м )с\b)", re.I)
 _FORMULA_LINE = re.compile(r"^(?:[а-я]\)\s*)?[\dA-Za-zахусреокмвАХУСРЕОКМВНТ(−—-]+[^.!?]*[=+−—≈·]")
 _LONG_PROSE = re.compile(r"[а-яё]{4,}", re.I)
+_POINT_LABEL = re.compile(r"(\b(?i:точк[аиуе])\s+)([A-ZАВЕКМНОРСТХ])\b(?:\s+и\s+([A-ZАВЕКМНОРСТХ])\b)?")
 
 
 def _format_equation(value: str) -> str:
@@ -27,6 +28,8 @@ def _format_equation(value: str) -> str:
     value = re.sub(r"[—–-]", "−", value)
     value = re.sub(r"\s*([=+≈·×÷−])\s*", r" \1 ", value)
     value = re.sub(r"(^|[=(+−≈×÷])\s*−\s+(?=[(\w])", lambda m: m[1] + (" " if m[1] and m[1] != "(" else "") + "−", value)
+    value = re.sub(r"(?<=[a-z0-9⁰¹²³⁴⁵⁶⁷⁸⁹)])\s+(?=\([a-z0-9−])", "", value, flags=re.I)
+    value = re.sub(r"(?<=\))\s+(?=[a-z0-9])", "", value, flags=re.I)
     return value.strip()
 
 
@@ -134,4 +137,8 @@ def exercise_text(texts: list[str]) -> str:
                     or (re.search(r"=\s*[-−]?\d+\.$", previous) and line[:1].isupper())
                     or (previous.endswith((".", ";")) and _OPTION.match(previous)))
             output += ("\n" if hard else " ") + line
-    return output
+    output = re.sub(r"(\b(?i:точк[аиуе]) +[АВЕКМНОРСТХ])в(?= +\d)", r"\1 в", output)
+    output = _POINT_LABEL.sub(lambda m: m[1] + m[2].translate(_LATIN) +
+                              (" и " + m[3].translate(_LATIN) if m[3] else ""), output)
+    return re.sub(r"(?<=\d) +(cm|km|mm)([²³])\b",
+                  lambda m: " " + {"cm": "см", "km": "км", "mm": "мм"}[m[1]] + m[2], output)

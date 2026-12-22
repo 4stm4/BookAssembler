@@ -40,3 +40,13 @@ def test_repeated_margin_stroke_is_removed_without_touching_ordinary_symbols():
     rows = [{**solitary, "source_words": [solitary]}]
     remove_edge_strokes(rows)
     assert rows[0]["text"] == "|"
+
+
+def test_math_copy_distinguishes_parenthetical_prose_from_another_factor():
+    assert exercise_text(["Найдите функцию y=x² (см. график).", "а) 3a (x+2) = 0;"]) == (
+        "Найдите функцию y = x² (см. график).\nа) 3a(x + 2) = 0;"
+    )
+    assert exercise_text(["Точки A и В на графике. Точка А в плоскости."]) == "Точки A и B на графике. Точка A в плоскости."
+    assert exercise_text(["Ордината точки", "Вв 12 раз больше. Площадь 50 cm²."]) == (
+        "Ордината точки B в 12 раз больше. Площадь 50 см²."
+    )
