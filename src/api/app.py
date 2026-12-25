@@ -46,6 +46,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from src.adapters import create_default_registry
+from src.api.auth import APIAuthMiddleware
 from src.api.stores import BoundedLRU, DocStore
 from src.jobs.resource_guard import ResourceGuard
 from src.ai_layer.chunker import SemanticChunker
@@ -264,6 +265,9 @@ def create_app() -> FastAPI:
         description="REST API for document ingestion, jobs tracking, HITL verification, graph visualizer, and SEP endpoints",
         lifespan=lifespan,
     )
+
+    if auth_password := os.environ.get("KAE_AUTH_PASSWORD"):
+        app.add_middleware(APIAuthMiddleware, user=os.environ.get("KAE_AUTH_USER") or "admin", password=auth_password)
 
     job_manager = JobManager()
     hitl_manager = HITLManager()

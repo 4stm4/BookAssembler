@@ -1,0 +1,63 @@
+import base64
+import hashlib
+import hmac
+from secrets import token_hex
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from src.api.app import create_app
+
+
+@pytest.fixture(autouse=True)
+def isolated_api(monkeypatch, tmp_path):
+    monkeypatch.setenv("KAE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("KAE_SSD_PATH", str(tmp_path / "ssd"))
+    monkeypatch.setenv("KAE_PYJOBKIT_BACKEND", "memory")
+
+
+def test_api_accepts_basic_and_the_gateway_session_cookie(monkeypatch):
+    user = "проверка"
+    password = f"{token_hex(12)}:тест"
+    monkeypatch.setenv("KAE_AUTH_USER", user)
+    monkeypatch.setenv("KAE_AUTH_PASSWORD", password)
+    payload = base64.b64encode(f"{user}:{password}".encode()).decode()
+    session = hmac.new(password.encode(), f"kae-session:{user}".encode(), hashlib.sha256).hexdigest()
+
+    with TestClient(create_app()) as client:
+        response = client.get("/api/v1/documents")
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"].startswith("Basic ")
+        assert client.get("/api/v1/documents", headers={"Authorization": "Basic *"}).status_code == 401
+        assert client.get("/api/v1/documents", headers={"Authorization": f"Basic {payload}"}).status_code == 200
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect("/api/v1/ws/jobs/fixture"):
+                pytest.fail("Unauthenticated connection was accepted")
+        assert closed.value.code == 1008
+
+        client.cookies.set("kae_session", token_hex(32))
+        assert client.get("/api/v1/documents").status_code == 401
+        client.cookies.set("kae_session", session)
+        assert client.get("/api/v1/documents").status_code == 200
+        with client.websocket_connect("/api/v1/ws/jobs/fixture"):
+            pass
+
+
+def test_rest_auth_preserves_dev_mode_and_mcp_scope(monkeypatch):
+    monkeypatch.delenv("KAE_AUTH_PASSWORD", raising=False)
+    with TestClient(create_app()) as client:
+        assert client.get("/api/v1/documents").status_code == 200
+
+    token = token_hex(24)
+    monkeypatch.setenv("KAE_AUTH_PASSWORD", token_hex(24))
+    monkeypatch.setenv("KAE_LEARNING_MCP_TOKEN", token)
+    with TestClient(create_app(), base_url="http://localhost") as client:
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"}
+        response = client.post("/mcp/learning", headers=headers, json={
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                       "clientInfo": {"name": "fixture", "version": "1"}},
+        })
+        assert response.status_code == 200
+        assert client.get("/api/v1/documents", headers=headers).status_code == 401
