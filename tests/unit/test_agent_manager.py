@@ -11,9 +11,22 @@ from fastapi.testclient import TestClient
 from src.agents.manager import RunnerStatus
 from src.agents.manager.app import create_app
 from src.agents.manager.config import ManagerConfig
+from src.agents.manager import router
 
 
 _PNG = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20).decode()
+
+
+def test_model_probe_logs_failure_without_request_details(monkeypatch, caplog):
+    def failed(*_args, **_kwargs):
+        raise OSError("fixture-private-request-detail")
+
+    monkeypatch.setattr(router.urllib.request, "urlopen", failed)
+    with caplog.at_level("DEBUG", logger=router.__name__):
+        assert router._probe_models("http://fixture-provider") == []
+    assert "Model discovery failed (OSError)" in caplog.text
+    assert "fixture-provider" not in caplog.text
+    assert "fixture-private-request-detail" not in caplog.text
 
 
 class FakeClient:

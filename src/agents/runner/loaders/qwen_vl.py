@@ -153,8 +153,8 @@ class QwenVLLoader:
                 import torch
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("CUDA cache cleanup failed (%s)", type(exc).__name__)
 
         await asyncio.to_thread(_unload_sync)
         self.loaded = False

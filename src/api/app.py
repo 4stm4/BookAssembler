@@ -1237,8 +1237,8 @@ def create_app() -> FastAPI:
                 lang = data.get("target_lang", "")
                 if lang:
                     return lang
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Document language hint could not be read (%s)", type(exc).__name__)
         return "Russian"
 
     # Imports a restart cut short: what is saved of them is the adapter's
@@ -1811,8 +1811,8 @@ def create_app() -> FastAPI:
         finally:
             try:
                 file_stream.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Imported file could not be closed (%s)", type(exc).__name__)
 
     @app.post(
         "/api/v1/sep/providers/{provider_id}/import",
@@ -3201,8 +3201,8 @@ def create_app() -> FastAPI:
                     bt = str(item.get("type", "")).lower().strip()
                     if 0 <= idx < len(blocks) and bt in VALID_TYPES:
                         types[idx] = bt
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Agent block-type reply could not be parsed (%s)", type(exc).__name__)
 
         rebuilt = None
         # Rebuild the page structure per the agent's role decision (RFC 0001 §2.4:
@@ -3679,8 +3679,8 @@ def create_app() -> FastAPI:
                     break
         except WebSocketDisconnect:
             pass
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Job progress socket send failed (%s)", type(exc).__name__)
         finally:
             pyjobkit_bridge.unsubscribe_job_events(job_id, queue)
 

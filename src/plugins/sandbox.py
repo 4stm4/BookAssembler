@@ -236,8 +236,8 @@ def _sandbox_main(
                 },
                 MAX_PLUGIN_RESULT_BYTES,
             ))
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("Plugin sandbox could not send its failure report (%s)", type(exc).__name__)
     finally:
         sender.close()
 

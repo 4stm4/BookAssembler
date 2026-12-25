@@ -213,8 +213,8 @@ class OCRAnalyzer(BaseAnalyzer):
                 sizes = getattr(self, "_page_image_sizes", None)
                 if isinstance(sizes, dict):
                     sizes[page_index] = _im.size
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("OCR page image dimensions could not be read (%s)", type(exc).__name__)
         # Task "ocr", not "vision": both run the same model, but only
         # this one is class `blocking` — without it the page has no
         # text at all (RFC 0022 §4.4, §4.5).

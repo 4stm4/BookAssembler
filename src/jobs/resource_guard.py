@@ -24,8 +24,8 @@ def _ram_percent() -> Optional[float]:
         import psutil  # type: ignore[import-untyped]
 
         return float(psutil.virtual_memory().percent)
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("RAM query through psutil failed (%s)", type(exc).__name__)
     try:
         meminfo = {}
         with open("/proc/meminfo") as fh:
@@ -39,8 +39,8 @@ def _ram_percent() -> Optional[float]:
         )
         if total > 0:
             return (1.0 - available / total) * 100.0
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("RAM query through procfs failed (%s)", type(exc).__name__)
     return None
 
 

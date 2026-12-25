@@ -29,7 +29,8 @@ def _probe_models(host: str) -> List[str]:
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read())
             return [m["name"] for m in data.get("models", [])]
-    except Exception:
+    except Exception as exc:
+        log.debug("Model discovery failed (%s)", type(exc).__name__)
         return []
 
 
@@ -66,8 +67,8 @@ def _token_for_host(host: str) -> Optional[str]:
                         token = _token_for_agent(a)
                         if token:
                             return token
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("Agent credentials could not be loaded (%s)", type(exc).__name__)
     return None
 
 
@@ -196,8 +197,8 @@ class AgentRouter:
                                     return True
                         except Exception as e:
                             log.debug("Vision agent %s unreachable: %s", host, e)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("Configured vision agents could not be read (%s)", type(exc).__name__)
 
         # 2. Fallback: check ollama hosts for vision models
         for host in self._hosts:

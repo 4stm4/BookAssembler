@@ -12,6 +12,7 @@ Guarantees:
 
 from dataclasses import dataclass, field
 import json
+import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -33,6 +34,8 @@ from src.krm.models import (
     TextLineInline,
     WarningSpec,
 )
+
+log = logging.getLogger(__name__)
 
 
 class RegressionError(KAEError):
@@ -209,13 +212,13 @@ class BenchmarkRunner:
                                 expected_text = str(data.get("text") or data.get("text_content") or "")
                             elif isinstance(data, str):
                                 expected_text = data
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log.debug("Expected benchmark fixture could not be read (%s)", type(exc).__name__)
                 else:
                     try:
                         expected_text = candidate.read_text(encoding="utf-8").strip()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log.debug("Expected benchmark fixture could not be read (%s)", type(exc).__name__)
                 break
 
         # 2. Load Expected Table
@@ -232,8 +235,8 @@ class BenchmarkRunner:
                         data = json.load(f)
                         if isinstance(data, dict):
                             expected_table = data
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("Expected benchmark fixture could not be read (%s)", type(exc).__name__)
                 break
 
         # 3. Load Expected Graph Edges
@@ -252,8 +255,8 @@ class BenchmarkRunner:
                             expected_edges = data["edges"]
                         elif isinstance(data, list):
                             expected_edges = data
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("Expected benchmark fixture could not be read (%s)", type(exc).__name__)
                 break
 
         # 4. Extract Actual Text, Tables, and Edges

@@ -986,7 +986,8 @@ def _crop_source_figure_png(node: Any, *, min_size_pt: float = 10.0) -> Optional
             return fname
         finally:
             doc.close()
-    except Exception:
+    except Exception as exc:
+        log.debug("Source figure crop failed (%s)", type(exc).__name__)
         return None
 
 
@@ -1315,8 +1316,8 @@ def _render_figure_ink_png(node: Any) -> Optional[str]:
             y0 = max(0, sy0 - lbl_pad_y)
             x1 = min(cols, sx1 + lbl_pad_x)
             y1 = min(rows, sy1 + lbl_pad_y)
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("Optional ink crop could not be calculated (%s)", type(exc).__name__)
     pad = 8
     y0, y1 = max(0, y0 - pad), min(rows, y1 + pad)
     x0, x1 = max(0, x0 - pad), min(cols, x1 + pad)

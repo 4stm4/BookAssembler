@@ -194,8 +194,8 @@ def _close_worker_doc() -> None:
     if _WORKER_DOC is not None:
         try:
             _WORKER_DOC.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("Printed-text worker could not close its document (%s)", type(exc).__name__)
         _WORKER_DOC = None
 
 

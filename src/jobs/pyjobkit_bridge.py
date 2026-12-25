@@ -257,8 +257,8 @@ class PyJobKitBridge:
         if self._sql_engine is not None:
             try:
                 await self._sql_engine.dispose()
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("Job database engine could not be closed (%s)", type(exc).__name__)
 
     def register_handler(self, job_type: str, handler: JobHandlerCallable) -> None:
         """Register a custom async handler and its PyJobKit Executor for job_type."""
