@@ -51,6 +51,7 @@ from src.krm.models import (
     VisualLayout,
 )
 from src.krm.traversal import walk
+from src.tex_utils import font_file as _font_file
 
 log = logging.getLogger(__name__)
 
@@ -2347,15 +2348,6 @@ _FACE_INK_LEVEL = 160  # 0-255 grey below which a pixel is ink, as the analyzer 
 # The TeX Gyre files those families are set from.
 _FACE_FILE = {"serif": "texgyretermes", "sans": "texgyreheros", "mono": "texgyrecursor",
               "schoolbook": "texgyreschola"}
-
-
-@functools.lru_cache(maxsize=None)
-def _font_file(name: str) -> Optional[str]:
-    try:
-        path = subprocess.run(["kpsewhich", name], capture_output=True, text=True, timeout=10).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return path or None
 
 
 @functools.lru_cache(maxsize=4096)

@@ -19,17 +19,16 @@ in that face.
 
 import atexit
 import concurrent.futures
-import functools
 import logging
 import math
 import multiprocessing
 import os
 import re
 import statistics
-import subprocess
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.adapters.pdf_adapter import _measure_stroke_pt
+from src.tex_utils import font_file as _font_file
 
 
 # Faces a line's text is set in to be compared with its print - base-14
@@ -244,16 +243,6 @@ def ink_mask(np, pix):
     if not len(rows) or not len(cols):
         return None
     return ink[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1]
-
-
-@functools.lru_cache(maxsize=None)
-def _font_file(name: str) -> Optional[str]:
-    """A TeX Gyre file's path, where TeX is installed (kpsewhich)."""
-    try:
-        path = subprocess.run(["kpsewhich", name], capture_output=True, text=True, timeout=10).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return path or None
 
 
 def likeness(np, pymupdf, print_mask, text: str, fontname: str) -> float:
