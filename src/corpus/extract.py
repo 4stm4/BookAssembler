@@ -33,7 +33,7 @@ from src.corpus.math_layout import exercise_text, mark_exercise_lines, remove_ed
 from src.corpus.math_ocr import (has_math_layout, hocr_lines, math_repairs, merge_math_lines,
                                 positioned_math_words, reread_equations)
 from src.corpus.ocr_layout import spread_gutter, spread_regions
-from src.corpus.printed_math import restore_printed_math, restore_scan_symbols
+from src.corpus.printed_math import restore_printed_math, restore_scan_indices, restore_scan_symbols
 from src.corpus.ruled_scan import is_scan_table_caption, recover_captioned_tables
 from src.corpus.text import nfc, normalize_block
 from src.corpus.vision_ocr import LocalVision, reread_spread
@@ -51,7 +51,7 @@ LOCAL_ANALYZERS_EXCLUDED = {
     "ProperNounExtractorAnalyzer", "CitationLinkerAnalyzer",
 }
 FIGURE_DEPENDENCY = re.compile(r"\b(?:по (?:рисунк|чертеж)|на (?:рисунк|чертеж)|см\.\s*рис\.|см\.\s*чертеж)", re.I)
-_INLINE_ASSIGNMENT = re.compile(r"(?<!\w)[a-zа-яα-ω]\d{0,2}[*′']?\s*[=≈≥≤<>]\s*[+−-]?\s*\d", re.I)
+_INLINE_ASSIGNMENT = re.compile(r"(?<!\w)[a-zа-яα-ω][0-9₀-₉]{0,2}[*′']?\s*[=≈≥≤<>]\s*[+−-]?\s*\d", re.I)
 _STANDARD_HEADER = re.compile(r"^(?:государственный|межгосударственный|национальный) стандарт\b", re.I)
 
 
@@ -311,14 +311,20 @@ def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None 
             recognized = [line for side in split for line in side] + [
                 line for line in recognized if line["bbox"][0] < cut < line["bbox"][2]]
     gray = np.frombuffer(image.samples, dtype=np.uint8).reshape(image.height, image.width)
+    detail = None
 
     def render_symbol_detail():
-        size = max(2400, round(1.25 * max(image.width, image.height)))
-        raster = _ocr_image(path, page, region, size, 8)
-        return np.frombuffer(raster.samples, dtype=np.uint8).reshape(raster.height, raster.width)
+        nonlocal detail
+        if detail is None:
+            size = max(3400, round(1.25 * max(image.width, image.height)))
+            raster = _ocr_image(path, page, region, size, 8)
+            detail = np.frombuffer(raster.samples, dtype=np.uint8).reshape(raster.height, raster.width)
+        return detail
 
     if repaired := restore_scan_symbols(gray, recognized, render_detail=render_symbol_detail):
         details["verified_symbols"] = repaired
+    if repaired := restore_scan_indices(gray, recognized, render_detail=render_symbol_detail):
+        details["verified_indices"] = repaired
     details["status"] = "recognized" if recognized else "unreadable"
     details["raw_lines"] = recognized
     return "\n".join(json.dumps(line, ensure_ascii=False) for line in recognized), details
@@ -550,7 +556,7 @@ def _table_cell(cell):
     metadata = cell.metadata or {}
     return {"row_span": cell.row_span, "column_span": cell.col_span,
             "text": " ".join(block_text(part) for part in cell.content), "bbox": _source_bbox(cell),
-            **{key: metadata[key] for key in ("grid_row", "grid_col", "ocr_reread") if key in metadata}}
+            **{key: metadata[key] for key in ("grid_row", "grid_col", "ocr_reread", "ocr_lines") if key in metadata}}
 
 
 def _reading_nodes(doc, graph):

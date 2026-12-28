@@ -79,3 +79,30 @@ def test_isolated_formula_requires_confident_reread(monkeypatch):
     assert ruled_scan._read_cell("ash", box, gray) == ("ash", None)
     monkeypatch.setattr(ruled_scan, "_read_crop", lambda *args, **kwargs: ("a=h", 89))
     assert ruled_scan._read_cell("ash", box, gray) == ("a=h", "isolated_equation")
+
+
+def test_isolated_group_labels_split_a_prose_table_and_keep_nested_lines():
+    def word(text, x, y):
+        return {"text": text, "bbox": [x / 500, (y - 5) / 1000, (x + 20) / 500, (y + 5) / 1000]}, x, y
+
+    header = [word("Группа", 34, 130), word("Материал", 125, 130)]
+    rows = [word("II", 35, 228), word("Холодная", 103, 228), word("сталь", 174, 229),
+            word("III", 37, 380), word("Горячая", 106, 381), word("сталь", 169, 380),
+            word("листовая", 105, 415), word("сталь", 163, 416)]
+    rules, markers = ruled_scan._labelled_rules(header + rows, [20, 70, 285, 490], [110, 200, 530], 1000)
+    assert rules == {200, 373}
+    assert markers == {id(rows[0][0]), id(rows[3][0])}
+    assert ruled_scan._positioned_cell_text([rows[i] for i in (7, 5, 4, 6)], 1000) == [
+        "Горячая сталь", "листовая сталь",
+    ]
+    assert ruled_scan._labelled_rules(header + rows[1:], [20, 70, 285, 490], [110, 200, 530], 1000) == (set(), set())
+
+
+def test_roman_reread_requires_separate_aligned_ink_stems():
+    gray = np.full((18, 28), 255, np.uint8)
+    gray[4:14, 3:6] = gray[5:15, 11:14] = 0
+    assert ruled_scan._roman_strokes(gray) == "II"
+    gray[5:14, 19:22] = 0
+    assert ruled_scan._roman_strokes(gray) == "III"
+    gray[8, 5:20] = 0
+    assert ruled_scan._roman_strokes(gray) is None

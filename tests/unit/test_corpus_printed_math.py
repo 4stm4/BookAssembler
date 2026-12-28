@@ -99,3 +99,39 @@ def test_small_decimal_is_retried_at_higher_resolution(monkeypatch):
     assert printed_math.restore_scan_symbols(standard, lines, render_detail=render) == 2
     assert [line["text"] for line in lines] == ["0,4", "0,4"]
     assert calls == [True]
+
+
+def test_indexed_assignment_preserves_ocr_and_requires_a_lower_digit_and_matching_star(monkeypatch):
+    from src.corpus import printed_math
+
+    gray = np.zeros((90, 200), np.uint8)
+    base, star = (10, 24, 23, 44), (28, 11, 37, 20)
+    lowered, baseline = (28, 31, 36, 49), (28, 26, 36, 44)
+    equals = [(45, 30, 66, 32), (45, 36, 66, 38)]
+    rhs = (71, 24, 88, 44)
+    glyphs = {
+        10: [base, star, *equals, rhs],
+        20: [base, star, lowered, *equals, rhs],
+        30: [base, star, baseline, *equals, rhs],
+        40: [base, star, lowered, (39, 40, 43, 53), *equals, rhs],
+        50: [base, star, lowered],
+    }
+    gray[13:18, 28:37] = 1
+    gray[11:20, 31:34] = 1
+    monkeypatch.setattr(printed_math, "_ink_at", lambda _, bbox, **kwargs: (gray, glyphs[bbox[0]]))
+    lines = [{"text": text, "source_words": [{"text": text, "bbox": [x, 20, x + 30, 40]}]}
+             for x, text in ((10, "p*=0,5"), (20, "x4=7"), (30, "z2=8"), (40, "t3=9"))]
+
+    lines.append({"text": "=3+ x} ;", "source_words": [
+        {"text": "=3+", "bbox": [45, 20, 49, 40]},
+        {"text": "x}", "bbox": [50, 20, 80, 40]},
+        {"text": ";", "bbox": [81, 20, 86, 40]},
+    ]})
+
+    assert printed_math.restore_scan_indices(gray, lines[1:]) == 0
+    assert printed_math.restore_scan_indices(gray, lines) == 2
+    assert [line["text"] for line in lines] == ["p*=0,5", "x₄*=7", "z2=8", "t3=9", "=3+ x₄* ;"]
+    assert lines[1]["source_words"] == [{
+        "text": "x₄*=7", "bbox": [20, 20, 50, 40],
+        "ocr_index": {"original_text": "x4=7", "subscript": "4", "superscript": "*"},
+    }]

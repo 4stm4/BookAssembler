@@ -325,7 +325,7 @@ def corpus_router(bridge, serialize):
                         return {"run_id": key}
                     if (sha, index) in completed:
                         continue
-                    identity = [sha, index, "extract.v4", build_revision, fitz.VersionBind, "tess-rus-eng"]
+                    identity = [sha, index, "extract.v5", build_revision, fitz.VersionBind, "tess-rus-eng"]
                     if vision:
                         identity.append(vision.cache_identity)
                     cache_key = digest(identity)

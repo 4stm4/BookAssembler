@@ -17,12 +17,18 @@ _DECIMAL = re.compile(r"[−—-]?0(\d{2,4})([.;])?$")
 _DUPLICATE_DECIMAL = re.compile(r"(\d{1,3})/\1,(\d+)$")
 _DECIMAL_PI = re.compile(r"\d+[,.]\d+n[;,.]?$")
 _ASSIGNMENT = re.compile(r"[A-Za-zα-ω][*′']?=$", re.I)
+_INDEXED_SYMBOL = re.compile(r"([a-zа-яα-ω])([0-9])(\*)?(?==|$)", re.I)
+_STAR_SYMBOL = re.compile(r"[a-zа-яα-ω]\*(?==|$)", re.I)
+_VALUE = re.compile(r"=\s*[−+-]?\s*[0-9]")
+_ADDITION = re.compile(r"=[−+-]?\d+(?:[,.]\d+)?\+$")
+_DAMAGED_OPERAND = re.compile(r"([a-zа-яα-ω])[^\w\s=+−]{1,2}", re.I)
+_SUBSCRIPTS = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
 _SAMPLE_NUMBER = re.compile(r"([1-9]\d{0,3})[;.]?$")
 _UNIT = re.compile(r"(г/)?([скcхxk][мm])([‘’'°.,]?)([).;]*)$", re.I)
 _UNIT_CYRILLIC = str.maketrans("cxkmх", "сккмк")
 
 
-def _ink_at(gray, box, *, padding=.12):
+def _ink_at(gray, box, *, padding=.12, uniform_background=False):
     height, width = gray.shape
     x0, y0, x1, y1 = [round(value * scale / 1000)
                       for value, scale in zip(box, (width, height) * 2, strict=True)]
@@ -32,7 +38,10 @@ def _ink_at(gray, box, *, padding=.12):
         return None, []
     if crop.shape[0] < 28:
         crop = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-    ink = cv2.adaptiveThreshold(crop, 1, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 27, 12)
+    if uniform_background:
+        _, ink = cv2.threshold(crop, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    else:
+        ink = cv2.adaptiveThreshold(crop, 1, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 27, 12)
     _, _, stats, _ = cv2.connectedComponentsWithStats(ink)
     boxes = [(int(x), int(y), int(x + w), int(y + h)) for x, y, w, h, area in stats[1:]
              if area >= 4 and x > 0 and y > 0 and x + w < ink.shape[1] and y + h < ink.shape[0]]
@@ -114,6 +123,131 @@ def _pi_shape(ink) -> bool:
     middle = lower[:, round(.43 * width):round(.57 * width)]
     stems = lower[:, :width // 3].any(axis=1) & lower[:, -max(1, width // 3):].any(axis=1)
     return bool(middle.size and np.any(bar[:-1] & bar[1:]) and stems.mean() >= .75 and middle.mean() <= .18)
+
+
+def _assignment_ink(gray, word, combined):
+    ink, boxes = _ink_at(gray, word["bbox"], padding=.20, uniform_background=True)
+    if not boxes:
+        return ink, []
+    # Isolate glyphs substantial relative to the base before classifying
+    # their positions. Scanner specks otherwise look like extra indices.
+    size = max(map(_height, boxes))
+    boxes = [box for box in boxes if _height(box) >= .12 * size or box[2] - box[0] >= .45 * size]
+    if not combined:
+        return ink, boxes
+    # The two aligned horizontal strokes delimit the symbol, even when OCR
+    # emits the whole assignment as a single word.
+    for bar in boxes:
+        x0, y0, x1, y1 = bar
+        width = x1 - x0
+        if width < 4 * _height(bar):
+            continue
+        for other in boxes:
+            a, b, c, _ = other
+            if (abs(a - x0) <= .15 * width and abs(c - x1) <= .15 * width
+                    and c - a >= 4 * _height(other) and y1 <= b <= y0 + .40 * width):
+                return ink, [box for box in boxes if box[2] <= x0]
+    return ink, []
+
+
+def _scripts(boxes):
+    if len(boxes) not in (2, 3):
+        return None, None
+    base, *marks = boxes
+    height = _height(base)
+    if height < 12 or any(not base[2] - .12 * height <= box[0] <= base[2] + .65 * height
+                          for box in marks):
+        return None, None
+    lower = [box for box in marks if box[1] >= base[1] + .18 * height and box[3] >= base[3] + .08 * height
+             and .45 * height <= _height(box) <= 1.15 * height]
+    upper = [box for box in marks if box[1] <= base[1] - .25 * height and box[3] <= base[1] + .43 * height
+             and .25 * height <= _height(box) <= .85 * height]
+    if len(lower) + len(upper) != len(marks) or len(lower) > 1 or len(upper) > 1:
+        return None, None
+    return next(iter(lower), None), next(iter(upper), None)
+
+
+def _star_shape(ink, box):
+    aspect = (box[2] - box[0]) / _height(box)
+    if not .68 <= aspect <= 1.38:
+        return None
+    shape = _shape(ink, box)
+    corners = (shape[:4, :4], shape[:4, -4:], shape[-4:, :4], shape[-4:, -4:])
+    if sum(corner.mean() for corner in corners) / 4 > .40 or shape[6:14, 4:10].mean() < .65:
+        return None
+    return shape
+
+
+def _restore_index(word, base, digit, suffix=""):
+    original = word["text"]
+    word["text"] = base + digit.translate(_SUBSCRIPTS) + "*" + suffix
+    word["ocr_index"] = {"original_text": original, "subscript": digit, "superscript": "*"}
+
+
+def _restore_repeated_indices(gray, lines, templates):
+    changed = 0
+    for line in lines:
+        words = line.get("source_words", [])
+        for prev, word in zip(words, words[1:]):
+            match = _DAMAGED_OPERAND.fullmatch(word["text"])
+            if match is None or match[1] not in templates or not _ADDITION.fullmatch(prev["text"]):
+                continue
+            ink, boxes = _assignment_ink(gray, word, combined=False)
+            index, star = _scripts(boxes)
+            if index is None or star is None:
+                continue
+            glyphs = [_shape(ink, box) for box in (boxes[0], index, star)]
+            labels = {digit for digit, reference in templates[match[1]]
+                      if all(np.mean(np.abs(a - b)) <= limit
+                             for a, b, limit in zip(glyphs, reference, (.24, .20, .24), strict=True))}
+            if len(labels) == 1:
+                _restore_index(word, match[1], labels.pop())
+                line["text"] = " ".join(w["text"] for w in words)
+                changed += 1
+    return changed
+
+
+def restore_scan_indices(gray: np.ndarray, lines: list[dict], *, render_detail=None) -> int:
+    """Recover a lowered digit and a raised star only when the raster supports both."""
+    candidates, references = [], []
+    for line in lines:
+        words = line.get("source_words", [])
+        for i, word in enumerate(words):
+            text = word["text"]
+            match = _INDEXED_SYMBOL.match(text) or _STAR_SYMBOL.match(text)
+            if match is None:
+                continue
+            combined = match.end() < len(text)
+            after = text[match.end():] if combined else " ".join(w["text"] for w in words[i + 1:i + 3])
+            if _VALUE.match(after):
+                (candidates if match.re is _INDEXED_SYMBOL else references).append((line, word, match, combined))
+    if not candidates or not references:
+        return 0
+    if render_detail is not None:
+        gray = render_detail()
+    stars = []
+    for _, word, _, combined in references:
+        ink, boxes = _assignment_ink(gray, word, combined)
+        index, star = _scripts(boxes)
+        if index is None and star is not None and (shape := _star_shape(ink, star)) is not None:
+            stars.append(shape)
+    if not stars:
+        return 0
+    templates = defaultdict(list)
+    changed = 0
+    for line, word, match, combined in candidates:
+        ink, boxes = _assignment_ink(gray, word, combined)
+        index, star = _scripts(boxes)
+        if index is None or star is None or abs(index[0] - star[0]) > .3 * _height(boxes[0]):
+            continue
+        shape = _star_shape(ink, star)
+        if shape is None or not any(np.mean(np.abs(shape - template)) <= .34 for template in stars):
+            continue
+        templates[match[1]].append((match[2], [_shape(ink, boxes[0]), _shape(ink, index), shape]))
+        _restore_index(word, match[1], match[2], word["text"][match.end():])
+        line["text"] = " ".join(w["text"] for w in line["source_words"])
+        changed += 1
+    return changed + (_restore_repeated_indices(gray, lines, templates) if templates else 0)
 
 
 def restore_scan_symbols(gray: np.ndarray, lines: list[dict], *, render_detail=None) -> int:

@@ -30,6 +30,7 @@ _DAMAGED_EQUATION = re.compile(r"a\s*[sS]\s*(?:\d+\s*)?h$")
 _EQUATION = re.compile(r"a\s*=\s*(?:\d+h?|h)$")
 _NOTE = re.compile(r"^примечани[ея](?:\s*[:.]|$)", re.I)
 _SECTION = re.compile(r"^\s*\d+(?:\.\d+)+\.?\s")
+_ROW_MARKER = re.compile(r"(?:[IiІlVvХX]{1,4}|[Ии]|[Ww][IiІl]?|1)\.?")
 
 
 @dataclass(frozen=True)
@@ -211,6 +212,33 @@ def _body_rules(words, xs, printed, height):
     return virtual
 
 
+def _labelled_rules(words, xs, printed, height):
+    """Separate a faint header rule and prose rows labelled in a narrow column."""
+    if len(xs) < 4 or len(printed) < 3 or xs[1] - xs[0] > .18 * (xs[-1] - xs[0]):
+        return set(), set()
+    header_y = printed[1]
+    markers = []
+    for word, x, y in sorted(words, key=lambda item: item[2]):
+        if not (xs[0] <= x < xs[1] and y > header_y and _ROW_MARKER.fullmatch(word["text"])):
+            continue
+        nearby = [(other, ox) for other, ox, oy in words if abs(oy - y) <= .011 * height]
+        if (any(other is not word and xs[0] <= ox < xs[1] for other, ox in nearby)
+                or sum(xs[1] <= ox < xs[2] and bool(_CYRILLIC_WORD.search(other["text"]))
+                       for other, ox in nearby) < 2):
+            continue
+        if not markers or y - markers[-1][1] > .045 * height:
+            markers.append((word, y))
+    if not markers or not .004 * height <= markers[0][1] - header_y <= .060 * height:
+        return set(), set()
+    rules = {header_y}
+    for word, y in markers[1:]:
+        box = word["bbox"]
+        boundary = round(y - .66 * (box[3] - box[1]) * height)
+        nearest = min(printed, key=lambda rail: abs(rail - boundary))
+        rules.add(nearest if abs(nearest - boundary) <= .010 * height else boundary)
+    return rules, {id(word) for word, _ in markers}
+
+
 def _cells(xs, ys, top, columns, bands, virtual, ink):
     """Join adjacent atoms along missing rules, retaining actual cell spans."""
     nr, nc = len(ys) - 1, len(xs) - 1
@@ -255,6 +283,51 @@ def _source_box(rect, inverse, shape):
     lower = np.clip(corners.min(axis=0) / (width, height), 0, 1)
     upper = np.clip(corners.max(axis=0) / (width, height), 0, 1)
     return NormalizedRect(*lower, *upper)
+
+
+def _positioned_cell_text(entries, height):
+    """Preserve physical reading order within a multi-line cell."""
+    lines = []
+    for entry in sorted(entries, key=lambda item: item[2]):
+        if lines and entry[2] - lines[-1][0][2] <= .007 * height:
+            lines[-1].append(entry)
+        else:
+            lines.append([entry])
+    return [positioned_text([word for word, _, _ in sorted(line, key=lambda item: item[1])]) for line in lines]
+
+
+def _roman_strokes(gray) -> str | None:
+    """Distinguish II and III from an OCR ligature using separate upright ink strokes."""
+    if not gray.size or min(gray.shape) < 5:
+        return None
+    _, ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink)
+    components = sorted((x, y, w, h) for x, y, w, h, area in stats[1:]
+                        if area >= 4 and h >= .38 * gray.shape[0])
+    if len(components) not in (2, 3):
+        return None
+    reference = median(h for _, _, _, h in components)
+    if (any(not .14 * h <= w <= .59 * h or abs(h - reference) > .23 * reference
+            for _, _, w, h in components)
+            or max(y + h for _, y, _, h in components) - min(y + h for _, y, _, h in components) > .23 * reference
+            or any(not 0 < bx - ax - aw <= .8 * reference for (ax, _, aw, _), (bx, _, _, _) in zip(components, components[1:]))):
+        return None
+    for x, y, w, h in components:
+        crop = ink[y:y + h, x:x + w]
+        if not crop.mean(axis=0).max() >= .77:
+            return None
+    return "I" * len(components)
+
+
+def _read_row_marker(word, gray, transform):
+    if word["text"] not in {"И", "и", "Wi", "WI", "wi"}:
+        return None
+    height, width = gray.shape
+    x0, y0, x1, y1 = word["bbox"]
+    corners = np.array([transform @ [x * width, y * height, 1] for x in (x0, x1) for y in (y0, y1)])
+    a, b = np.maximum(0, np.floor(corners.min(axis=0)).astype(int) - 2)
+    c, d = np.ceil(corners.max(axis=0)).astype(int) + 2
+    return _roman_strokes(gray[b:d, a:c])
 
 
 def _read_crop(gray, *, mode, language, whitelist=None):
@@ -357,6 +430,8 @@ def recover_captioned_tables(doc, gray, page_size):
                 continue
             printed = [top, *sorted(bands), bottom]
             virtual = _body_rules(positioned, xs, printed, height)
+            labelled, markers = _labelled_rules(positioned, xs, printed, height)
+            virtual.update(labelled)
             ys = sorted(set(printed) | virtual)
             cells = list(_cells(xs, ys, top, columns, bands, virtual, ink_aligned))
             if len(cells) < 4:
@@ -372,13 +447,22 @@ def recover_captioned_tables(doc, gray, page_size):
                 for cell in row:
                     box = by_slot[cell.metadata["grid_row"], cell.metadata["grid_col"]]
                     x0, y0, x1, y1 = box.rect
-                    words = [w for w, x, y in positioned if x0 <= min(xs[-1] - .01, max(xs[0], x)) < x1
-                             and y0 <= y < y1 and not (w["text"] in _RULE_DEBRIS and any(
-                                 abs(x - rail) <= .009 * width and _coverage(segments, y - top - 4, y - top + 4) >= .65
-                                 for rail, segments in columns.items()))]
+                    entries = [(w, x, y) for w, x, y in positioned if x0 <= min(xs[-1] - .01, max(xs[0], x)) < x1
+                               and y0 <= y < y1 and not (w["text"] in _RULE_DEBRIS and any(
+                                   abs(x - rail) <= .009 * width and _coverage(segments, y - top - 4, y - top + 4) >= .65
+                                   for rail, segments in columns.items()))]
                     cell.visual_layout.bounding_box = _source_box(box.rect, inverse, gray.shape)
-                    original = positioned_text(words)
+                    if markers:
+                        cell_lines = _positioned_cell_text(entries, height)
+                        original = " ".join(cell_lines)
+                        if len(cell_lines) > 1:
+                            cell.metadata["ocr_lines"] = cell_lines
+                    else:
+                        original = positioned_text([word for word, _, _ in entries])
                     text, reread = _read_cell(original, box, straight)
+                    if len(entries) == 1 and id(entries[0][0]) in markers:
+                        if roman := _read_row_marker(entries[0][0], straight, transform):
+                            text, reread = roman, "isolated_roman_label"
                     cell.content[0].inlines[0].spans[0].text = text
                     if reread:
                         cell.metadata["ocr_reread"] = {"method": reread, "original_text": original}
