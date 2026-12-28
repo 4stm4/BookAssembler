@@ -29,13 +29,16 @@ from src.analyzers.paragraph.rules import lines_of
 from src.analyzers.pipeline import PipelineRunner
 from src.analyzers.source_io import bound_page_source, resolve_source_path
 from src.corpus.inventory import digest
+from src.corpus.line_wrap import join_scan_wraps
+from src.corpus.local_ocr import read_crop
 from src.corpus.math_layout import exercise_text, mark_exercise_lines, remove_edge_strokes
 from src.corpus.math_ocr import (has_math_layout, hocr_lines, math_repairs, merge_math_lines,
                                 positioned_math_words, reread_equations)
 from src.corpus.ocr_layout import spread_gutter, spread_regions
-from src.corpus.printed_math import restore_printed_math, restore_scan_indices, restore_scan_symbols
+from src.corpus.printed_math import (locate_unread_indices, restore_printed_math, restore_scan_indices,
+                                     restore_scan_symbols)
 from src.corpus.ruled_scan import is_scan_table_caption, recover_captioned_tables
-from src.corpus.text import nfc, normalize_block
+from src.corpus.text import is_numbered_folio, nfc, normalize_block
 from src.corpus.vision_ocr import LocalVision, reread_spread
 from src.corpus.word_grid import CorpusWordGrids
 from src.graph.knowledge_graph import KnowledgeGraph
@@ -325,6 +328,8 @@ def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None 
         details["verified_symbols"] = repaired
     if repaired := restore_scan_indices(gray, recognized, render_detail=render_symbol_detail):
         details["verified_indices"] = repaired
+    if unread := locate_unread_indices(gray, recognized, _read_raised_digit, render_detail=render_symbol_detail):
+        details["unread_indices"] = unread
     details["status"] = "recognized" if recognized else "unreadable"
     details["raw_lines"] = recognized
     return "\n".join(json.dumps(line, ensure_ascii=False) for line in recognized), details
@@ -381,9 +386,16 @@ class CorpusOCR(OCRAnalyzer):
                 line = by_line.get((inline.spans[0].text, coords(box)), {})
                 words = line.get("source_words", [])
                 if words:
-                    inline.metadata["source_words"] = [
-                        {**word, "bbox": list(coords(_rect_from(word["bbox"], region)))} for word in words
-                    ]
+                    positioned = []
+                    for source_word in words:
+                        word = {**source_word, "bbox": list(coords(_rect_from(source_word["bbox"], region)))}
+                        if audit := word.get("ocr_unread_index"):
+                            word["ocr_unread_index"] = {**audit, "glyphs": [
+                                {**glyph, "bbox": list(coords(_rect_from(glyph["bbox"], region)))}
+                                for glyph in audit["glyphs"]
+                            ]}
+                        positioned.append(word)
+                    inline.metadata["source_words"] = positioned
                 if line.get("exercise_layout"):
                     inline.metadata["exercise_layout"] = True
                 if masthead and line and masthead[0] <= line["bbox"][1] < masthead[1]:
@@ -653,6 +665,8 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
             rect = NormalizedRect(min(line.x0 for line, _ in line_geometry), min(line.y0 for line, _ in line_geometry),
                                   max(line.x1 for line, _ in line_geometry), max(line.y1 for line, _ in line_geometry))
         box = [round(getattr(rect, key) * 1_000_000) for key in ("x0", "y0", "x1", "y1")] if rect else None
+        if role == "prose" and box and is_numbered_folio(value, box):
+            role = "ephemera"
         if not value or role in {"visual", "ephemera", "blank", "container", "structure"}:
             reason = {"visual": "VISUAL_ONLY", "ephemera": "EPHEMERA", "blank": "BLANK"}.get(role, "NO_TEXT")
         elif not box or not (box[0] < box[2] and box[1] < box[3]):
@@ -693,11 +707,14 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
         }
         if has_words:
             row["line_geometry"] = positioned
-            if role == "prose" and _INLINE_ASSIGNMENT.search(value):
+            if ((role == "prose" and _INLINE_ASSIGNMENT.search(value))
+                    or any("ocr_unread_index" in word for line in positioned for word in line["source_words"])):
                 row["review_flags"] = ["inline_math"]
         if isinstance(node, TableBlock):
             row["table"] = [[_table_cell(cell) for cell in line] for line in node.grid]
         rows.append(row)
+    if fmt == "djvu" and not blocked:
+        rows = join_scan_wraps(rows, gray, read_crop)
     count = sum(row["reason"] is None for row in rows)
     if blocked:
         status = "failed"

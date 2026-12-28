@@ -135,3 +135,63 @@ def test_indexed_assignment_preserves_ocr_and_requires_a_lower_digit_and_matchin
         "text": "x₄*=7", "bbox": [20, 20, 50, 40],
         "ocr_index": {"original_text": "x4=7", "subscript": "4", "superscript": "*"},
     }]
+
+
+def test_ambiguous_scripts_expose_all_ink_without_overwriting_raw_text(monkeypatch):
+    from src.corpus import printed_math
+
+    gray = np.zeros((90, 200), np.uint8)
+    base, star = (10, 24, 23, 44), (28, 11, 37, 20)
+    lower, extra = (28, 31, 36, 49), (40, 24, 46, 31)
+    gray[13:18, 28:37] = gray[11:20, 31:34] = 1
+    other_index = (28, 31, 34, 50)
+    gray[31:50, 28:34] = 1
+    gray[35:49, 34:36] = 1
+    gray[31:34, 32:34] = 0
+    boxes = {20: [base, star, other_index], 40: [base, star, lower, extra]}
+    monkeypatch.setattr(printed_math, "_assignment_ink",
+                        lambda _, word, combined: (gray, boxes[word["bbox"][0]]))
+    anchor = {"text": "a₁*=6", "bbox": [20, 20, 280, 410], "ocr_index": {"subscript": "1"}}
+    unknown = {"text": "3*", "bbox": [40, 20, 280, 410]}
+    lines = [{"source_words": [anchor]}, {"source_words": [unknown, {"text": "=12"}]}]
+
+    assert printed_math.locate_unread_indices(gray, lines, lambda _: "2") == 1
+    assert unknown["text"] == "3*"
+    assert [(part["level"], part.get("candidate"), part.get("reading"))
+            for part in unknown["ocr_unread_index"]["glyphs"]] == [
+        ("base", "a", None), ("superscript", None, "*"), ("subscript", "2", None), ("unassigned", None, None),
+    ]
+    assert all(len(part["bbox"]) == 4 for part in unknown["ocr_unread_index"]["glyphs"])
+
+
+def test_locate_unread_indices_renders_detail_lazily_and_includes_extra_star_mark(monkeypatch):
+    from src.corpus import printed_math
+
+    gray = np.zeros((90, 200), np.uint8)
+    base, star = (10, 24, 23, 44), (28, 11, 37, 20)
+    lower, extra = (28, 31, 36, 49), (40, 24, 46, 31)
+    gray[13:18, 28:37] = gray[11:20, 31:34] = 1
+    boxes = {10: [base, star], 40: [base, star, lower, extra]}
+    calls = []
+    monkeypatch.setattr(printed_math, "_assignment_ink",
+                        lambda _, word, combined: (gray, boxes[word["bbox"][0]]))
+
+    def render_detail():
+        calls.append(True)
+        return gray
+
+    assert printed_math.locate_unread_indices(
+        gray, [{"source_words": [{"text": "p*=0,5", "bbox": [10, 20, 40, 40]}]}],
+        lambda _: "", render_detail=render_detail,
+    ) == 0
+    assert calls == []
+
+    ref = {"text": "p*=0,5", "bbox": [10, 20, 40, 40]}
+    damaged = {"text": "a*", "bbox": [40, 20, 70, 40]}
+    lines = [{"source_words": [ref]}, {"source_words": [damaged, {"text": "=12"}]}]
+    assert printed_math.locate_unread_indices(gray, lines, lambda _: "", render_detail=render_detail) == 1
+    assert calls == [True]
+    assert damaged["text"] == "a*"
+    assert [part["level"] for part in damaged["ocr_unread_index"]["glyphs"]] == [
+        "base", "superscript", "subscript", "unassigned",
+    ]

@@ -22,18 +22,24 @@ _STAR_SYMBOL = re.compile(r"[a-zа-яα-ω]\*(?==|$)", re.I)
 _VALUE = re.compile(r"=\s*[−+-]?\s*[0-9]")
 _ADDITION = re.compile(r"=[−+-]?\d+(?:[,.]\d+)?\+$")
 _DAMAGED_OPERAND = re.compile(r"([a-zа-яα-ω])[^\w\s=+−]{1,2}", re.I)
+_SHORT_SYMBOL = re.compile(r"[\w№]{1,3}[*′'}.,]?", re.I)
 _SUBSCRIPTS = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
 _SAMPLE_NUMBER = re.compile(r"([1-9]\d{0,3})[;.]?$")
 _UNIT = re.compile(r"(г/)?([скcхxk][мm])([‘’'°.,]?)([).;]*)$", re.I)
 _UNIT_CYRILLIC = str.maketrans("cxkmх", "сккмк")
 
 
-def _ink_at(gray, box, *, padding=.12, uniform_background=False):
-    height, width = gray.shape
+def _crop_bounds(shape, box, padding):
+    height, width = shape
     x0, y0, x1, y1 = [round(value * scale / 1000)
                       for value, scale in zip(box, (width, height) * 2, strict=True)]
     pad = max(2, round((y1 - y0) * padding))
-    crop = gray[max(0, y0 - pad):min(height, y1 + pad), max(0, x0 - pad):min(width, x1 + pad)]
+    return max(0, x0 - pad), max(0, y0 - pad), min(width, x1 + pad), min(height, y1 + pad)
+
+
+def _ink_at(gray, box, *, padding=.12, uniform_background=False):
+    x0, y0, x1, y1 = _crop_bounds(gray.shape, box, padding)
+    crop = gray[y0:y1, x0:x1]
     if min(crop.shape) < 8:
         return None, []
     if crop.shape[0] < 28:
@@ -248,6 +254,119 @@ def restore_scan_indices(gray: np.ndarray, lines: list[dict], *, render_detail=N
         line["text"] = " ".join(w["text"] for w in line["source_words"])
         changed += 1
     return changed + (_restore_repeated_indices(gray, lines, templates) if templates else 0)
+
+
+def locate_unread_indices(gray: np.ndarray, lines: list[dict], read_digit, *, render_detail=None) -> int:
+    """Expose script glyphs that can be located but cannot be transcribed safely."""
+    anchors = star_candidates = other_candidates = 0
+    for line in lines:
+        words = line.get("source_words", [])
+        for offset, word in enumerate(words):
+            symbol, equals, value = word["text"].partition("=")
+            after = equals + value if equals else " ".join(w["text"] for w in words[offset + 1:offset + 3])
+            if not _VALUE.match(after):
+                continue
+            if word.get("ocr_index") or _STAR_SYMBOL.fullmatch(symbol):
+                anchors += 1
+                if not word.get("ocr_index") and _SHORT_SYMBOL.fullmatch(symbol):
+                    star_candidates += 1
+            elif _SHORT_SYMBOL.fullmatch(symbol):
+                other_candidates += 1
+    if not anchors or not (other_candidates or (anchors >= 2 and star_candidates)):
+        return 0
+    if render_detail is not None:
+        gray = render_detail()
+
+    assignments, stars = [], []
+    bases, digits = defaultdict(list), defaultdict(list)
+    for line in lines:
+        words = line.get("source_words", [])
+        for offset, word in enumerate(words):
+            symbol, equals, value = word["text"].partition("=")
+            after = equals + value if equals else " ".join(w["text"] for w in words[offset + 1:offset + 3])
+            if not _VALUE.match(after):
+                continue
+            if word.get("ocr_index") or _STAR_SYMBOL.fullmatch(symbol):
+                ink, boxes = _assignment_ink(gray, word, bool(equals))
+                index, star = _scripts(boxes)
+                if star is not None and (shape := _star_shape(ink, star)) is not None:
+                    stars.append(shape)
+                    if word.get("ocr_index"):
+                        bases[symbol[0]].append(_shape(ink, boxes[0]))
+                        digit = word["ocr_index"]["subscript"]
+                        if index is not None:
+                            digits[digit].append(_shape(ink, index))
+                elif not word.get("ocr_index") and _SHORT_SYMBOL.fullmatch(symbol) and 3 <= len(boxes) <= 6:
+                    assignments.append((word, ink, boxes))
+            elif _SHORT_SYMBOL.fullmatch(symbol):
+                ink, boxes = _assignment_ink(gray, word, bool(equals))
+                if 3 <= len(boxes) <= 6:
+                    assignments.append((word, ink, boxes))
+    if not stars:
+        return 0
+
+    unread = 0
+    for word, ink, boxes in assignments:
+        base, *scripts = boxes
+        size = _height(base)
+        if size < 12:
+            continue
+        raised = [box for box in scripts if _scripts([base, box])[1] is not None]
+        starred = [box for box in raised if (shape := _star_shape(ink, box)) is not None
+                   and any(np.mean(np.abs(shape - sample)) <= .34 for sample in stars)]
+        if len(starred) != 1:
+            continue
+        star = starred[0]
+        # A second script letter can sit farther right than the first. Keep
+        # every component in order, including marks between the two levels.
+        # A letter with a descender can end at the same height as its index.
+        subscript = [box for box in scripts if box != star and box[0] >= base[2] - .12 * size
+                     and box[1] >= base[1] + .18 * size and box[3] >= base[3] - .06 * size
+                     and .38 * size <= _height(box) <= 1.25 * size]
+        if not subscript:
+            continue
+        # A smaller following digit need not reach the baseline of a
+        # descender on the main letter. Adjacent index glyphs share a band.
+        indices = [subscript[0]]
+        for box in scripts:
+            left = indices[-1]
+            if (box != star and box[0] > left[0] and -.12 * size <= box[0] - left[2] <= .25 * size
+                    and abs(box[1] - left[1]) <= .22 * size and abs(box[3] - left[3]) <= .22 * size
+                    and .34 * size <= _height(box) <= 1.25 * size):
+                indices.append(box)
+        shape = _shape(ink, base)
+        matching_bases = [ch for ch, samples in bases.items()
+                          if any(np.mean(np.abs(shape - sample)) <= .23 for sample in samples)]
+        x0, y0, x1, y1 = _crop_bounds(gray.shape, word["bbox"], .20)
+        scale = ((x1 - x0) / ink.shape[1], (y1 - y0) / ink.shape[0]) * 2
+        parts = []
+        for box in boxes:
+            a, b, c, d = box
+            part = {"level": ("base" if box == base else "superscript" if box == star else
+                              "subscript" if box in indices else "unassigned"),
+                    "bbox": [round(1000 * (origin + value * factor) / extent)
+                             for origin, value, factor, extent in zip(
+                                 (x0, y0) * 2, box, scale, gray.shape[::-1] * 2, strict=True)]}
+            if box == star:
+                part["reading"] = "*"
+            elif box == base and len(matching_bases) == 1:
+                part["candidate"] = matching_bases[0]
+            elif box in indices:
+                shape = _shape(ink, box)
+                matching_digits = [digit for digit, samples in digits.items()
+                                   if any(np.mean(np.abs(shape - sample)) <= .18 for sample in samples)]
+                digit = ""
+                if (box == indices[0] and word["text"][0].isdigit()
+                        and abs(box[0] - star[0]) <= .30 * size):
+                    digit = read_digit(ink[b:d, a:c])
+                if len(digit) == 1 and digit in "0123456789":
+                    part["candidate"] = digit
+                elif len(matching_digits) == 1:
+                    part["candidate"] = matching_digits[0]
+            parts.append(part)
+        word["ocr_unread_index"] = {"original_text": word["text"], "glyphs": parts}
+        unread += 1
+    return unread
 
 
 def restore_scan_symbols(gray: np.ndarray, lines: list[dict], *, render_detail=None) -> int:

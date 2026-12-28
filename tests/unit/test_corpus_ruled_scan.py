@@ -106,3 +106,37 @@ def test_roman_reread_requires_separate_aligned_ink_stems():
     assert ruled_scan._roman_strokes(gray) == "III"
     gray[8, 5:20] = 0
     assert ruled_scan._roman_strokes(gray) is None
+
+
+def test_single_roman_marker_requires_two_serifs_and_rejects_attached_marks():
+    gray = np.full((19, 25), 255, np.uint8)
+    gray[4:14, 10:12] = 0
+    gray[4:6, 9:13] = gray[12:14, 9:13] = 0
+    gray[15, 18] = 0
+    assert ruled_scan._serif_i(gray)
+    gray[4:6, 9] = 255
+    assert not ruled_scan._serif_i(gray)
+
+    narrow_i = np.full((19, 15), 255, np.uint8)
+    narrow_i[4:15, 6] = 0
+    narrow_i[4:6, 5:8] = narrow_i[13:15, 5:8] = 0
+    assert ruled_scan._serif_i(narrow_i)
+
+    bracket = np.full((19, 15), 255, np.uint8)
+    bracket[4:15, 5] = 0
+    bracket[4:6, 5:8] = bracket[13:15, 5:8] = 0
+    assert not ruled_scan._serif_i(bracket)
+
+    right_bracket = bracket[:, ::-1]
+    assert not ruled_scan._serif_i(right_bracket)
+
+
+def test_equation_retry_requires_agreement_on_the_isolated_word(monkeypatch):
+    gray = np.zeros((100, 200), np.uint8)
+    word = {"bbox": [.30, .30, .50, .50], "text": "ash"}
+    transform = np.eye(2, 3, dtype=float)
+    replies = iter([("a=h", 69), ("a=h", 82)])
+    monkeypatch.setattr(ruled_scan, "_read_crop", lambda *a, **kw: next(replies))
+    assert ruled_scan._confirm_word_equation(word, gray, transform) == "a=h"
+    replies = iter([("a=h", 69), ("a=2h", 82)])
+    assert ruled_scan._confirm_word_equation(word, gray, transform) is None

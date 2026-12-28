@@ -5,11 +5,18 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import defaultdict
+from contextlib import ExitStack
 from fractions import Fraction
 
 from src.corpus.inventory import digest
+from src.corpus.local_ocr import russian_dictionary
 
 SPLITS = ("train", "valid", "test")
+_STANDARD = r"(?:ГОСТ|ГОСТ\s+Р)\s+\d+(?:[.\-]\d+)*\s*[-–—]\s*\d{2,4}"
+_FOLIO = r"(?:Стр|Cтр|Crp)\.?\s*\d+"
+_STANDARD_FOLIO = re.compile(rf"(?:{_FOLIO}\s+{_STANDARD}|{_STANDARD}\s+{_FOLIO})", re.I)
+_DASHED_TAIL = re.compile(r"(?<![\w-])([а-яё]{2,22})-$", re.I)
+_LOWER_HEAD = re.compile(r"([а-яё]{2,22})(?!\w)", re.I)
 
 
 def nfc(text: str) -> str:
@@ -31,16 +38,29 @@ def normalized_join(left: str, right: str, kind: str) -> str:
     return left + " " + right
 
 
-def compose_pages(units: list[dict]) -> list[dict]:
+def is_numbered_folio(text: str, box: list[int]) -> bool:
+    left, top, right, bottom = box
+    return (right - left <= 500000 and (bottom <= 50000 or top >= 950000)
+            and bool(_STANDARD_FOLIO.fullmatch(" ".join(text.split()))))
+
+
+def compose_pages(units: list[dict], *, verified_wraps: dict | None = None) -> list[dict]:
     """Join confirmed continuations, retaining the interval of each source page."""
+    with ExitStack() as stack:
+        return _compose_pages(units, stack, verified_wraps)
+
+
+def _compose_pages(units, stack, verified_wraps):
     from copy import deepcopy
     from types import SimpleNamespace
 
     from src.analyzers.paragraph.rules import continues_across
     from src.krm.models import NormalizedRect
 
-    previous: dict[tuple[str, int], dict] = {}
+    previous: dict[tuple[str, int], tuple[int, str]] = {}
     output = []
+    dictionary_loaded = False
+    is_word = None
 
     def paragraph(row, index):
         return SimpleNamespace(
@@ -55,16 +75,53 @@ def compose_pages(units: list[dict]) -> list[dict]:
     for unit in units:
         ref = unit["refs"][0]
         key = (ref["source_sha256"], ref["page_index"])
+        if unit["role"] == "ephemera" and unit.get("reason") == "EPHEMERA":
+            # Folios cannot interrupt a continuation, but stay in source order.
+            output.append(unit)
+            continue
         if unit["role"] == "prose" and not unit["reason"] and unit.get("line_geometry"):
-            left = previous.get((key[0], key[1] - 1))
+            preceding = previous.get((key[0], key[1] - 1))
+            left = output[preceding[0]] if preceding is not None else None
             if (key not in first_seen and left and left["refs"][-1]["bbox"][3] >= 780000
                     and ref["bbox"][1] <= 220000 and
                     continues_across(paragraph(left, key[1] - 1), paragraph(unit, key[1]))):
-                merged = deepcopy(left)
-                join = "dehyphenate" if left["text"].endswith("\u00ad") else "space"
-                if left["text"].endswith("-") and re.search(r"[\w]{3,}-$", left["text"]) and unit["text"][0].islower():
+                earlier, left_id = preceding
+                join = "space"
+                if left["text"].endswith("\u00ad"):
+                    if len(left["text"]) == 1:
+                        previous[key] = len(output), unit["unit_id"]
+                        first_seen.add(key)
+                        output.append(unit)
+                        continue
                     join = "dehyphenate"
-                prefix = left["text"][:-1] if join == "dehyphenate" else left["text"] + " "
+                    if verified_wraps is not None:
+                        verified_wraps[left_id] = unit["unit_id"]
+                elif left["text"].endswith("-"):
+                    tail, head = _DASHED_TAIL.search(left["text"]), _LOWER_HEAD.match(unit["text"])
+                    if tail and head:
+                        if not dictionary_loaded:
+                            is_word = stack.enter_context(russian_dictionary())
+                            dictionary_loaded = True
+                        stem, ending = tail[1].casefold(), head[1].casefold()
+                        has_hyphen = bool(is_word and is_word(stem + "-" + ending))
+                        has_solid = bool(is_word and is_word(stem + ending))
+                        # Tesseract's Russian DAWG accepts both spellings for
+                        # ambiguous pairs (e.g. по-этому/поэтому, так-же/также,
+                        # из-за/изза); leave those open for image review.
+                        if has_hyphen and not has_solid:
+                            join = "keep_hyphen"
+                        elif has_solid and not has_hyphen:
+                            join = "dehyphenate"
+                        if verified_wraps is not None and join != "space":
+                            verified_wraps[left_id] = unit["unit_id"]
+                    if join == "space":
+                        previous[key] = len(output), unit["unit_id"]
+                        first_seen.add(key)
+                        output.append(unit)
+                        continue
+                merged = deepcopy(left)
+                prefix = (left["text"][:-1] if join == "dehyphenate" else left["text"] if join == "keep_hyphen"
+                          else left["text"] + " ")
                 merged["text"] = prefix + unit["text"]
                 if join == "dehyphenate":
                     merged["refs"][-1]["output_span"][1] -= 1
@@ -78,11 +135,16 @@ def compose_pages(units: list[dict]) -> list[dict]:
                 merged["line_geometry"] = unit["line_geometry"]
                 merged["review_state"] = ("image_verified" if all(row["review_state"] == "image_verified"
                                                                   for row in (left, unit)) else "pending")
-                output[-1] = merged
-                previous[key] = merged
+                flags = sorted(set(left.get("review_flags", []) + unit.get("review_flags", [])))
+                if flags:
+                    merged["review_flags"] = flags
+                else:
+                    merged.pop("review_flags", None)
+                output[earlier] = merged
+                previous[key] = earlier, unit["unit_id"]
                 first_seen.add(key)
                 continue
-            previous[key] = unit
+            previous[key] = len(output), unit["unit_id"]
         else:
             previous.pop(key, None)
         first_seen.add(key)

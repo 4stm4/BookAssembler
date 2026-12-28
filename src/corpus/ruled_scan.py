@@ -3,19 +3,16 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-import csv
 from dataclasses import dataclass
-import io
-import os
 from statistics import median
 import re
-import subprocess
 
 import cv2
 import numpy as np
 
 from src.analyzers.access import positioned_text
 from src.analyzers.table.boxes import BoxCell, BoxGrid, _table_from_box_grid
+from src.corpus.local_ocr import read_crop as _read_crop
 from src.krm.identity import derive_composite_id
 from src.krm.models import NormalizedRect, UnknownBlock, VisualLayout
 
@@ -319,37 +316,39 @@ def _roman_strokes(gray) -> str | None:
     return "I" * len(components)
 
 
-def _read_row_marker(word, gray, transform):
-    if word["text"] not in {"И", "и", "Wi", "WI", "wi"}:
-        return None
+def _serif_i(gray) -> bool:
+    if not gray.size or min(gray.shape) < 5:
+        return False
+    _, ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink)
+    if len(stats) < 2:
+        return False
+    x, y, w, h, area = max(stats[1:], key=lambda component: component[4])
+    if h < 7 or w < 3 or not .20 * h <= w <= .60 * h or sum(stats[1:, 4]) - area > .19 * area:
+        return False
+    glyph = ink[y:y + h, x:x + w]
+    edge = max(1, round(h * .22))
+    top, foot = glyph[:edge].any(axis=0), glyph[-edge:].any(axis=0)
+    stem = glyph[edge:-edge].mean(axis=0) >= .80
+    return bool(top.mean() >= .85 and foot.mean() >= .85 and .25 <= stem.mean() <= .78
+                and stem[(w - 1) // 2:w // 2 + 1].any())
+
+
+def _word_crop(word, gray, transform):
     height, width = gray.shape
     x0, y0, x1, y1 = word["bbox"]
     corners = np.array([transform @ [x * width, y * height, 1] for x in (x0, x1) for y in (y0, y1)])
     a, b = np.maximum(0, np.floor(corners.min(axis=0)).astype(int) - 2)
     c, d = np.ceil(corners.max(axis=0)).astype(int) + 2
-    return _roman_strokes(gray[b:d, a:c])
+    return gray[b:d, a:c]
 
 
-def _read_crop(gray, *, mode, language, whitelist=None):
-    if not gray.size or min(gray.shape) < 5:
-        return "", 0
-    scale = min(4, max(1, 73 / min(gray.shape)))
-    scaled = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    padded = cv2.copyMakeBorder(scaled, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
-    _, png = cv2.imencode(".png", padded)
-    args = ["tesseract", "stdin", "stdout", "-l", language, "--psm", str(mode)]
-    if whitelist:
-        args.extend(["-c", f"tessedit_char_whitelist={whitelist}"])
-    try:
-        result = subprocess.run([*args, "tsv"], input=png.tobytes(), capture_output=True, timeout=8,
-                                check=True, env={**os.environ, "OMP_THREAD_LIMIT": "1"})
-    except (OSError, subprocess.SubprocessError):
-        return "", 0
-    rows = [row for row in csv.DictReader(io.StringIO(result.stdout.decode("utf-8")), delimiter="\t",
-                                         quoting=csv.QUOTE_NONE) if row["level"] == "5" and row["text"].strip()]
-    if not rows:
-        return "", 0
-    return " ".join(row["text"].strip() for row in rows), median(float(row["conf"]) for row in rows)
+def _read_row_marker(word, gray, transform):
+    if word["text"] in {"1.", "l."}:
+        return "I" if _serif_i(_word_crop(word, gray, transform)) else None
+    if word["text"] not in {"И", "и", "Wi", "WI", "wi"}:
+        return None
+    return _roman_strokes(_word_crop(word, gray, transform))
 
 
 def _read_cell(text, box, straight):
@@ -373,6 +372,17 @@ def _read_cell(text, box, straight):
         if score >= 76 and _EQUATION.fullmatch(result):
             return result, "isolated_equation"
     return text, None
+
+
+def _confirm_word_equation(word, gray, transform):
+    crop = _word_crop(word, gray, transform)
+    first, score = _read_crop(crop, mode=7, language="eng", whitelist="a=h0123456789")
+    if not _EQUATION.fullmatch(first) or score < 62:
+        return None
+    second, score2 = _read_crop(crop, mode=10, language="eng", whitelist="a=h0123456789")
+    if first == second and (score + score2) / 2 >= 74:
+        return first
+    return None
 
 
 def is_scan_table_caption(text: str) -> bool:
@@ -460,9 +470,13 @@ def recover_captioned_tables(doc, gray, page_size):
                     else:
                         original = positioned_text([word for word, _, _ in entries])
                     text, reread = _read_cell(original, box, straight)
-                    if len(entries) == 1 and id(entries[0][0]) in markers:
-                        if roman := _read_row_marker(entries[0][0], straight, transform):
+                    if len(entries) == 1 and reread is None:
+                        word = entries[0][0]
+                        if id(word) in markers and (roman := _read_row_marker(word, straight, transform)):
                             text, reread = roman, "isolated_roman_label"
+                        elif _DAMAGED_EQUATION.fullmatch(original) and (equation := _confirm_word_equation(
+                                word, straight, transform)):
+                            text, reread = equation, "isolated_word_equation"
                     cell.content[0].inlines[0].spans[0].text = text
                     if reread:
                         cell.metadata["ocr_reread"] = {"method": reread, "original_text": original}

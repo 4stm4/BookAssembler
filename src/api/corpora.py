@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from src.corpus.extract import extract_page, page_view, physical_count
 from src.corpus.inventory import copy_occurrence, digest, inventory
+from src.corpus.local_ocr import dictionary_identity
 from src.corpus.profiles import PROFILES
 from src.corpus.release import (POLICY, BlockedRelease, check_release_file, export, prepare,
                                 publish, read_release_receipt)
@@ -183,10 +184,18 @@ def _parser_results(store: Store, run: dict, *, include_gold: bool = False):
                    "text": "", "source_text": "", "reason": "OCR_MISSING_REGION", "gold": entry["gold"]}
 
 
-def _needs_image_review(unit: dict) -> bool:
+def _needs_image_review(unit: dict, verified_wraps=()) -> bool:
     return (unit["reason"] is None and unit["review_state"] != "image_verified"
             and (unit["role"] in {"formula", "table", "exercise"} or "inline_math" in unit.get("review_flags", [])
-                 or unit["text"].rstrip().endswith("-")))
+                 or unit["text"].rstrip().endswith("-") and unit["unit_id"] not in verified_wraps))
+
+
+def _verified_wraps(units):
+    page_units = [unit for unit in units if unit["reason"] != "OCR_MISSING_REGION"]
+    wraps = {}
+    if any(unit["role"] == "prose" and unit["text"].endswith(("-", "\u00ad")) for unit in page_units):
+        compose_pages(page_units, verified_wraps=wraps)
+    return wraps
 
 
 def _valid_release_id(value: str) -> bool:
@@ -325,7 +334,7 @@ def corpus_router(bridge, serialize):
                         return {"run_id": key}
                     if (sha, index) in completed:
                         continue
-                    identity = [sha, index, "extract.v5", build_revision, fitz.VersionBind, "tess-rus-eng"]
+                    identity = [sha, index, "extract.v6", build_revision, fitz.VersionBind, "tess-rus-eng"]
                     if vision:
                         identity.append(vision.cache_identity)
                     cache_key = digest(identity)
@@ -488,10 +497,13 @@ def corpus_router(bridge, serialize):
                critical_only: bool = False,
                offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200), _=Depends(_candidate_reader)):
         run = get(key, "run")
-        rows = [row for row in _parser_results(store, run)
+        units = list(_parser_results(store, run))
+        wraps = _verified_wraps(units)
+        rows = [{**row, **({"continuation_unit_id": wraps[row["unit_id"]]} if row["unit_id"] in wraps else {})}
+                for row in units
                 if (reason is None or row["reason"] == reason) and (subject is None or row["subject"] == subject)
                 and (status is None or row["review_state"] == status)
-                and (not critical_only or _needs_image_review(row))]
+                and (not critical_only or _needs_image_review(row, wraps))]
         return {"revision": run["revision"], "total": len(rows), "items": rows[offset:offset + limit]}
 
     @router.get("/runs/{key}/attempts")
@@ -686,11 +698,12 @@ def corpus_router(bridge, serialize):
                       "raw_by_family": raw, "critical": dict(critical), "critical_errors": critical_errors,
                       "retained": retained, "micro": micro}
 
-    def prepared_run(run: dict):
+    def prepared_run(run: dict, *, composed: list[dict] | None = None):
         config = run["config"]
         units = list(_parser_results(store, run))
         pinned = store.split_bindings(config["selection"], config["pinned"])
-        return units, prepare(compose_pages(units), profile=config["profile_id"], seed=config["seed"], window=config["window"],
+        rows = compose_pages(units) if composed is None else composed
+        return units, prepare(rows, profile=config["profile_id"], seed=config["seed"], window=config["window"],
                               pinned=pinned, targets=config["split_targets"],
                               vocabulary_size=config["vocabulary_size"], supplied_tokenizer=config["tokenizer"],
                               order=config["order"])
@@ -717,12 +730,16 @@ def corpus_router(bridge, serialize):
         }
         assessment_units = units + reprocessed
         quality_gate, evidence = assessment(run, assessment_units)
+        public_units = [{key: value for key, value in unit.items() if key != "gold"}
+                        for unit in units if unit["reason"] != "OCR_MISSING_REGION"]
+        wraps = {}
+        composed = compose_pages(public_units, verified_wraps=wraps)
         checks = {
             "G01": ("PASS" if inventory_ok else "FAIL", "INVENTORY_ISSUES"),
             "G02": ("PASS" if coverage else "FAIL", "INCOMPLETE_PAGE_COVERAGE"),
             "G03": ("PASS" if all(u["refs"][0]["bbox"] and u["refs"][0]["krm_id"] for u in selected)
                     and selected else "FAIL", "SOURCE_INDEX"),
-            "G04": ("PASS" if selected and not any(_needs_image_review(unit) for unit in selected)
+            "G04": ("PASS" if selected and not any(_needs_image_review(unit, wraps) for unit in selected)
                     else "FAIL", "UNRESOLVED_CRITICAL_REVIEW"),
             "G09": ("PASS" if quality_gate["status"] == "pass" else "FAIL",
                     quality_gate.get("reason", "GOLD_INSUFFICIENT")),
@@ -732,7 +749,7 @@ def corpus_router(bridge, serialize):
                          if key not in {"request_id", "inventory_id"}}
         snapshot = digest(["publication.v1", recipe_config, run["revision"], pages,
                            [(unit["unit_id"], unit["reason"], unit.get("gold")) for unit in assessment_units],
-                           POLICY, build_revision])
+                           POLICY, build_revision, dictionary_identity()])
         report = {"snapshot_id": snapshot, "policy_sha256": digest(POLICY), "revision": run["revision"],
                   "build_revision": build_revision, "publication_contract": 1,
                   "coverage": {"scheduled": len(expected), "completed": len(pages)}, "evidence": evidence,
@@ -748,7 +765,7 @@ def corpus_router(bridge, serialize):
             report["status"] = "blocked" if report["blocked_reasons"] else "ready"
 
         try:
-            _, prepared = prepared_run(run)
+            _, prepared = prepared_run(run, composed=composed)
         except (BlockedRelease, ValueError, KeyError, TypeError) as exc:
             checks["G05"] = ("FAIL", str(exc))
         else:
