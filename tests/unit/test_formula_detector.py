@@ -77,6 +77,26 @@ def test_promote_by_symbol_density() -> None:
     assert node.formula_number == "2.1"
 
 
+def test_wide_ocr_columns_with_printed_rules_are_not_a_formula() -> None:
+    row = _para("= 7 рп | 246 | £9")
+    row.inlines[0].metadata = {"source_words": [
+        {"text": text, "bbox": [x, .1, x + .02, .1 + height]}
+        for text, x, height in [("=", .03, .01), ("7", .46, .01), ("рп", .52, .01),
+                                  ("|", .60, .025), ("246", .64, .01), ("|", .68, .025), ("£9", .71, .01)]
+    ]}
+    math = "α + β = γ + | a |"
+    assert _looks_like_formula(math)
+    formula = _para(math)
+    formula.inlines[0].metadata = {"source_words": [
+        {"text": word, "bbox": [.1 + i * .022, .2, .11 + i * .022, .22]}
+        for i, word in enumerate(math.split())
+    ]}
+    doc = _doc([row, formula])
+    FormulaDetectorAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())
+    assert doc.root_containers[0].children[0] is row
+    assert isinstance(doc.root_containers[0].children[1], FormulaBlock)
+
+
 def test_normal_paragraphs_kept_intact() -> None:
     doc = _doc([_para("This is a normal sentence about registers and instructions.")])
     FormulaDetectorAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())

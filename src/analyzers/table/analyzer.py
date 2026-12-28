@@ -1,6 +1,7 @@
 """table: The analyzer itself: orchestration and KRM writes."""
 
 from typing import Any, Dict, List, Optional, Tuple
+from src.krm.traversal import walk as walk_nodes
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
@@ -37,6 +38,26 @@ def _cell_text(cell: "TableCell") -> str:
         for il in c.inlines
         for s in il.spans
     )
+
+
+def _scan_words(doc: KnowledgeDocument) -> dict[int, list[tuple]]:
+    """Retain OCR word geometry before table detection merges source blocks."""
+    pages: dict[int, list[tuple]] = {}
+    for block_index, block in enumerate(walk_nodes(doc)):
+        if not isinstance(block, (ParagraphBlock, UnknownBlock)) or block.is_tombstoned:
+            continue
+        for line_index, line in enumerate(block.inlines):
+            words = (line.metadata or {}).get("source_words") or []
+            if words:
+                page = _page_idx(block) or 0
+                pages.setdefault(page, []).extend((*word["bbox"], word["text"], block_index, line_index, word_index)
+                                                  for word_index, word in enumerate(words))
+    return pages
+
+
+def _is_scan_prose(block: Any) -> bool:
+    metadata = getattr(block, "metadata", None) or {}
+    return bool(metadata.get("scan_masthead") or metadata.get("scan_table_note"))
 
 
 def _repeated_columns(grid: List[List["TableCell"]]) -> bool:
@@ -383,6 +404,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
         context: Optional[Dict[str, Any]] = None,
     ) -> None:
         self._table_count = 0
+        scan_words = _scan_words(doc)
         self._detect_box_tables(doc)
         for container in doc.root_containers:
             self._detect_label_tables(container)
@@ -391,7 +413,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
         if self._table_count:
             log.info("TableDetectorAnalyzer: %d table(s) detected", self._table_count)
         self._absorb_framed_rows(doc)
-        self._mark_borders(doc)
+        self._mark_borders(doc, scan_words)
 
     def _detect_label_tables(self, container: ContainerUnit) -> None:
         """Tables of labels and values (rules._label_table) over runs of
@@ -404,7 +426,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
         runs: List[List[int]] = []
         for idx, child in enumerate(container.children):
             labelled = (isinstance(child, (ParagraphBlock, UnknownBlock)) and not child.is_tombstoned
-                        and _bbox(child) is not None and _label_rows(child) is not None)
+                        and not _is_scan_prose(child) and _bbox(child) is not None and _label_rows(child) is not None)
             if not labelled:
                 if not getattr(child, "is_tombstoned", False):
                     runs.append([])
@@ -471,6 +493,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
         inside = [
             idx for idx, c in enumerate(container.children)
             if isinstance(c, (ParagraphBlock, UnknownBlock)) and not c.is_tombstoned
+            and not _is_scan_prose(c)
             and (_page_idx(c) or 0) == page_index and _bbox(c) is not None
             and x0 <= (_bbox(c).x0 + _bbox(c).x1) / 2 <= x1 and y0 <= (_bbox(c).y0 + _bbox(c).y1) / 2 <= y1
         ]
@@ -543,7 +566,8 @@ class TableDetectorAnalyzer(BaseAnalyzer):
         blocks = [
             c for c in container.children
             if isinstance(c, (ParagraphBlock, UnknownBlock, TableBlock)) and not c.is_tombstoned
-            and c is not table and not _is_box_table(c) and _bbox(c) is not None and _page_idx(c) == page_index
+            and c is not table and not _is_box_table(c) and not _is_scan_prose(c)
+            and _bbox(c) is not None and _page_idx(c) == page_index
         ]
         tops = sorted({_cell_y0(cell) for row in table.grid for cell in row if cell.visual_layout})
         steps = sorted(b - a for a, b in zip(tops, tops[1:]) if b - a > 0)
@@ -630,7 +654,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                 "merged_into_adjacent_table" if isinstance(b, TableBlock) else "merged_into_table_frame"
             )
 
-    def _mark_borders(self, doc: KnowledgeDocument) -> None:
+    def _mark_borders(self, doc: KnowledgeDocument, scan_words: dict[int, list[tuple]]) -> None:
         """Mark each cell's own edges from the rules printed on the source.
 
         The grid lines are most of a ruled table's ink, and they are not in
@@ -707,7 +731,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                 _size_display_type(np, pymupdf, source[page_index], table)
                 _mark_cell_borders(np, pymupdf, source[page_index], table)
                 _regrid_ruled_bands(source[page_index], table)
-                _split_cells_at_rules(source[page_index], table)
+                _split_cells_at_rules(source[page_index], table, scan_words.get(page_index, ()))
                 _fold_label_rows(table)
         finally:
             source.close()
@@ -730,7 +754,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
             # RFC 0014: blocks already merged into a table on an earlier run are
             # tombstoned. Collecting them again would cluster the same run twice
             # and insert a duplicate TableBlock — with an identical derived id.
-            if getattr(child, "is_tombstoned", False):
+            if getattr(child, "is_tombstoned", False) or _is_scan_prose(child):
                 continue
             if isinstance(child, (ParagraphBlock, UnknownBlock)) and _bbox(child) is not None and _page_idx(child) is not None:
                 text = _get_text(child)
@@ -1004,7 +1028,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                 # pages' coordinates.
                 if _page_idx(nxt) != _page_idx(base):
                     break
-                if _is_box_table(nxt):
+                if _is_box_table(nxt) or _is_scan_prose(nxt):
                     break
                 if isinstance(nxt, TableBlock):
                     merged_grid.extend(pending_rows)
@@ -1068,7 +1092,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
         returned untouched, so ordinary paragraphs never get here.
         """
         for idx, child in enumerate(container.children):
-            if getattr(child, "is_tombstoned", False):
+            if getattr(child, "is_tombstoned", False) or _is_scan_prose(child):
                 continue
             if not isinstance(child, (ParagraphBlock, UnknownBlock)):
                 continue
@@ -1084,6 +1108,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                     header_block = container.children[header_idx]
                     if (
                         not getattr(header_block, "is_tombstoned", False)
+                        and not _is_scan_prose(header_block)
                         and isinstance(header_block, (ParagraphBlock, UnknownBlock))
                     ):
                         header_row = _header_row_for_block(header_block)

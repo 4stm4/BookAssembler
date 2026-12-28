@@ -33,7 +33,8 @@ from src.corpus.math_layout import exercise_text, mark_exercise_lines, remove_ed
 from src.corpus.math_ocr import (has_math_layout, hocr_lines, math_repairs, merge_math_lines,
                                 positioned_math_words, reread_equations)
 from src.corpus.ocr_layout import spread_gutter, spread_regions
-from src.corpus.printed_math import restore_printed_math
+from src.corpus.printed_math import restore_printed_math, restore_scan_symbols
+from src.corpus.ruled_scan import is_scan_table_caption, recover_captioned_tables
 from src.corpus.text import nfc, normalize_block
 from src.corpus.vision_ocr import LocalVision, reread_spread
 from src.corpus.word_grid import CorpusWordGrids
@@ -50,6 +51,21 @@ LOCAL_ANALYZERS_EXCLUDED = {
     "ProperNounExtractorAnalyzer", "CitationLinkerAnalyzer",
 }
 FIGURE_DEPENDENCY = re.compile(r"\b(?:по (?:рисунк|чертеж)|на (?:рисунк|чертеж)|см\.\s*рис\.|см\.\s*чертеж)", re.I)
+_INLINE_ASSIGNMENT = re.compile(r"(?<!\w)[a-zа-яα-ω]\d{0,2}[*′']?\s*[=≈≥≤<>]\s*[+−-]?\s*\d", re.I)
+_STANDARD_HEADER = re.compile(r"^(?:государственный|межгосударственный|национальный) стандарт\b", re.I)
+
+
+def _standard_masthead(lines: list[dict]) -> tuple[int, int] | None:
+    """The document designation and parallel title belong to the masthead."""
+    top = next((line["bbox"][1] for line in lines
+                if line["bbox"][1] <= 140 and _STANDARD_HEADER.match(line["text"])), None)
+    if top is None or not any(top < line["bbox"][1] <= top + 110 and line["text"].strip() == "ГОСТ"
+                              for line in lines):
+        return None
+    end = min((line["bbox"][1] for line in lines if line["bbox"][1] > top + 110
+               and re.match(r"^(?:Постановлением|Утвержд[её]н|Дата введения)\b", line["text"], re.I)),
+              default=top + 220)
+    return top, min(end, top + 240)
 
 
 def physical_count(path: Path, fmt: str) -> int:
@@ -294,6 +310,15 @@ def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None 
                         line["exercise_layout"] = True
             recognized = [line for side in split for line in side] + [
                 line for line in recognized if line["bbox"][0] < cut < line["bbox"][2]]
+    gray = np.frombuffer(image.samples, dtype=np.uint8).reshape(image.height, image.width)
+
+    def render_symbol_detail():
+        size = max(2400, round(1.25 * max(image.width, image.height)))
+        raster = _ocr_image(path, page, region, size, 8)
+        return np.frombuffer(raster.samples, dtype=np.uint8).reshape(raster.height, raster.width)
+
+    if repaired := restore_scan_symbols(gray, recognized, render_detail=render_symbol_detail):
+        details["verified_symbols"] = repaired
     details["status"] = "recognized" if recognized else "unreadable"
     details["raw_lines"] = recognized
     return "\n".join(json.dumps(line, ensure_ascii=False) for line in recognized), details
@@ -343,6 +368,7 @@ class CorpusOCR(OCRAnalyzer):
             return (box.x0, box.y0, box.x1, box.y1)
 
         by_line = {(line["text"], coords(_rect_from(line["bbox"], region))): line for line in lines}
+        masthead = _standard_masthead(lines)
         for block in parent.children[at:parent.children.index(node)]:
             for inline in block.inlines:
                 box = inline.visual_layout.bounding_box
@@ -354,6 +380,8 @@ class CorpusOCR(OCRAnalyzer):
                     ]
                 if line.get("exercise_layout"):
                     inline.metadata["exercise_layout"] = True
+                if masthead and line and masthead[0] <= line["bbox"][1] < masthead[1]:
+                    block.metadata["scan_masthead"] = True
         return True
 
     def _replace_spread(self, node, parent, regions, uri: str) -> bool:
@@ -376,6 +404,29 @@ class CorpusOCR(OCRAnalyzer):
         node.metadata = {**(node.metadata or {}), "tombstone_reason": "replaced_by_ocr"}
         node.metadata.pop("needs_ocr", None)
         return True
+
+
+class CorpusCaptionedTables(BaseAnalyzer):
+    def __init__(self):
+        super().__init__(AnalyzerManifest(
+            name="CorpusCaptionedTables", version="1.0.0", description="Recover captioned scan grids",
+            depends_on=["OCRAnalyzer"],
+            krm_permissions={KRMPermission.READ, KRMPermission.INSERT,
+                             KRMPermission.MUTATE_ATTRIBUTES, KRMPermission.TOMBSTONE},
+        ))
+
+    def run(self, doc, rg, kg, context=None):
+        if not any(is_scan_table_caption(line["text"]) for attempt in doc.metadata.get("corpus_ocr_attempts", [])
+                   for line in attempt.get("raw_lines", [])):
+            return
+        path = resolve_source_path(doc)
+        if not path:
+            return
+        raster = _ocr_image(path, 0, None, 1080, 3)
+        gray = np.frombuffer(raster.samples, dtype=np.uint8).reshape(raster.height, raster.width)
+        with fitz.open(path) as source:
+            size = source[0].rect.width, source[0].rect.height
+        recover_captioned_tables(doc, gray, size)
 
 
 class CorpusRuledTables(BaseAnalyzer):
@@ -451,6 +502,14 @@ def _node_text(node) -> tuple[str, str]:
     if isinstance(node, FormulaBlock):
         return "formula", node.latex_expression
     if isinstance(node, TableBlock):
+        if (node.metadata or {}).get("extraction_method") == "scan_ruled_table":
+            rows = []
+            for row in node.grid:
+                columns = [""] * node.column_count
+                for cell in row:
+                    columns[cell.metadata["grid_col"]] = " ".join(block_text(part) for part in cell.content)
+                rows.append("\t".join(columns))
+            return "table", "\n".join(rows)
         return "table", "\n".join("\t".join(
             " ".join(block_text(part) for part in cell.content) for cell in row
         ) for row in node.grid)
@@ -480,6 +539,18 @@ def _node_text(node) -> tuple[str, str]:
                 return role, raw
         return "prose", raw
     return "structure", ""
+
+
+def _source_bbox(node) -> list[int] | None:
+    rect = getattr(getattr(node, "visual_layout", None), "bounding_box", None)
+    return [round(value * 1_000_000) for value in (rect.x0, rect.y0, rect.x1, rect.y1)] if rect else None
+
+
+def _table_cell(cell):
+    metadata = cell.metadata or {}
+    return {"row_span": cell.row_span, "column_span": cell.col_span,
+            "text": " ".join(block_text(part) for part in cell.content), "bbox": _source_bbox(cell),
+            **{key: metadata[key] for key in ("grid_row", "grid_col", "ocr_reread") if key in metadata}}
 
 
 def _reading_nodes(doc, graph):
@@ -537,6 +608,8 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
     before = {node.id: _node_text(node)[1] for node in walk(doc)}
     analyzers = [CorpusOCR(vision) if isinstance(analyzer, OCRAnalyzer) else analyzer
                  for analyzer in create_default_pipeline() if analyzer.manifest.name not in LOCAL_ANALYZERS_EXCLUDED]
+    ocr = next(i for i, analyzer in enumerate(analyzers) if isinstance(analyzer, CorpusOCR))
+    analyzers.insert(ocr + 1, CorpusCaptionedTables())
     if fmt == "pdf":
         analyzers.insert(-1, CorpusRuledTables())
         order = next(i for i, analyzer in enumerate(analyzers) if analyzer.manifest.name == "PageOrderAnalyzer")
@@ -614,10 +687,10 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
         }
         if has_words:
             row["line_geometry"] = positioned
+            if role == "prose" and _INLINE_ASSIGNMENT.search(value):
+                row["review_flags"] = ["inline_math"]
         if isinstance(node, TableBlock):
-            row["table"] = [[{"row_span": cell.row_span, "column_span": cell.col_span,
-                              "text": " ".join(block_text(part) for part in cell.content)}
-                             for cell in line] for line in node.grid]
+            row["table"] = [[_table_cell(cell) for cell in line] for line in node.grid]
         rows.append(row)
     count = sum(row["reason"] is None for row in rows)
     if blocked:

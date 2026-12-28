@@ -18,7 +18,7 @@ from src.krm.models import (
     UnknownBlock,
 )
 
-from src.analyzers.formula.rules import _extract_formula_number, _looks_like_formula, _math_font
+from src.analyzers.formula.rules import _extract_formula_number, _has_ocr_column_rules, _looks_like_formula, _math_font
 
 class FormulaDetectorAnalyzer(BaseAnalyzer):
     """
@@ -73,7 +73,7 @@ class FormulaDetectorAnalyzer(BaseAnalyzer):
 
             math_font = _math_font(child)
             font_role_math = (child.metadata or {}).get("font_role") == "math"
-            heuristic = _looks_like_formula(block_text(child))
+            heuristic = _looks_like_formula(block_text(child)) and not _has_ocr_column_rules(child)
             if not (math_font or heuristic or font_role_math):
                 new_children.append(child)
                 continue

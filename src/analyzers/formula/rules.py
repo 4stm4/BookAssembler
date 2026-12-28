@@ -2,12 +2,14 @@
 
 from src.analyzers.formula.signals import _FORMULA_NUMBER_RE, _MATH_CHARS, _MATH_FONT_HINTS
 import re
+from statistics import median
 from typing import Any, Dict, List, Optional, Tuple
 from src.krm.models import (
     ContainerUnit,
     FormulaBlock,
     KnowledgeDocument,
     ParagraphBlock,
+    UnknownBlock,
 )
 
 def _font_family(block: ParagraphBlock) -> str:
@@ -43,6 +45,25 @@ def _looks_like_formula(text: str) -> bool:
         if alpha and digits_ops and digits_ops / max(1, alpha) >= 0.5:
             return True
     return False
+
+def _has_ocr_column_rules(block: ParagraphBlock | UnknownBlock) -> bool:
+    """Long vertical strokes and wide gaps are evidence of a table row."""
+    for inline in block.inlines:
+        words = (inline.metadata or {}).get("source_words") or []
+        if not words:
+            continue
+        text_boxes = [word["bbox"] for word in words if any(char.isalnum() for char in word["text"])]
+        if len(text_boxes) < 2:
+            continue
+        height = median(box[3] - box[1] for box in text_boxes)
+        bars = [word["bbox"] for word in words if word["text"] == "|"
+                and word["bbox"][3] - word["bbox"][1] >= 1.4 * height]
+        ordered = sorted(words, key=lambda word: word["bbox"][0])
+        if len(bars) >= 2 and any(right["bbox"][0] - left["bbox"][2] >= .06
+                                  for left, right in zip(ordered, ordered[1:])):
+            return True
+    return False
+
 
 def _extract_formula_number(text: str) -> Tuple[str, Optional[str]]:
     m = _FORMULA_NUMBER_RE.search(text.rstrip())

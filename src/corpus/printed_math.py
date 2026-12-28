@@ -14,6 +14,9 @@ from src.corpus.math_ocr import _read_digit, _shape
 _WRAP = re.compile(r"[а-яё]{2,}[.:]$", re.I)
 _LOWER = re.compile(r"^[а-яё]{2}")
 _DECIMAL = re.compile(r"[−—-]?0(\d{2,4})([.;])?$")
+_DUPLICATE_DECIMAL = re.compile(r"(\d{1,3})/\1,(\d+)$")
+_DECIMAL_PI = re.compile(r"\d+[,.]\d+n[;,.]?$")
+_ASSIGNMENT = re.compile(r"[A-Za-zα-ω][*′']?=$", re.I)
 _SAMPLE_NUMBER = re.compile(r"([1-9]\d{0,3})[;.]?$")
 _UNIT = re.compile(r"(г/)?([скcхxk][мm])([‘’'°.,]?)([).;]*)$", re.I)
 _UNIT_CYRILLIC = str.maketrans("cxkmх", "сккмк")
@@ -86,16 +89,74 @@ def _printed_period(boxes):
             and letter[3] - .22 * size <= mark[3] <= letter[3] + .24 * size)
 
 
-def _decimal(boxes, count):
+def _decimal(boxes, count, comma_after=1):
     body, reference = _components(boxes)
     if len(body) != count or reference < 6:
         return False
-    zero, following = body[:2]
+    zero, following = body[comma_after - 1:comma_after + 1]
     return any(zero[2] - 1 <= box[0] < box[2] <= following[0] + 1
                and .18 * reference <= _height(box) < .60 * reference
                and .10 * reference <= box[2] - box[0] <= .45 * reference
                and zero[3] - .13 * reference <= box[3] <= zero[3] + .40 * reference
                for box in boxes)
+
+
+def _pi_shape(ink) -> bool:
+    height, width = ink.shape
+    if height < 9 or not .65 * height <= width <= 1.55 * height:
+        return False
+    # A crossbar reaches both edges near the top. Below it the two strokes
+    # leave the middle open; a Latin n has a shoulder, not this crossbar.
+    top = ink[:round(.45 * height)]
+    bar = (top.mean(axis=1) >= .77) & top[:, :max(1, width // 5)].any(axis=1) \
+        & top[:, -max(1, width // 5):].any(axis=1)
+    lower = ink[round(.44 * height):round(.84 * height)]
+    middle = lower[:, round(.43 * width):round(.57 * width)]
+    stems = lower[:, :width // 3].any(axis=1) & lower[:, -max(1, width // 3):].any(axis=1)
+    return bool(middle.size and np.any(bar[:-1] & bar[1:]) and stems.mean() >= .75 and middle.mean() <= .18)
+
+
+def restore_scan_symbols(gray: np.ndarray, lines: list[dict], *, render_detail=None) -> int:
+    """Check decimal OCR duplication and a misread π against their actual ink."""
+    changes = 0
+    detail = None
+    for line in lines:
+        words = line.get("source_words") or []
+        changed = False
+        for index, word in enumerate(words):
+            text = word["text"]
+            if match := _DUPLICATE_DECIMAL.fullmatch(text):
+                whole, fraction = match.groups()
+                _, boxes = _ink_at(gray, word["bbox"])
+                digits = len(whole) + len(fraction)
+                if len(boxes) != digits + 1 or not _decimal(boxes, digits, len(whole)):
+                    if render_detail is None:
+                        continue
+                    if detail is None:
+                        detail = render_detail()
+                    _, boxes = _ink_at(detail, word["bbox"])
+                    if len(boxes) != digits + 1 or not _decimal(boxes, digits, len(whole)):
+                        continue
+                word["text"] = f"{whole},{fraction}"
+            elif match := _DECIMAL_PI.search(text):
+                left = "".join(previous["text"] for previous in words[max(0, index - 3):index]) + text[:match.start()]
+                if not _ASSIGNMENT.search(left):
+                    continue
+                ink, boxes = _ink_at(gray, word["bbox"])
+                body, _ = _components(boxes)
+                if not body:
+                    continue
+                x0, y0, x1, y1 = body[-1]
+                if not _pi_shape(ink[y0:y1, x0:x1]):
+                    continue
+                word["text"] = text[:match.start()] + match[0].replace("n", "π")
+            else:
+                continue
+            changes += 1
+            changed = True
+        if changed:
+            line["text"] = " ".join(word["text"] for word in words)
+    return changes
 
 
 def _unit_power(ink, boxes, digits, read_digit):

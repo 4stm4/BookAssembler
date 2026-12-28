@@ -1,6 +1,6 @@
 import numpy as np
 
-from src.corpus.printed_math import _dash, _decimal, _printed_period, _unit_power, restore_printed_math
+from src.corpus.printed_math import _dash, _decimal, _pi_shape, _printed_period, _unit_power, restore_printed_math
 
 
 def test_tiny_dash_and_decimal_are_supported_by_their_ink_positions():
@@ -47,3 +47,55 @@ def test_unit_exponent_is_read_separately_from_the_period():
 
     assert _unit_power(ink, boxes, {}, recognize) == ("²", ".")
     assert _unit_power(ink, boxes[:2] + boxes[3:], {}, recognize) is None
+
+
+def test_scan_symbols_require_printed_comma_and_pi_crossbar(monkeypatch):
+    from src.corpus import printed_math
+
+    pi = np.zeros((16, 15), np.uint8)
+    pi[2:5, 1:14] = 1
+    pi[4:, 2:5] = pi[4:, 10:13] = 1
+    latin = pi.copy()
+    latin[2:5, :5] = 0
+    latin[2:5, 11:] = 0
+    assert _pi_shape(pi)
+    assert not _pi_shape(latin)
+
+    decimal_box = [10, 20, 30, 40]
+    formula_box = [70, 20, 100, 40]
+    decimal = [(4, 3, 16, 21), (19, 16, 24, 23), (27, 4, 38, 20)]
+    raster = np.zeros((28, 45), np.uint8)
+    raster[4:20, 28:43] = pi
+    formula = [(2, 4, 12, 21), (13, 4, 22, 21), (28, 4, 43, 20)]
+    monkeypatch.setattr(printed_math, "_ink_at", lambda _, box: (raster, decimal if box == decimal_box else formula))
+    lines = [{"text": "0/0,4 s*=0,5n;", "source_words": [
+        {"text": "0/0,4", "bbox": decimal_box}, {"text": "s*=0,5n;", "bbox": formula_box},
+    ]}]
+    assert printed_math.restore_scan_symbols(raster, lines) == 2
+    assert lines[0]["text"] == "0,4 s*=0,5π;"
+    assert [word["bbox"] for word in lines[0]["source_words"]] == [decimal_box, formula_box]
+
+    decimal.append((17, 5, 19, 20))  # a physical stroke precludes removing a prefix
+    raster[4:20, 28:43] = latin
+    lines[0]["source_words"][0]["text"] = "0/0,4"
+    lines[0]["source_words"][1]["text"] = "s*=0,5n;"
+    assert printed_math.restore_scan_symbols(raster, lines) == 0
+
+
+def test_small_decimal_is_retried_at_higher_resolution(monkeypatch):
+    from src.corpus import printed_math
+
+    standard = np.zeros((240, 400), np.uint8)
+    detail = np.zeros((480, 800), np.uint8)
+    decimal = [(4, 3, 16, 21), (19, 16, 24, 23), (27, 4, 38, 20)]
+    monkeypatch.setattr(printed_math, "_ink_at", lambda gray, _: (None, decimal if gray is detail else decimal[:1]))
+    calls = []
+
+    def render():
+        calls.append(True)
+        return detail
+
+    lines = [{"text": "0/0,4", "source_words": [{"text": "0/0,4", "bbox": [20, 20, 48, 39]}]} for _ in range(2)]
+    assert printed_math.restore_scan_symbols(standard, lines, render_detail=render) == 2
+    assert [line["text"] for line in lines] == ["0,4", "0,4"]
+    assert calls == [True]

@@ -1520,7 +1520,7 @@ _RULE_GLYPHS = set("|[]!lI1")
 _TEXT_MEASURES = ("printed_width", "printed_words", "line_segments", "line_bold", "line_base", "line_words")
 
 
-def _split_cells_at_rules(page, table) -> None:
+def _split_cells_at_rules(page, table, scan_words=()) -> None:
     """Split a cell whose words stand in more than one column.
 
     The text layer can run cells together across the rules between them:
@@ -1540,13 +1540,26 @@ def _split_cells_at_rules(page, table) -> None:
     pw, ph = page.rect.width, page.rect.height
     xs = [r * pw for r in rules]
     words = page.get_text("words")
+    rule_glyphs = _RULE_GLYPHS
+    scan_ink = None
+    if not words and scan_words:
+        import numpy as np
+        import pymupdf
 
-    def column(w) -> int:
+        bbox = getattr(getattr(table, "visual_layout", None), "bounding_box", None)
+        scan_ink = _render_table_ink(np, pymupdf, page, bbox) if bbox else None
+        if scan_ink is None:
+            return
+        words = [(x0 * pw, y0 * ph, x1 * pw, y1 * ph, *tail) for x0, y0, x1, y1, *tail in scan_words]
+        # With OCR-only geometry preserve digits that may touch a rule.
+        rule_glyphs = "|"
+
+    def column(w, cuts) -> int:
         centre = (w[0] + w[2]) / 2
-        return sum(1 for x in xs if centre > x)
+        return sum(1 for x in cuts if centre > x)
 
-    def on_rule(w) -> bool:
-        return w[4] in _RULE_GLYPHS and any(w[0] - 1 <= x <= w[2] + 1 for x in xs)
+    def on_rule(w, cuts) -> bool:
+        return w[4] in rule_glyphs and any(w[0] - 1 <= x <= w[2] + 1 for x in cuts)
 
     def rect(ws):
         return NormalizedRect(
@@ -1559,6 +1572,9 @@ def _split_cells_at_rules(page, table) -> None:
             box = cell.visual_layout.bounding_box if cell.visual_layout else None
             if box is None:
                 continue
+            cuts = _scan_cuts(scan_ink, xs, box.y0 * ph, box.y1 * ph) if scan_ink is not None else xs
+            if not cuts:
+                continue
             inside = [
                 w for w in words
                 if box.x0 * pw - 1 <= (w[0] + w[2]) / 2 <= box.x1 * pw + 1
@@ -1570,11 +1586,11 @@ def _split_cells_at_rules(page, table) -> None:
             # 0-12.6" across the rule between them).
             if not inside or "".join(w[4] for w in inside) != "".join(_cell_text_of(cell).split()):
                 continue
-            kept = [w for w in inside if not on_rule(w)]
+            kept = [w for w in inside if not on_rule(w, cuts)]
             by_column: Dict[int, List[Any]] = {}
             for w in kept:
-                by_column.setdefault(column(w), []).append(w)
-            if len(by_column) < 2 and len(kept) == len(inside):
+                by_column.setdefault(column(w, cuts), []).append(w)
+            if not kept or (len(by_column) < 2 and len(kept) == len(inside)):
                 continue
             style = cell.visual_layout.style
             page_index = cell.visual_layout.page_or_screen_index
@@ -1610,7 +1626,25 @@ def _split_cells_at_rules(page, table) -> None:
                 _record_printed_width(page, part, ordered)
                 row.append(part)
             row.sort(key=_cell_x0)
+    table.column_count = max((len(row) for row in table.grid), default=0)
     table.span_map = _build_span_map(table.grid)
+
+
+def _scan_cuts(scan_ink, xs: List[float], top: float, bottom: float) -> List[float]:
+    """Only a rule crossing this row can split an OCR cell or its heading."""
+    ink, clip, _, _ = scan_ink
+    y0 = max(0, round((top - clip.y0 - 2) * _RULE_ZOOM))
+    y1 = min(ink.shape[0], round((bottom - clip.y0 + 2) * _RULE_ZOOM))
+    if y1 - y0 < 4:
+        return []
+    band = ink[y0:y1].mean(axis=0)
+    reach = round(1.5 * _RULE_ZOOM)
+    cuts = []
+    for x in xs:
+        column = round((x - clip.x0) * _RULE_ZOOM)
+        if 0 <= column < band.size and (band[max(0, column - reach):column + reach + 1] >= .72).any():
+            cuts.append(x)
+    return cuts
 
 
 # How much heavier than the table's usual word a word's strokes must be
@@ -1811,6 +1845,18 @@ def _regrid_ruled_bands(page, table) -> None:
         if bb.x0 * pw - 2 <= (w[0] + w[2]) / 2 <= bb.x1 * pw + 2
         and not (w[4] in _RULE_GLYPHS and any(w[0] - 1 <= x <= w[2] + 1 for x in xs))
     ]
+    if not words:
+        return
+    positioned_rows = []
+    for row in table.grid:
+        if not row:
+            continue
+        box = next((cell.visual_layout.bounding_box for cell in row
+                    if cell.visual_layout and cell.visual_layout.bounding_box), None)
+        if box is None:
+            # There is no source position at which to reinsert this row.
+            return
+        positioned_rows.append((row, (box.y0 + box.y1) / 2))
     bold = _bold_words(page, words)
     is_bold = {id(w): bold.get(k, False) for k, w in enumerate(words)}
     cells = [c for row in table.grid for c in row if c.visual_layout and c.visual_layout.bounding_box]
@@ -1822,15 +1868,12 @@ def _regrid_ruled_bands(page, table) -> None:
         best = max(cells, key=overlap, default=None)
         return best.visual_layout.style if best is not None and overlap(best) > 0 else None
 
-    def centre_y(cell) -> float:
-        b = cell.visual_layout.bounding_box
-        return (b.y0 + b.y1) / 2
-
     new_grid: List[List["TableCell"]] = []
     rebuilt: List["TableCell"] = []      # the cells of the bands rebuilt from words
     rebuilt_rows: set = set()            # and their rows (ids)
     changed = False
     bands = list(zip(rule_y, rule_y[1:]))
+    first, last = rule_y[0], rule_y[-1]
     # Printed lines, by where the words sit, not by tesseract's own block
     # and line numbers: it reads a nested table's columns as blocks of
     # their own ("IO/M", "S1", "S0", "Status" on one line came as four),
@@ -1860,7 +1903,7 @@ def _regrid_ruled_bands(page, table) -> None:
             for w in line:
                 by_col.setdefault(column(w), []).append(w)
             rows_y.append(sorted(by_col.items()))
-        old_rows = [row for row in table.grid if row and lo < centre_y(row[0]) < hi]
+        old_rows = [row for row, y in positioned_rows if first < y and lo <= y < hi]
         one_row = len(rows_y) > 1 and all(len({col for col, _ in r}) == 1 for r in rows_y[1:])
         if not one_row:
             new_grid.extend(old_rows)
@@ -1905,9 +1948,8 @@ def _regrid_ruled_bands(page, table) -> None:
     if not changed:
         return
     # rows outside every band (above the first rule, below the last) stay
-    first, last = rule_y[0], rule_y[-1]
-    above = [row for row in table.grid if row and centre_y(row[0]) <= first]
-    below = [row for row in table.grid if row and centre_y(row[0]) >= last]
+    above = [row for row, y in positioned_rows if y <= first]
+    below = [row for row, y in positioned_rows if y >= last]
     # A cell a rebuilt band now holds is not kept again in a row left as it
     # was. A line goes to a band by its words' middle, a row by its first
     # cell's box, and across a rule that stops short of its column the two

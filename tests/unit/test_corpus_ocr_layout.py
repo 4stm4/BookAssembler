@@ -11,6 +11,23 @@ def _line(text, left, top, right, bottom):
     return {"text": text, "bbox": [left, top, right, bottom]}
 
 
+def test_scanned_standard_masthead_does_not_create_a_table():
+    from src.analyzers.table import TableDetectorAnalyzer
+    from src.krm.models import TableBlock
+
+    source = UnknownBlock(visual_layout=VisualLayout(NormalizedRect(0, 0, 1, 1), page_or_screen_index=0))
+    root = ContainerUnit(children=[source])
+    doc = KnowledgeDocument(root_containers=[root])
+    lines = [_line("ГОСУДАРСТВЕННЫЙ СТАНДАРТ", 70, 72, 920, 91), _line("ГОСТ", 730, 110, 835, 127),
+             _line("Название стандарта", 110, 146, 550, 160), _line("12345–90", 730, 145, 880, 162),
+             _line("Редакция первая", 110, 177, 550, 193), _line("Постановлением утверждён", 70, 290, 920, 312)]
+    assert CorpusOCR()._replace_positioned(source, root, lines, "urn:standard")
+    active = [block for block in root.children if not block.is_tombstoned]
+    assert active[0].metadata["scan_masthead"] and not active[-1].metadata.get("scan_masthead")
+    TableDetectorAnalyzer().run(doc, ReadingGraph(), KnowledgeGraph())
+    assert not any(isinstance(block, TableBlock) for block in root.children)
+
+
 def test_scanned_spread_keeps_the_index_columns_and_facing_answers_separate():
     title = _line("SUBJECT INDEX", 160, 70, 380, 95)
     index_left = [_line(f"Independent index entry {i}", 90, i, 280, i + 12)

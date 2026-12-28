@@ -185,7 +185,8 @@ def _parser_results(store: Store, run: dict, *, include_gold: bool = False):
 
 def _needs_image_review(unit: dict) -> bool:
     return (unit["reason"] is None and unit["review_state"] != "image_verified"
-            and (unit["role"] in {"formula", "table", "exercise"} or unit["text"].rstrip().endswith("-")))
+            and (unit["role"] in {"formula", "table", "exercise"} or "inline_math" in unit.get("review_flags", [])
+                 or unit["text"].rstrip().endswith("-")))
 
 
 def _valid_release_id(value: str) -> bool:
@@ -324,7 +325,7 @@ def corpus_router(bridge, serialize):
                         return {"run_id": key}
                     if (sha, index) in completed:
                         continue
-                    identity = [sha, index, "extract.v2", build_revision, fitz.VersionBind, "tess-rus-eng"]
+                    identity = [sha, index, "extract.v4", build_revision, fitz.VersionBind, "tess-rus-eng"]
                     if vision:
                         identity.append(vision.cache_identity)
                     cache_key = digest(identity)

@@ -1,4 +1,46 @@
 """TableDetector must not tombstone blocks it does not absorb."""
+
+
+def test_ruled_bands_use_first_positioned_cell_and_keep_unplaced_rows():
+    import pymupdf
+
+    from src.analyzers.table.rules import _make_cell, _regrid_ruled_bands
+    from src.krm.models import NormalizedRect, TableBlock, TableCell, VisualLayout
+
+    placeholder = TableCell()
+    positioned = [placeholder, _make_cell("Heading", NormalizedRect(.16, .20, .35, .30), None, 0)]
+    table = TableBlock(grid=[positioned], visual_layout=VisualLayout(NormalizedRect(.1, .1, .9, .8)),
+                       metadata={"column_rule_x": [.5], "rule_y": [.15, .45, .8]})
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=300, height=300)
+        page.insert_text((48, 85), "Heading")
+        _regrid_ruled_bands(page, table)
+        assert table.grid == [positioned]
+        table.grid.append([TableCell()])
+        _regrid_ruled_bands(page, table)
+        assert len(table.grid) == 2
+
+
+def test_scan_words_separate_values_crossing_a_printed_rule():
+    import pymupdf
+
+    from src.analyzers.table.rules import _cell_text_of, _make_cell, _split_cells_at_rules
+    from src.krm.models import NormalizedRect, TableBlock, VisualLayout
+
+    joined = _make_cell("7,5 | 6,1", NormalizedRect(.2, .3, .8, .4), None, 0)
+    header = _make_cell("Minimum depth", NormalizedRect(.3, .16, .7, .23), None, 0)
+    table = TableBlock(grid=[[header], [joined]], row_count=2, column_count=1,
+                       visual_layout=VisualLayout(NormalizedRect(.15, .1, .85, .5)), metadata={"column_rule_x": [.5]})
+    words = [(0.2, .3, .28, .4, "7,5", 0, 0, 0), (.49, .3, .51, .4, "|", 0, 0, 1),
+             (.72, .3, .8, .4, "6,1", 0, 0, 2),
+             (.30, .16, .46, .23, "Minimum", 1, 0, 0), (.55, .16, .70, .23, "depth", 1, 0, 1)]
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=300, height=200)
+        page.draw_line((150, 58), (150, 90), width=1)
+        _split_cells_at_rules(page, table, words)
+    assert [_cell_text_of(cell) for cell in table.grid[0]] == ["Minimum depth"]
+    assert [_cell_text_of(cell) for cell in table.grid[1]] == ["7,5", "6,1"]
+    assert table.column_count == 2
 class TestRejectedRunKeepsBlocks:
     """RFC 0001 §2.4: tombstoning is for content absorbed elsewhere.
 
