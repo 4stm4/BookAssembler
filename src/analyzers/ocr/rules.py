@@ -76,6 +76,8 @@ def _rect_from(
         y1 = float(raw[3]) / sy
     except (TypeError, ValueError):
         return None
+    if not all(v == v and abs(v) != float("inf") for v in (x0, y0, x1, y1)):
+        return None
     if x1 < x0:
         x0, x1 = x1, x0
     if y1 < y0:

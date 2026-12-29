@@ -456,10 +456,13 @@ def _translated(node: Any, fallback: str, target_lang: str) -> str:
         txt = str(seg["target_text"])
         if is_ocr_no_text_response(txt):
             return fallback
-        if len(fallback) <= 120 and _SELF_CORRECT_OUT.search(txt):
-            cleaned = _SELF_CORRECT_OUT.sub("", txt).strip()
-            if cleaned:
-                txt = cleaned
+        if len(fallback) <= 120 and _SELF_CORRECT_OUT.search(txt) and not _SELF_CORRECT_OUT.search(fallback):
+            from src.assembler.translator import _is_reviewed
+
+            if not _is_reviewed(seg):
+                cleaned = _SELF_CORRECT_OUT.sub("", txt).strip()
+                if cleaned:
+                    txt = cleaned
         return _short_ru_fallback(txt, target_lang)
     return _short_ru_fallback(fallback, target_lang)
 

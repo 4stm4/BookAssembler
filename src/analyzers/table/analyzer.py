@@ -291,6 +291,7 @@ def _merge_orphan_rows(grid: List[List["TableCell"]]) -> List[List["TableCell"]]
         _fold_into(target_cell, grid[i][0], above=nearest > i)
         orphan_indices.add(i)
 
+    placed: Dict[int, "TableCell"] = {}
     for i, target, _ in insertions:
         orphan_cell = grid[i][0]
         # A column the row left empty takes one cell: a second orphan of
@@ -303,14 +304,16 @@ def _merge_orphan_rows(grid: List[List["TableCell"]]) -> List[List["TableCell"]]
         if held is None:
             grid[target].append(orphan_cell)
             grid[target].sort(key=_cell_x0)
+            placed[i] = orphan_cell
         else:
             _fold_into(held, orphan_cell, above=_cell_y0(orphan_cell) < _cell_y0(held))
+            placed[i] = held
         orphan_indices.add(i)
     # A span is only right once every row between the two it covers is
     # gone - otherwise it would reach over a row that stayed.
     for i, above, below in insertions:
         if below is not None and all(k in orphan_indices for k in range(above + 1, below)):
-            grid[i][0].row_span = 2
+            placed[i].row_span = 2
 
     if not orphan_indices:
         return grid
@@ -638,14 +641,18 @@ class TableDetectorAnalyzer(BaseAnalyzer):
         table.row_count = len(grid)
         table.column_count = max((len(r) for r in grid), default=0)
         table.span_map = _build_span_map(grid)
-        boxes = [c.visual_layout.bounding_box for r in grid for c in r if c.visual_layout]
-        table.visual_layout = VisualLayout(
-            bounding_box=NormalizedRect(
-                x0=min(b.x0 for b in boxes), y0=min(b.y0 for b in boxes),
-                x1=max(b.x1 for b in boxes), y1=max(b.y1 for b in boxes),
-            ),
-            page_or_screen_index=table.visual_layout.page_or_screen_index,
-        )
+        boxes = [
+            c.visual_layout.bounding_box for r in grid for c in r
+            if c.visual_layout and c.visual_layout.bounding_box is not None
+        ]
+        if boxes:
+            table.visual_layout = VisualLayout(
+                bounding_box=NormalizedRect(
+                    x0=min(b.x0 for b in boxes), y0=min(b.y0 for b in boxes),
+                    x1=max(b.x1 for b in boxes), y1=max(b.y1 for b in boxes),
+                ),
+                page_or_screen_index=table.visual_layout.page_or_screen_index,
+            )
         for b in taken:
             b.is_tombstoned = True
             if not b.metadata:
@@ -1109,7 +1116,8 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                     if (
                         not getattr(header_block, "is_tombstoned", False)
                         and not _is_scan_prose(header_block)
-                        and isinstance(header_block, (ParagraphBlock, UnknownBlock))
+                        and type(header_block) in (ParagraphBlock, UnknownBlock)
+                        and _page_idx(header_block) == _page_idx(table)
                     ):
                         header_row = _header_row_for_block(header_block)
                         if header_row is not None:
@@ -1137,7 +1145,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                             table.grid.insert(0, header_row)
                             table.row_count = len(table.grid)
                             table.column_count = max(table.column_count, len(header_row))
-                            if header_boxes and table.visual_layout:
+                            if header_boxes and table.visual_layout and table.visual_layout.bounding_box is not None:
                                 old = table.visual_layout.bounding_box
                                 table.visual_layout = VisualLayout(
                                     bounding_box=NormalizedRect(

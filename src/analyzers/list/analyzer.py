@@ -120,7 +120,7 @@ class ListDetectorAnalyzer(BaseAnalyzer):
             buffer.clear()
 
         for child in container.children:
-            if isinstance(child, (ParagraphBlock, UnknownBlock)) and not child.is_tombstoned:
+            if type(child) in (ParagraphBlock, UnknownBlock) and not child.is_tombstoned:
                 text = _first_span_text(child)
                 classified = _classify_marker(text) if text else None
                 if classified:
@@ -140,7 +140,7 @@ class ListDetectorAnalyzer(BaseAnalyzer):
         tombstoned (RFC 0001 SS2.4)."""
         out: List[BaseKRMNode] = []
         for child in children:
-            items = (_items_in_block(child) if isinstance(child, (ParagraphBlock, UnknownBlock))
+            items = (_items_in_block(child) if type(child) in (ParagraphBlock, UnknownBlock)
                      and not child.is_tombstoned else None)
             if not items:
                 out.append(child)

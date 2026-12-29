@@ -111,14 +111,29 @@ class ModelPool:
                 raise Abandoned(task)
             extra: Dict[str, Any] = {"max_new_tokens": max_new_tokens} if max_new_tokens else {}
             extra["timeout"] = timeout
+            prev_task = getattr(self, "_active_infer", None)
+            if prev_task is not None and not prev_task.done():
+                raise asyncio.TimeoutError(
+                    f"Previous inference is still unwinding; refusing concurrent {task}"
+                )
+            task_coro = asyncio.create_task(
+                loader.infer(image_png, task, prompt=prompt, **extra)
+            )
+            self._active_infer = task_coro
             try:
                 result = await asyncio.wait_for(
-                    loader.infer(image_png, task, prompt=prompt, **extra),
+                    asyncio.shield(task_coro),
                     timeout=timeout + 5,
                 )
             except asyncio.TimeoutError:
+                task_coro.add_done_callback(
+                    lambda t: None if t.cancelled() else t.exception()
+                )
                 log.error("ModelPool: %s inference timed out after %ds", task, timeout)
                 raise
+            finally:
+                if task_coro.done():
+                    self._active_infer = None
         self._last_used[loader.name] = time.time()
         return result
 

@@ -51,11 +51,13 @@ class BlockClassifierAnalyzer(BaseAnalyzer):
             self._process_container(container)
 
     def _process_container(self, container: ContainerUnit) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         for child in list(container.children):
             if isinstance(child, ContainerUnit):
                 self._process_container(child)
                 continue
-            if not isinstance(child, (ParagraphBlock, UnknownBlock)) or child.is_tombstoned:
+            if type(child) not in (ParagraphBlock, UnknownBlock) or child.is_tombstoned:
                 continue
             text = _get_text(child)
             child.classification_confidence = _classify_paragraph_confidence(text)

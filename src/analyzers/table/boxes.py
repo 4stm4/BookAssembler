@@ -138,7 +138,10 @@ def _baselines(np, dark, cell: "BoxCell", z: float, inset: float) -> List[float]
     and 5pt over its foot."""
     x0, y0, x1, y1 = (int(v * z) for v in cell.rect)
     pad = int(inset)
-    density = dark[y0 + pad:y1 - pad, x0 + pad:x1 - pad].mean(axis=1)
+    region = dark[y0 + pad:y1 - pad, x0 + pad:x1 - pad]
+    if region.size == 0:
+        return []
+    density = region.mean(axis=1)
     out = []
     for a, b in _runs(np, density > 0, 2):
         band = density[a:b]

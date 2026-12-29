@@ -74,9 +74,10 @@ class ReadingOrderAnalyzer(BaseAnalyzer):
                 analyzer_name=self.manifest.name,
             )
 
-        # CAPTION_FLOW for figures with captions
+        # CAPTION_FLOW for figures with captions (only when target is live)
+        live_ids = {leaf.id for leaf in leaves}
         for leaf in leaves:
-            if isinstance(leaf, FigureBlock) and leaf.caption_id:
+            if isinstance(leaf, FigureBlock) and leaf.caption_id and leaf.caption_id in live_ids:
                 rg.add_step(
                     leaf.id,
                     leaf.caption_id,
@@ -85,8 +86,10 @@ class ReadingOrderAnalyzer(BaseAnalyzer):
                     analyzer_name=self.manifest.name,
                 )
 
-        # FOOTNOTE_FLOW
+        # FOOTNOTE_FLOW (only when target footnote is live)
         for block_id, footnote_id in footnote_refs:
+            if footnote_id not in live_ids:
+                continue
             rg.add_step(
                 block_id,
                 footnote_id,

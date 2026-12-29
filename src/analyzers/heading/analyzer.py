@@ -122,10 +122,21 @@ class HeadingAnalyzer(BaseAnalyzer):
         # A scanned page's block is judged by its print (PrintedLinesAnalyzer)
         # - OCR's sizes say nothing of it: a diagram's label it sized 10.8pt
         # on a 7.6pt page came out a heading - and ranked by its print.
-        page_lines = [(id(b), line) for b in live for line in _printed(b)]
-        printed_headings = [b for b in live if _printed(b) and _is_printed_heading(
-            b, _printed_under(live, position[id(b)] + 1), body,
-            [line for owner, line in page_lines if owner != id(b)])]
+        lines_by_page: Dict[Any, List[Tuple[int, Dict[str, Any]]]] = {}
+        for b in live:
+            bid = id(b)
+            for line in _printed(b):
+                lines_by_page.setdefault(line.get("page"), []).append((bid, line))
+        printed_headings = []
+        for b in live:
+            plines = _printed(b)
+            if not plines:
+                continue
+            bid = id(b)
+            pg = plines[0].get("page")
+            others = [line for owner, line in lines_by_page.get(pg, ()) if owner != bid]
+            if _is_printed_heading(b, _printed_under(live, position[bid] + 1), body, others):
+                printed_headings.append(b)
         printed_ids = {id(b) for b in printed_headings}
         levels = printed_levels(printed_headings, body)
 

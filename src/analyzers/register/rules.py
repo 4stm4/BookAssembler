@@ -69,9 +69,19 @@ def _read_frame(np, dark, top: int, bottom: int, left: int, right: int):
 
     if not side(left) or not side(right):
         return None
-    inner = slice(left + reach + 1, right - reach)
-    top_rows = [r for r in range(top - reach, top + reach + 1) if dark[r, inner].mean() >= _RULE_COVER]
-    bottom_rows = [r for r in range(bottom - reach, bottom + reach + 1) if dark[r, inner].mean() >= _RULE_COVER]
+    h, _w = dark.shape
+    lo_c, hi_c = max(0, left + reach + 1), max(0, right - reach)
+    if lo_c >= hi_c:
+        return None
+    inner = slice(lo_c, hi_c)
+    top_rows = [
+        r for r in range(max(0, top - reach), min(h, top + reach + 1))
+        if dark[r, inner].size > 0 and dark[r, inner].mean() >= _RULE_COVER
+    ]
+    bottom_rows = [
+        r for r in range(max(0, bottom - reach), min(h, bottom + reach + 1))
+        if dark[r, inner].size > 0 and dark[r, inner].mean() >= _RULE_COVER
+    ]
     if not top_rows or not bottom_rows:
         return None
     under, over = max(top_rows) + 1, min(bottom_rows) - 1

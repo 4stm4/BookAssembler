@@ -778,7 +778,7 @@ def _cleaned(reply: str, original: str) -> str:
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.I | re.S).strip()
     text = re.sub(r"^```\w*\s*|\s*```$", "", text).strip()
     text = re.sub(r"^(?:translation|перевод)\s*:\s*", "", text, flags=re.I).strip()
-    if len(original) <= 120 and _SELF_CORRECT.search(text):
+    if len(original) <= 120 and _SELF_CORRECT.search(text) and not _SELF_CORRECT.search(original):
         candidate = _SELF_CORRECT.sub("", text).strip()
         if candidate:
             text = candidate

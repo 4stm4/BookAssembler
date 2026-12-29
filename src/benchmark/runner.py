@@ -111,10 +111,14 @@ def _collect_container_text(container: ContainerUnit) -> List[str]:
     """
     Recursively collects all text from a ContainerUnit.
     """
+    if getattr(container, "is_tombstoned", False):
+        return []
     texts: List[str] = []
     if container.title:
         texts.append(container.title)
     for child in container.children:
+        if getattr(child, "is_tombstoned", False):
+            continue
         if isinstance(child, ContainerUnit):
             texts.extend(_collect_container_text(child))
         elif isinstance(child, BaseKRMNode):
@@ -140,8 +144,12 @@ def _collect_container_tables(container: ContainerUnit) -> List[Dict[str, Any]]:
     """
     Recursively collects TableBlock structures from a ContainerUnit.
     """
+    if getattr(container, "is_tombstoned", False):
+        return []
     tables: List[Dict[str, Any]] = []
     for child in container.children:
+        if getattr(child, "is_tombstoned", False):
+            continue
         if isinstance(child, ContainerUnit):
             tables.extend(_collect_container_tables(child))
         elif isinstance(child, TableBlock):

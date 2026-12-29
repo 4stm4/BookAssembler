@@ -44,6 +44,8 @@ class CaptionAnalyzer(BaseAnalyzer):
             self._process_container(container)
 
     def _process_container(self, container: ContainerUnit) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         # Tag example containers
         if _EXAMPLE_HEADING_RE.match(container.title or ""):
             container.semantic_type = "example"
@@ -53,13 +55,13 @@ class CaptionAnalyzer(BaseAnalyzer):
             container.update_confidence()
 
         for child in list(container.children):
-            if isinstance(child, ContainerUnit):
+            if isinstance(child, ContainerUnit) and not getattr(child, "is_tombstoned", False):
                 self._process_container(child)
 
         replacements: Dict[int, CaptionBlock] = {}
 
         for idx, child in enumerate(container.children):
-            if not isinstance(child, (ParagraphBlock, UnknownBlock)) or child.is_tombstoned:
+            if type(child) not in (ParagraphBlock, UnknownBlock) or child.is_tombstoned:
                 # A tombstoned block was removed by an earlier analyzer
                 # (ephemera, table absorption, …); reclassifying it here would
                 # resurrect it and trip the No Silent Deletions guard

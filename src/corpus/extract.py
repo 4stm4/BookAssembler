@@ -236,7 +236,9 @@ def _math_spread(path, page, region, lines, cut):
 def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None = None) -> tuple[str, dict]:
     image = _ocr_image(path, page, region, 2500, 3.4)
     raw = image.samples
-    ink = sum(value < 96 for value in raw[::4])
+    # Check the darkest byte across all channels (in C via min) so faint scans
+    # or thin strokes between stride-4 offsets are never dropped as blank.
+    ink = bool(raw) and min(raw) < 224
     png = image.tobytes("png")
     details = {"image_sha256": hashlib.sha256(png).hexdigest(), "width": image.width, "height": image.height,
                "backend": "tesseract", "language": "rus+eng"}

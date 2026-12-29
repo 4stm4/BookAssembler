@@ -59,11 +59,13 @@ class ProperNounExtractorAnalyzer(BaseAnalyzer):
         kg: KnowledgeGraph,
         seen: Dict[str, str],
     ) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         for child in container.children:
             if isinstance(child, ContainerUnit):
                 self._process(child, kg, seen)
                 continue
-            if not isinstance(child, (ParagraphBlock, UnknownBlock)) or child.is_tombstoned:
+            if type(child) not in (ParagraphBlock, UnknownBlock) or child.is_tombstoned:
                 continue
 
             text = block_text(child)

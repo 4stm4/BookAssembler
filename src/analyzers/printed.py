@@ -1144,6 +1144,8 @@ def settle_page(lines: List[Dict[str, Any]]) -> None:
         if len(same) < 3:
             continue
         usual = sorted(l["size"] for l in same)[len(same) // 2]
+        if usual <= 0.0:
+            continue
         for line in same:
             reach = _SAME_SIZE_TEXT if len(line["text"].split()) > _TEXT_WORDS else _SAME_SIZE
             if abs(line["size"] / usual - 1.0) < reach:
@@ -1630,6 +1632,8 @@ def _process_page_items(
 ) -> List[Tuple[int, Dict[str, Any]]]:
     """Measure, settle, fit, detect misreads, and serialize all items on a single page."""
     pw, ph = page.rect.width, page.rect.height
+    if pw <= 0.0 or ph <= 0.0:
+        return []
     page_words = page.get_text("words")
     pix_src = page.get_displaylist() if hasattr(page, "get_displaylist") else page
 

@@ -185,6 +185,10 @@ def _resolve_pages(entries: List[TocEntryBlock], headings: Dict[str, ContainerUn
         if e.target_page is not None or not e.page_label:
             continue
         if _ARABIC_RE.match(e.page_label) and shift:
-            e.target_page = int(e.page_label) + shift.most_common(1)[0][0]
+            resolved = int(e.page_label) + shift.most_common(1)[0][0]
+            if resolved >= 0:
+                e.target_page = resolved
         elif (m := _CHAPTER_PAGE_RE.match(e.page_label)) and m.group(1) in chapter_shift:
-            e.target_page = int(m.group(2)) + chapter_shift[m.group(1)].most_common(1)[0][0]
+            resolved = int(m.group(2)) + chapter_shift[m.group(1)].most_common(1)[0][0]
+            if resolved >= 0:
+                e.target_page = resolved

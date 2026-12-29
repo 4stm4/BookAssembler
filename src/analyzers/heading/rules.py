@@ -378,7 +378,12 @@ def _collect_containers(
     containers: List[ContainerUnit], result: List[ContainerUnit]
 ) -> None:
     for c in containers:
+        if getattr(c, "is_tombstoned", False):
+            continue
         result.append(c)
-        child_containers = [ch for ch in c.children if isinstance(ch, ContainerUnit)]
+        child_containers = [
+            ch for ch in c.children
+            if isinstance(ch, ContainerUnit) and not getattr(ch, "is_tombstoned", False)
+        ]
         if child_containers:
             _collect_containers(child_containers, result)

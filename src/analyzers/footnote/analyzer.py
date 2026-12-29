@@ -57,9 +57,11 @@ class FootnoteDetectorAnalyzer(BaseAnalyzer):
 
         def walk(nodes: List[Any]) -> None:
             for n in nodes:
+                if getattr(n, "is_tombstoned", False):
+                    continue
                 if isinstance(n, ContainerUnit):
                     walk(n.children)
-                elif isinstance(n, (ParagraphBlock, UnknownBlock)) and not n.is_tombstoned:
+                elif type(n) in (ParagraphBlock, UnknownBlock):
                     s = font_size(n)
                     if s:
                         sizes.append(round(s, 1))
@@ -70,6 +72,8 @@ class FootnoteDetectorAnalyzer(BaseAnalyzer):
         return Counter(sizes).most_common(1)[0][0]
 
     def _process(self, container: ContainerUnit, small_threshold: Optional[float]) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         for child in container.children:
             if isinstance(child, ContainerUnit):
                 self._process(child, small_threshold)
@@ -106,7 +110,10 @@ class FootnoteDetectorAnalyzer(BaseAnalyzer):
                 new_children.append(child)
                 continue
 
-            body_text = (remainder + _full_text(child)[len(text):]).strip()
+            full = _full_text(child)
+            pos = full.find(text) if text else -1
+            tail = full[pos + len(text):] if pos >= 0 else ""
+            body_text = (remainder + tail).strip()
             if not body_text:
                 body_text = remainder.strip()
             cls_conf = 0.85 if font_is_footnote else 0.75

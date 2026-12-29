@@ -19,6 +19,8 @@ def _collect_spans(doc: KnowledgeDocument) -> List[SpanUnit]:
     spans: List[SpanUnit] = []
 
     def _walk(node: BaseKRMNode) -> None:
+        if getattr(node, "is_tombstoned", False):
+            return
         if isinstance(node, SpanUnit):
             spans.append(node)
         elif isinstance(node, ContainerUnit):

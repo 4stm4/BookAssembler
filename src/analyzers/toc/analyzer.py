@@ -120,6 +120,8 @@ def _lines(
             style = vl.style or bvl.style
             size = float(getattr(style, "font_size_pt", 0.0) or 0.0) if style else 0.0
             r = vl.bounding_box
+            if r is None:
+                continue
             page = vl.page_or_screen_index
             pages.setdefault(page, []).append(
                 Line(idx, text, r.x0, r.y0, r.x1, r.y1, size, page, b)

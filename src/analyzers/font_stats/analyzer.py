@@ -84,8 +84,10 @@ class FontStatsAnalyzer(BaseAnalyzer):
     ) -> None:
         for node in containers:
             if isinstance(node, ContainerUnit):
+                if getattr(node, "is_tombstoned", False):
+                    continue
                 for child in node.children:
-                    if isinstance(child, (ParagraphBlock, UnknownBlock)) and not child.is_tombstoned:
+                    if type(child) in (ParagraphBlock, UnknownBlock) and not child.is_tombstoned:
                         fp = _extract_font(child)
                         if fp:
                             results.append((child, fp))

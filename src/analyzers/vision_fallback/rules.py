@@ -45,24 +45,27 @@ def _page_crop_b64(doc: KnowledgeDocument, block: Any) -> Optional[str]:
     try:
         import fitz  # type: ignore[import-untyped]
         pdf = fitz.open(source)
-        if page_idx >= len(pdf):
+        try:
+            if page_idx < 0 or page_idx >= len(pdf):
+                return None
+            page = pdf[page_idx]
+            pw, ph = page.rect.width, page.rect.height
+            margin = 0.02
+            clip = fitz.Rect(
+                max(0, bb.x0 - margin) * pw,
+                max(0, bb.y0 - margin) * ph,
+                min(1, bb.x1 + margin) * pw,
+                min(1, bb.y1 + margin) * ph,
+            ) & page.rect
+            if clip.is_empty:
+                return None
+            pix = page.get_pixmap(clip=clip, dpi=150)
+        finally:
             pdf.close()
-            return None
-        page = pdf[page_idx]
-        pw, ph = page.rect.width, page.rect.height
-        margin = 0.02
-        clip = fitz.Rect(
-            max(0, bb.x0 - margin) * pw,
-            max(0, bb.y0 - margin) * ph,
-            min(1, bb.x1 + margin) * pw,
-            min(1, bb.y1 + margin) * ph,
-        )
-        pix = page.get_pixmap(clip=clip, dpi=150)
         # The size every vision request is held to (source_io): a full-width
         # paragraph at 150 dpi is ~840 px, and past ~900 px Qwen2.5-VL did not
         # answer in 180 s — this call waits 30.
         img_bytes = pixmap_to_jpeg(pix)
-        pdf.close()
         return base64.b64encode(img_bytes).decode()
     except Exception as e:
         log.debug("Could not crop page region: %s", e)

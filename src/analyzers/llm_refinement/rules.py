@@ -41,13 +41,14 @@ def _call_ollama(prompt: str, host: Optional[str] = None,
 def _parse_llm_response(text: str) -> List[Dict[str, Any]]:
     if not text:
         return []
-    match = re.search(r"\[.*\]", text, re.DOTALL)
-    if not match:
-        return []
-    try:
-        results = json.loads(match.group())
-        if isinstance(results, list):
-            return results
-    except json.JSONDecodeError:
-        pass
+    decoder = json.JSONDecoder()
+    pos = text.find("[")
+    while pos != -1:
+        try:
+            results, _ = decoder.raw_decode(text, pos)
+            if isinstance(results, list) and (not results or all(isinstance(item, dict) for item in results)):
+                return results
+        except json.JSONDecodeError:
+            pass
+        pos = text.find("[", pos + 1)
     return []

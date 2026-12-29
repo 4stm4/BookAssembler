@@ -50,6 +50,8 @@ class BibliographyDetectorAnalyzer(BaseAnalyzer):
             self._walk(root)
 
     def _walk(self, container: ContainerUnit) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         if _is_bib_container(container):
             container.semantic_type = "bibliography"
             self._promote_children(container)

@@ -1674,7 +1674,9 @@ def _bold_words(page, words: List[Any]) -> Dict[int, bool]:
     region = pymupdf.Rect(
         min(w[0] for w in words), min(w[1] for w in words),
         max(w[2] for w in words), max(w[3] for w in words),
-    )
+    ) & page.rect
+    if region.is_empty:
+        return {}
     pix = page.get_pixmap(matrix=pymupdf.Matrix(_STROKE_ZOOM, _STROKE_ZOOM), clip=region)
     arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
     ink = arr[:, :, :3].mean(axis=2) < _RULE_INK_LEVEL
@@ -1770,6 +1772,8 @@ def _ink_words(page, line: List[Any]) -> List[Tuple[float, float]]:
     import numpy as np
     import pymupdf
     boxes = [(w[0], w[2]) for w in line]
+    if len(line) < 2:
+        return boxes
     heights = sorted(w[3] - w[1] for w in line)
     usual = heights[len(heights) // 2]
     fair = [w for w in line if w[3] - w[1] <= _TALL_WORD * usual] or line
@@ -1779,7 +1783,7 @@ def _ink_words(page, line: List[Any]) -> List[Tuple[float, float]]:
     reach = max(2.0, _WORD_REACH * usual)
     clip = pymupdf.Rect(min(w[0] for w in line) - reach, min(w[1] for w in fair),
                         max(w[2] for w in line) + reach, max(w[3] for w in fair)) & page.rect
-    if clip.is_empty or len(line) < 2:
+    if clip.is_empty:
         return boxes
     pix = page.get_pixmap(matrix=pymupdf.Matrix(_WORD_ZOOM, _WORD_ZOOM), clip=clip, colorspace=pymupdf.csGRAY)
     grey = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
@@ -2657,7 +2661,11 @@ def _measure_leader_grid(np, pymupdf, page, table) -> bool:
     else:
         # whole-pitch steps only: a missing dot doubles one, a speck halves it
         fair = [d for d in steps if 0.75 * pitch <= d <= 1.25 * pitch]
+        if not fair:
+            return False
         pitch = sum(fair) / len(fair)
+    if pitch <= 0.0:
+        return False
     angles = [2 * np.pi * (x % pitch) / pitch for xs in centres for x in xs]
     phase = (np.arctan2(np.mean(np.sin(angles)), np.mean(np.cos(angles))) % (2 * np.pi)) / (2 * np.pi) * pitch
     table.metadata["leader_pitch"] = pitch / pw
@@ -2729,8 +2737,10 @@ def _drop_leaders(np, pymupdf, page, table) -> int:
                 text=" ".join(w[4] for w in rest))])])]
             cell.visual_layout = VisualLayout(
                 bounding_box=NormalizedRect(
-                    x0=min(w[0] for w in rest) / pw, y0=min(w[1] for w in rest) / ph,
-                    x1=max(w[2] for w in rest) / pw, y1=max(w[3] for w in rest) / ph,
+                    x0=max(0.0, min(1.0, min(w[0] for w in rest) / pw)),
+                    y0=max(0.0, min(1.0, min(w[1] for w in rest) / ph)),
+                    x1=max(0.0, min(1.0, max(w[2] for w in rest) / pw)),
+                    y1=max(0.0, min(1.0, max(w[3] for w in rest) / ph)),
                 ),
                 page_or_screen_index=cell.visual_layout.page_or_screen_index,
                 style=cell.visual_layout.style,
@@ -2825,19 +2835,31 @@ def _reseat_stacked_lines(np, pymupdf, page, table) -> int:
             mine, h = baseline(line_rect, lines[-1])
             first = min(below, key=lambda c: _cell_x0(c))
             theirs, _ = baseline(rect_of(first), _cell_text_of(first).split("\n")[0])
-            if mine is None or theirs is None or abs(mine - theirs) > _SAME_BASELINE * h:
+            if mine is None or theirs is None or not h or abs(mine - theirs) > _SAME_BASELINE * h:
                 continue
             keep = "\n".join(lines[:-1])
             kept_rect = pymupdf.Rect(box.x0, box.y0, box.x1, min(box.y1, line_rect.y0))
+            if kept_rect.y1 <= kept_rect.y0:
+                continue
             cell.content = [ParagraphBlock(inlines=[TextLineInline(spans=[StyledTextSpan(text=keep)])])]
             cell.visual_layout = VisualLayout(
-                bounding_box=NormalizedRect(x0=kept_rect.x0 / pw, y0=kept_rect.y0 / ph,
-                                            x1=kept_rect.x1 / pw, y1=kept_rect.y1 / ph),
+                bounding_box=NormalizedRect(
+                    x0=max(0.0, min(1.0, kept_rect.x0 / pw)),
+                    y0=max(0.0, min(1.0, kept_rect.y0 / ph)),
+                    x1=max(0.0, min(1.0, kept_rect.x1 / pw)),
+                    y1=max(0.0, min(1.0, kept_rect.y1 / ph)),
+                ),
                 page_or_screen_index=cell.visual_layout.page_or_screen_index,
                 style=cell.visual_layout.style,
             )
-            new = _make_cell(lines[-1], NormalizedRect(x0=line_rect.x0 / pw, y0=line_rect.y0 / ph,
-                                                       x1=line_rect.x1 / pw, y1=line_rect.y1 / ph),
+            new = _make_cell(
+                lines[-1],
+                NormalizedRect(
+                    x0=max(0.0, min(1.0, line_rect.x0 / pw)),
+                    y0=max(0.0, min(1.0, line_rect.y0 / ph)),
+                    x1=max(0.0, min(1.0, line_rect.x1 / pw)),
+                    y1=max(0.0, min(1.0, line_rect.y1 / ph)),
+                ),
                              cell.visual_layout.style, cell.visual_layout.page_or_screen_index)
             grid[i + 1].append(new)
             grid[i + 1].sort(key=_cell_x0)

@@ -1,6 +1,6 @@
 """index: The analyzer itself: orchestration and KRM writes."""
 
-from src.analyzers.access import first_span_text
+from src.analyzers.access import block_text
 from typing import Any, Dict, List, Optional
 from src.analyzers.base import (
     AnalyzerManifest,
@@ -50,11 +50,13 @@ class IndexDetectorAnalyzer(BaseAnalyzer):
             self._process(root)
 
     def _process(self, container: ContainerUnit) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         for child in container.children:
             if isinstance(child, ContainerUnit):
                 self._process(child)
 
-        if not _INDEX_TITLE_RE.match(container.title.strip()):
+        if not _INDEX_TITLE_RE.match((container.title or "").strip()):
             return
 
         new_children: List[Any] = []
@@ -69,7 +71,7 @@ class IndexDetectorAnalyzer(BaseAnalyzer):
                 new_children.append(child)
                 continue
 
-            text = first_span_text(child)
+            text = block_text(child)
             m = _INDEX_ENTRY_RE.match(text) if text else None
             if not m:
                 new_children.append(child)

@@ -140,13 +140,16 @@ class VisionFallbackAnalyzer(BaseAnalyzer):
     ) -> None:
         for node in containers:
             if isinstance(node, ContainerUnit):
+                if getattr(node, "is_tombstoned", False):
+                    continue
                 for child in node.children:
+                    if getattr(child, "is_tombstoned", False):
+                        continue
                     if isinstance(child, FormulaBlock):
                         if (child.metadata or {}).get("needs_vision_ocr"):
                             formulas.append(child)
-                    elif isinstance(child, (ParagraphBlock, UnknownBlock)):
+                    elif type(child) in (ParagraphBlock, UnknownBlock):
                         if child.classification_confidence < VISION_CONFIDENCE_THRESHOLD:
-                            if not child.is_tombstoned:
-                                low_conf.append(child)
+                            low_conf.append(child)
                     elif isinstance(child, ContainerUnit):
                         self._collect_targets([child], formulas, low_conf)

@@ -76,10 +76,13 @@ def _join(container: ContainerUnit) -> None:
             prev = None
             continue
         if prev is not None and continues(prev, child):
-            a, b = prev.visual_layout.bounding_box, child.visual_layout.bounding_box
+            pvl, cvl = prev.visual_layout, child.visual_layout
+            a = pvl.bounding_box if pvl else None
+            b = cvl.bounding_box if cvl else None
             prev.inlines = list(prev.inlines or []) + list(child.inlines or [])
-            prev.visual_layout.bounding_box = NormalizedRect(
-                min(a.x0, b.x0), min(a.y0, b.y0), max(a.x1, b.x1), max(a.y1, b.y1))
+            if a is not None and b is not None and pvl is not None:
+                pvl.bounding_box = NormalizedRect(
+                    min(a.x0, b.x0), min(a.y0, b.y0), max(a.x1, b.x1), max(a.y1, b.y1))
             printed = list((prev.metadata or {}).get("printed_lines") or []) + \
                 list((child.metadata or {}).get("printed_lines") or [])
             if printed:

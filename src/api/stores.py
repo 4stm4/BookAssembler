@@ -10,6 +10,7 @@ Kept out of app.py so it imports without FastAPI (and its optional deps).
 import json
 import logging
 import os
+import threading
 from collections import OrderedDict
 from typing import Any, Iterator, List, Tuple
 
@@ -22,17 +23,20 @@ class BoundedLRU(OrderedDict):
     def __init__(self, max_size: int) -> None:
         super().__init__()
         self._max = max_size
+        self._lock = threading.RLock()
 
     def __setitem__(self, key: Any, value: Any) -> None:
-        super().__setitem__(key, value)
-        self.move_to_end(key)
-        while len(self) > self._max:
-            self.popitem(last=False)
+        with self._lock:
+            super().__setitem__(key, value)
+            self.move_to_end(key)
+            while len(self) > self._max:
+                self.popitem(last=False)
 
     def get(self, key: Any, default: Any = None) -> Any:
-        if key in self:
-            self.move_to_end(key)
-        return super().get(key, default)
+        with self._lock:
+            if key in self:
+                self.move_to_end(key)
+            return super().get(key, default)
 
 
 class DocStore:
@@ -49,25 +53,28 @@ class DocStore:
         self._rebuild = rebuild_fn
         self._max = max_resident
         self._resident: "OrderedDict[str, Any]" = OrderedDict()
+        self._lock = threading.RLock()
 
     def _path(self, job_id: str) -> str:
         return os.path.join(self._dir, f"{os.path.basename(job_id)}.json")
 
     def _keep(self, job_id: str, doc: Any) -> None:
-        self._resident[job_id] = doc
-        self._resident.move_to_end(job_id)
-        while len(self._resident) > self._max:
-            self._resident.popitem(last=False)
+        with self._lock:
+            self._resident[job_id] = doc
+            self._resident.move_to_end(job_id)
+            while len(self._resident) > self._max:
+                self._resident.popitem(last=False)
 
     def get(self, job_id: str, default: Any = None) -> Any:
-        if job_id in self._resident:
-            self._resident.move_to_end(job_id)
-            return self._resident[job_id]
+        with self._lock:
+            if job_id in self._resident:
+                self._resident.move_to_end(job_id)
+                return self._resident[job_id]
         path = self._path(job_id)
         if not os.path.isfile(path):
             return default
         try:
-            with open(path) as fh:
+            with open(path, encoding="utf-8") as fh:
                 doc = self._rebuild(json.load(fh))
         except Exception:
             log.exception("Failed to load persisted document '%s'", job_id)
@@ -79,16 +86,22 @@ class DocStore:
         self._keep(job_id, doc)
 
     def __contains__(self, job_id: str) -> bool:
-        return job_id in self._resident or os.path.isfile(self._path(job_id))
+        with self._lock:
+            if job_id in self._resident:
+                return True
+        return os.path.isfile(self._path(job_id))
 
     def __delitem__(self, job_id: str) -> None:
-        self._resident.pop(job_id, None)
+        with self._lock:
+            self._resident.pop(job_id, None)
 
     def all_ids(self) -> List[str]:
-        ids = list(self._resident.keys())
+        with self._lock:
+            resident_keys = set(self._resident.keys())
+            ids = list(self._resident.keys())
         try:
             for fn in sorted(os.listdir(self._dir)):
-                if fn.endswith(".json") and fn[:-5] not in self._resident:
+                if fn.endswith(".json") and fn[:-5] not in resident_keys:
                     ids.append(fn[:-5])
         except OSError:
             pass

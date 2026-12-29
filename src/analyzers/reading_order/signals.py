@@ -4,7 +4,28 @@ These are the attributes by which the entity is recognised. The methods
 that apply them live in rules.py; reading KRM nodes lives in access.py.
 """
 
-from src.krm.models import BaseKRMNode, CalloutBlock, CaptionBlock, CodeBlock, ContainerUnit, FigureBlock, FootnoteRefSpan, FormulaBlock, InlineUnit, KnowledgeDocument, ListBlock, ParagraphBlock, StructuralUnit, TableBlock
+from src.krm.models import (
+    AlgorithmBlock,
+    BaseKRMNode,
+    BibEntryBlock,
+    CalloutBlock,
+    CaptionBlock,
+    CodeBlock,
+    ContainerUnit,
+    FigureBlock,
+    FootnoteBlock,
+    FootnoteRefSpan,
+    FormulaBlock,
+    IndexEntryBlock,
+    InlineUnit,
+    KnowledgeDocument,
+    ListBlock,
+    ParagraphBlock,
+    SidebarBlock,
+    StructuralUnit,
+    TableBlock,
+    TocEntryBlock,
+)
 
 # Blocks that occupy a position in the main reading flow. Lists, captions and
 # callouts belong here: a document that declares them (DOCX, HTML) otherwise
@@ -20,4 +41,10 @@ _LEAF_TYPES = (
     ListBlock,
     CaptionBlock,
     CalloutBlock,
+    AlgorithmBlock,
+    SidebarBlock,
+    IndexEntryBlock,
+    BibEntryBlock,
+    FootnoteBlock,
+    TocEntryBlock,
 )

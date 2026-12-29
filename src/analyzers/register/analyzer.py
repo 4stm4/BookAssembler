@@ -64,12 +64,17 @@ class RegisterAnalyzer(BaseAnalyzer):
             source.close()
 
     def _process(self, container: ContainerUnit, source, np, pymupdf) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         for child in container.children:
             if isinstance(child, ContainerUnit):
                 self._process(child, source, np, pymupdf)
-        pages = sorted({c.visual_layout.page_or_screen_index for c in _text(container)})
+        pages = sorted({
+            p for c in _text(container)
+            if (p := getattr(c.visual_layout, "page_or_screen_index", None)) is not None
+        })
         for page_index in pages:
-            if page_index is None or page_index >= source.page_count:
+            if page_index < 0 or page_index >= source.page_count:
                 continue
             page = source[page_index]
             pix = page.get_pixmap(matrix=pymupdf.Matrix(ZOOM, ZOOM))
@@ -118,7 +123,11 @@ class RegisterAnalyzer(BaseAnalyzer):
                 block.metadata = {**(block.metadata or {}), "tombstone_reason": "merged_into_table"}
                 continue
             block.inlines = rest
-            boxes = [il.visual_layout.bounding_box for il in rest if getattr(il, "visual_layout", None)]
+            boxes = [
+                il.visual_layout.bounding_box
+                for il in rest
+                if getattr(il, "visual_layout", None) and il.visual_layout.bounding_box is not None
+            ]
             if boxes:
                 block.visual_layout.bounding_box = NormalizedRect(
                     min(b.x0 for b in boxes), min(b.y0 for b in boxes),

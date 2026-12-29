@@ -72,6 +72,8 @@ class CitationLinkerAnalyzer(BaseAnalyzer):
         bib_map: Dict[str, str],
         bib_blocks: List[BibEntryBlock],
     ) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         for child in container.children:
             if isinstance(child, ContainerUnit):
                 self._collect_bibs(child, kg, bib_map, bib_blocks)
@@ -92,11 +94,13 @@ class CitationLinkerAnalyzer(BaseAnalyzer):
         kg: KnowledgeGraph,
         bib_map: Dict[str, str],
     ) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         for child in container.children:
             if isinstance(child, ContainerUnit):
                 self._link_citations(child, kg, bib_map)
                 continue
-            if not isinstance(child, (ParagraphBlock, UnknownBlock)) or child.is_tombstoned:
+            if type(child) not in (ParagraphBlock, UnknownBlock) or child.is_tombstoned:
                 continue
             text = block_text(child)
             for m in _CITE_RE.finditer(text):
