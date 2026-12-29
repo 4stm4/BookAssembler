@@ -1187,7 +1187,8 @@ def _snap_row_to_columns(
     """
     body_x0s = sorted(
         c.visual_layout.bounding_box.x0
-        for r in grid for c in r if c.visual_layout
+        for r in grid for c in r
+        if c.visual_layout and c.visual_layout.bounding_box is not None
     )
     if not body_x0s:
         return row
@@ -1212,7 +1213,10 @@ def _snap_row_to_columns(
         cell.metadata["printed_x"] = [box.x0, box.x1]
         cell.visual_layout = VisualLayout(
             bounding_box=NormalizedRect(
-                x0=nearest, y0=box.y0, x1=nearest + box.width, y1=box.y1,
+                x0=max(0.0, min(1.0, nearest)),
+                y0=box.y0,
+                x1=max(0.0, min(1.0, nearest + box.width)),
+                y1=box.y1,
             ),
             page_or_screen_index=vl.page_or_screen_index,
             style=vl.style,
@@ -2751,7 +2755,11 @@ def _drop_leaders(np, pymupdf, page, table) -> int:
             holder = next((c for c, ws in zip(cells, found) if ws and any(w is last[0] for w, _ in ws)), None)
             if holder is not None and holder in keep and _cell_text_of(holder).strip() == last[0][4]:
                 b = holder.visual_layout.bounding_box
-                holder.visual_layout.bounding_box = dataclass_replace(b, x0=moved.x0 / pw, x1=moved.x1 / pw)
+                holder.visual_layout.bounding_box = dataclass_replace(
+                    b,
+                    x0=max(0.0, min(1.0, moved.x0 / pw)),
+                    x1=max(0.0, min(1.0, moved.x1 / pw)),
+                )
                 changed += 1
     if changed:
         table.column_count = max((sum(cell.col_span for cell in r) for r in table.grid), default=0)
@@ -2864,6 +2872,9 @@ def _reseat_stacked_lines(np, pymupdf, page, table) -> int:
             grid[i + 1].append(new)
             grid[i + 1].sort(key=_cell_x0)
             moved += 1
+    if moved:
+        table.column_count = max((sum(cell.col_span for cell in r) for r in grid), default=0)
+        table.span_map = _build_span_map(grid)
     return moved
 
 

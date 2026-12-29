@@ -147,7 +147,9 @@ class DiagramDetectorAnalyzer(BaseAnalyzer):
         blocks = self._blocks.get(page, [])
         texts = [b for b, _ in blocks if _is_text(b)]
         sizes = sorted(l.get("size") or 0.0 for b in texts for l in (b.metadata or {}).get("printed_lines") or [])
-        if self._source is None or page >= self._source.page_count or not sizes:
+        if self._source is None or page < 0 or page >= self._source.page_count or not sizes:
+            return None
+        if self._source[page].rect.width <= 0 or self._source[page].rect.height <= 0:
             return None
         try:
             import cv2
@@ -297,20 +299,21 @@ class DiagramDetectorAnalyzer(BaseAnalyzer):
         # read as letters - the figure's where they stand among its labels
         drawn: List[Tuple[ParagraphBlock, ContainerUnit, str, Tuple[float, float, float, float]]] = []
         prose: List[Tuple[float, float, float, float]] = []
+        caption_block = None
         caption_size = 0.0
         # A real caption is short ("Figure 2-11 Data-related addressing modes"),
         # not an in-text reference ("Figure 2-5 shows how a program's code …").
         for block, _parent in items:
             txt = _text_of(block)
             if txt and _RE_FIGURE_CAPTION.match(txt) and len(txt.split()) <= 10:
-                caption_text, caption_box, caption_size = txt, _bbox_of(block), _size_of(block)
+                caption_block, caption_text, caption_box, caption_size = block, txt, _bbox_of(block), _size_of(block)
                 break
         for block, parent in items:
             txt = _text_of(block)
             if not txt:
                 continue
             bb = _bbox_of(block)
-            if not bb or txt == caption_text:
+            if not bb or block is caption_block:
                 # the caption is a block of its own, set as it printed
                 continue
             width = bb[2] - bb[0]
@@ -366,12 +369,16 @@ class DiagramDetectorAnalyzer(BaseAnalyzer):
             labels += [(b, parent, "", _bbox_of(b)) for b, parent in self._blocks.get(page, [])
                        if isinstance(b, (CodeBlock, FormulaBlock)) and inside(_bbox_of(b))]
             ink = None
-            if self._source is not None and page < self._source.page_count:
-                import numpy as np
-                import pymupdf
-                taken = {id(l[0]) for l in labels}
-                masks = [_bbox_of(b) for b, _ in self._blocks.get(page, []) if id(b) not in taken]
-                ink = figure_ink(np, pymupdf, self._source[page], area, [m for m in masks if m])
+            if self._source is not None and 0 <= page < self._source.page_count:
+                try:
+                    import numpy as np
+                    import pymupdf
+                except ImportError:
+                    np = pymupdf = None
+                if np is not None and pymupdf is not None:
+                    taken = {id(l[0]) for l in labels}
+                    masks = [_bbox_of(b) for b, _ in self._blocks.get(page, []) if id(b) not in taken]
+                    ink = figure_ink(np, pymupdf, self._source[page], area, [m for m in masks if m])
             if ink is not None:
                 region = NormalizedRect(*ink["box"])
         else:

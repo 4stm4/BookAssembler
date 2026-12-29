@@ -117,14 +117,15 @@ def drawings(strokes: List[Box], text: Sequence[Box], gap: Tuple[float, float]) 
     another or side by side with none of the page's text (text, its boxes)
     between them."""
     parts = _linked(strokes, lambda a, b: near(a, b, gap))
+    boxes = [over([strokes[k] for k in part]) for part in parts]
     merged = True
     while merged:
         merged = False
-        boxes = [over([strokes[k] for k in part]) for part in parts]
         for i in range(len(parts)):
             j = next((j for j in range(i + 1, len(parts)) if _nothing_between(boxes[i], boxes[j], text)), None)
             if j is not None:
                 parts[i] += parts.pop(j)
+                boxes[i] = over([boxes[i], boxes.pop(j)])
                 merged = True
                 break
     return parts

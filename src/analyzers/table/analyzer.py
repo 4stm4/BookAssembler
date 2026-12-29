@@ -477,10 +477,10 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                         walk(child)
                 pages = sorted({
                     _page_idx(c) or 0 for c in container.children
-                    if isinstance(c, (ParagraphBlock, UnknownBlock)) and not c.is_tombstoned and _bbox(c) is not None
+                    if type(c) in (ParagraphBlock, UnknownBlock) and not c.is_tombstoned and _bbox(c) is not None
                 })
                 for page_index in pages:
-                    if page_index < source.page_count:
+                    if 0 <= page_index < source.page_count:
                         self._box_table_on(container, page_index, np, pymupdf, source[page_index])
             for root in doc.root_containers:
                 walk(root)
@@ -488,14 +488,16 @@ class TableDetectorAnalyzer(BaseAnalyzer):
             source.close()
 
     def _box_table_on(self, container: ContainerUnit, page_index: int, np, pymupdf, page) -> None:
+        pw, ph = page.rect.width, page.rect.height
+        if pw <= 0 or ph <= 0:
+            return
         grid = _box_grid(np, pymupdf, page)
         if grid is None:
             return
-        pw, ph = page.rect.width, page.rect.height
         x0, y0, x1, y1 = grid.xs[0] / pw, grid.ys[0] / ph, grid.xs[-1] / pw, grid.ys[-1] / ph
         inside = [
             idx for idx, c in enumerate(container.children)
-            if isinstance(c, (ParagraphBlock, UnknownBlock)) and not c.is_tombstoned
+            if type(c) in (ParagraphBlock, UnknownBlock) and not c.is_tombstoned
             and not _is_scan_prose(c)
             and (_page_idx(c) or 0) == page_index and _bbox(c) is not None
             and x0 <= (_bbox(c).x0 + _bbox(c).x1) / 2 <= x1 and y0 <= (_bbox(c).y0 + _bbox(c).y1) / 2 <= y1
@@ -551,7 +553,11 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                 for child in list(container.children):
                     if isinstance(child, TableBlock) and not child.is_tombstoned and not _is_box_table(child):
                         page_index = _page_idx(child) or 0
-                        if child.visual_layout and page_index < source.page_count:
+                        if (
+                            child.visual_layout
+                            and child.visual_layout.bounding_box is not None
+                            and 0 <= page_index < source.page_count
+                        ):
                             self._absorb_into(container, child, np, pymupdf, source[page_index])
             for root in doc.root_containers:
                 walk(root)
@@ -719,7 +725,9 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                 if vl is None or vl.bounding_box is None:
                     continue
                 page_index = vl.page_or_screen_index or 0
-                if page_index >= source.page_count:
+                if not (0 <= page_index < source.page_count):
+                    continue
+                if source[page_index].rect.width <= 0 or source[page_index].rect.height <= 0:
                     continue
                 # the page its print was read off: every place in it is a
                 # share of that page, and the builder sets it by it
@@ -1009,12 +1017,20 @@ class TableDetectorAnalyzer(BaseAnalyzer):
         children = container.children
         i = 0
         while i < len(children):
-            if not isinstance(children[i], TableBlock) or _is_box_table(children[i]):
+            if (
+                not isinstance(children[i], TableBlock)
+                or getattr(children[i], "is_tombstoned", False)
+                or _is_box_table(children[i])
+            ):
                 i += 1
                 continue
             base = children[i]
             merged_grid: List[List[TableCell]] = list(base.grid)
-            boxes = [c.visual_layout.bounding_box for r in merged_grid for c in r if c.visual_layout]
+            boxes = [
+                c.visual_layout.bounding_box
+                for r in merged_grid for c in r
+                if c.visual_layout and c.visual_layout.bounding_box is not None
+            ]
             consumed: List[int] = []
             # A short line only counts as a stray row when another table
             # fragment follows it: held here until one does, dropped if the
@@ -1145,6 +1161,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                             table.grid.insert(0, header_row)
                             table.row_count = len(table.grid)
                             table.column_count = max(table.column_count, len(header_row))
+                            table.span_map = _build_span_map(table.grid)
                             if header_boxes and table.visual_layout and table.visual_layout.bounding_box is not None:
                                 old = table.visual_layout.bounding_box
                                 table.visual_layout = VisualLayout(

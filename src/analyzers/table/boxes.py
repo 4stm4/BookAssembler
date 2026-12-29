@@ -71,17 +71,27 @@ def _runs(np, line, min_len: int) -> List[Tuple[int, int]]:
 def _segments(np, mask, min_len: int) -> List[Tuple[float, int, int]]:
     """Long runs along a mask's rows, those of neighbouring rows that
     overlap joined into one: (row, start, end), the row their mean."""
-    found: List[List[float]] = []          # [row sum, count, start, end, last row]
+    active: List[List[float]] = []          # [row sum, count, start, end, last row]
+    done: List[List[float]] = []
     for y, line in enumerate(mask):
+        if active:
+            keep: List[List[float]] = []
+            for seg in active:
+                if y - seg[4] <= 2:
+                    keep.append(seg)
+                else:
+                    done.append(seg)
+            active = keep
         for a, b in _runs(np, line, min_len):
-            for seg in found:
-                if y - seg[4] <= 2 and a < seg[3] and b > seg[2]:
+            for seg in active:
+                if a < seg[3] and b > seg[2]:
                     seg[0] += y
                     seg[1] += 1
                     seg[2], seg[3], seg[4] = min(seg[2], a), max(seg[3], b), y
                     break
             else:
-                found.append([y, 1, a, b, y])
+                active.append([y, 1, a, b, y])
+    found = done + active
     return [(s[0] / s[1], int(s[2]), int(s[3])) for s in found]
 
 
@@ -376,7 +386,12 @@ def _table_from_box_grid(grid: BoxGrid, page_idx: int, pw: float, ph: float) -> 
             col_span=box.col_span,
             content=[ParagraphBlock(inlines=[TextLineInline(spans=[StyledTextSpan(text=_cell_lines(box.words))])])],
             visual_layout=VisualLayout(
-                bounding_box=NormalizedRect(x0=x0 / pw, y0=y0 / ph, x1=x1 / pw, y1=y1 / ph),
+                bounding_box=NormalizedRect(
+                    x0=max(0.0, min(1.0, x0 / pw)),
+                    y0=max(0.0, min(1.0, y0 / ph)),
+                    x1=max(0.0, min(1.0, x1 / pw)),
+                    y1=max(0.0, min(1.0, y1 / ph)),
+                ),
                 page_or_screen_index=page_idx, style=style,
             ),
             border_top=box.ruled[0], border_right=box.ruled[1],
@@ -396,7 +411,12 @@ def _table_from_box_grid(grid: BoxGrid, page_idx: int, pw: float, ph: float) -> 
         row_count=len(rows),
         column_count=len(xs) - 1,
         visual_layout=VisualLayout(
-            bounding_box=NormalizedRect(x0=xs[0] / pw, y0=ys[0] / ph, x1=xs[-1] / pw, y1=ys[-1] / ph),
+            bounding_box=NormalizedRect(
+                x0=max(0.0, min(1.0, xs[0] / pw)),
+                y0=max(0.0, min(1.0, ys[0] / ph)),
+                x1=max(0.0, min(1.0, xs[-1] / pw)),
+                y1=max(0.0, min(1.0, ys[-1] / ph)),
+            ),
             page_or_screen_index=page_idx,
         ),
         span_map=span_map,

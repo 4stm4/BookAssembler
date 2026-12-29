@@ -250,17 +250,18 @@ def likeness(np, pymupdf, print_mask, text: str, fontname: str) -> float:
     (FACES) - covers the print: the overlap of their ink, each cut to its
     own extent and scaled onto the print's. 0 where the file is missing."""
     doc = pymupdf.open()
-    page = doc.new_page(width=40 * len(text) + 40, height=80)
-    if fontname.endswith(".otf"):
-        path = _font_file(fontname)
-        if not path:
-            doc.close()
-            return 0.0
-        page.insert_font(fontname="F", fontfile=path)
-        fontname = "F"
-    page.insert_text((10, 50), text, fontsize=30, fontname=fontname)
-    mask = ink_mask(np, page.get_pixmap())
-    doc.close()
+    try:
+        page = doc.new_page(width=40 * len(text) + 40, height=80)
+        if fontname.endswith(".otf"):
+            path = _font_file(fontname)
+            if not path:
+                return 0.0
+            page.insert_font(fontname="F", fontfile=path)
+            fontname = "F"
+        page.insert_text((10, 50), text, fontsize=30, fontname=fontname)
+        mask = ink_mask(np, page.get_pixmap())
+    finally:
+        doc.close()
     if mask is None:
         return 0.0
     h, w = print_mask.shape
@@ -1053,7 +1054,10 @@ def settle_page(lines: List[Dict[str, Any]]) -> None:
     def kind(text: str) -> int:
         if not any(ch.islower() for ch in text):
             return 2
-        return 1 if next(ch for ch in text if ch.isalpha()).isupper() else 0
+        first_alpha = next((ch for ch in text if ch.isalpha()), None)
+        if first_alpha is None:
+            return 2
+        return 1 if first_alpha.isupper() else 0
 
     def glyphs(text: str) -> int:
         return sum(ch.isalnum() for ch in text)
@@ -1713,7 +1717,11 @@ def read_printed_lines(
     by_page: Dict[int, List[Tuple[int, str, Any, str]]] = {}
     for item_idx, (owner, part, page_index, box, text) in enumerate(items):
         owners.append(owner)
-        if page_index is None or page_index >= source.page_count:
+        if (
+            not isinstance(page_index, int)
+            or isinstance(page_index, bool)
+            or not (0 <= page_index < source.page_count)
+        ):
             continue
         by_page.setdefault(page_index, []).append((item_idx, part, box, text))
 

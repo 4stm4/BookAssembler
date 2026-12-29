@@ -52,12 +52,27 @@ def _has_ocr_column_rules(block: ParagraphBlock | UnknownBlock) -> bool:
         words = (inline.metadata or {}).get("source_words") or []
         if not words:
             continue
-        text_boxes = [word["bbox"] for word in words if any(char.isalnum() for char in word["text"])]
+        text_boxes = [
+            word["bbox"] for word in words
+            if isinstance(word, dict)
+            and isinstance(word.get("text"), str)
+            and isinstance(word.get("bbox"), (list, tuple))
+            and len(word["bbox"]) == 4
+            and any(char.isalnum() for char in word["text"])
+        ]
         if len(text_boxes) < 2:
             continue
         height = median(box[3] - box[1] for box in text_boxes)
-        bars = [word["bbox"] for word in words if word["text"] == "|"
-                and word["bbox"][3] - word["bbox"][1] >= 1.4 * height]
+        if height <= 0:
+            continue
+        bars = [
+            word["bbox"] for word in words
+            if isinstance(word, dict)
+            and word.get("text") == "|"
+            and isinstance(word.get("bbox"), (list, tuple))
+            and len(word["bbox"]) == 4
+            and word["bbox"][3] - word["bbox"][1] >= 1.4 * height
+        ]
         ordered = sorted(words, key=lambda word: word["bbox"][0])
         if len(bars) >= 2 and any(right["bbox"][0] - left["bbox"][2] >= .06
                                   for left, right in zip(ordered, ordered[1:])):
