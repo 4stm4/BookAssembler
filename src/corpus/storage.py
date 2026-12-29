@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -18,37 +19,56 @@ class Conflict(ValueError):
 class Store:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
+        self._schema_ready = False
+        self._init_lock = threading.Lock()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.directory / "catalog.sqlite3", timeout=10, isolation_level=None)
+        if not self._schema_ready:
+            with self._init_lock:
+                if not self._schema_ready:
+                    connection.execute("PRAGMA journal_mode=WAL")
+                    connection.executescript("""
+                        CREATE TABLE IF NOT EXISTS work (
+                            id TEXT PRIMARY KEY, kind TEXT NOT NULL, request_id TEXT NOT NULL,
+                            signature TEXT NOT NULL, body BLOB NOT NULL, UNIQUE(kind, request_id)
+                        );
+                        CREATE TABLE IF NOT EXISTS page (
+                            run_id TEXT NOT NULL, sha TEXT NOT NULL, number INTEGER NOT NULL, body BLOB NOT NULL,
+                            PRIMARY KEY(run_id, sha, number)
+                        );
+                        CREATE TABLE IF NOT EXISTS page_attempt (
+                            run_id TEXT NOT NULL, sha TEXT NOT NULL, number INTEGER NOT NULL,
+                            attempt INTEGER NOT NULL, result BLOB NOT NULL,
+                            PRIMARY KEY(run_id, sha, number, attempt)
+                        );
+                        CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, body BLOB NOT NULL);
+                        CREATE TABLE IF NOT EXISTS split_history (
+                            family TEXT PRIMARY KEY, split TEXT NOT NULL, release TEXT NOT NULL
+                        );
+                        CREATE TABLE IF NOT EXISTS source_family (sha TEXT PRIMARY KEY, family TEXT NOT NULL);
+                        CREATE TABLE IF NOT EXISTS review_batch (
+                            run_id TEXT NOT NULL, id TEXT NOT NULL, signature TEXT NOT NULL, result BLOB NOT NULL,
+                            PRIMARY KEY(run_id, id)
+                        );
+                        CREATE TABLE IF NOT EXISTS publication (id TEXT PRIMARY KEY, receipt BLOB NOT NULL);
+                    """)
+                    self._schema_ready = True
+        return connection
+
+    @contextmanager
+    def read_transaction(self):
+        connection = self._connect()
+        try:
+            yield connection
+        finally:
+            connection.close()
 
     @contextmanager
     def transaction(self):
-        self.directory.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.directory / "catalog.sqlite3", timeout=10, isolation_level=None)
+        connection = self._connect()
         try:
-            connection.executescript("""
-                CREATE TABLE IF NOT EXISTS work (
-                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, request_id TEXT NOT NULL,
-                    signature TEXT NOT NULL, body BLOB NOT NULL, UNIQUE(kind, request_id)
-                );
-                CREATE TABLE IF NOT EXISTS page (
-                    run_id TEXT NOT NULL, sha TEXT NOT NULL, number INTEGER NOT NULL, body BLOB NOT NULL,
-                    PRIMARY KEY(run_id, sha, number)
-                );
-                CREATE TABLE IF NOT EXISTS page_attempt (
-                    run_id TEXT NOT NULL, sha TEXT NOT NULL, number INTEGER NOT NULL,
-                    attempt INTEGER NOT NULL, result BLOB NOT NULL,
-                    PRIMARY KEY(run_id, sha, number, attempt)
-                );
-                CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, body BLOB NOT NULL);
-                CREATE TABLE IF NOT EXISTS split_history (
-                    family TEXT PRIMARY KEY, split TEXT NOT NULL, release TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS source_family (sha TEXT PRIMARY KEY, family TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS review_batch (
-                    run_id TEXT NOT NULL, id TEXT NOT NULL, signature TEXT NOT NULL, result BLOB NOT NULL,
-                    PRIMARY KEY(run_id, id)
-                );
-                CREATE TABLE IF NOT EXISTS publication (id TEXT PRIMARY KEY, receipt BLOB NOT NULL);
-            """)
             connection.execute("BEGIN IMMEDIATE")
             yield connection
             connection.commit()
@@ -70,11 +90,11 @@ class Store:
         db.execute("UPDATE work SET body=? WHERE id=?", (canonical(record), record["id"]))
 
     def get(self, key: str, kind: str) -> dict:
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             return self.read(db, key, kind)
 
     def work_list(self, kind: str) -> list[dict]:
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             return [json.loads(body) for (body,) in db.execute(
                 "SELECT body FROM work WHERE kind=? ORDER BY rowid DESC", (kind,),
             )]
@@ -140,22 +160,24 @@ class Store:
             return True
 
     def cached_page(self, key: str) -> dict | None:
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             row = db.execute("SELECT body FROM cache WHERE key=?", (key,)).fetchone()
             return json.loads(row[0]) if row else None
 
     def pages(self, run_id: str):
-        with self.transaction() as db:
-            rows = db.execute("SELECT sha,number,body FROM page WHERE run_id=? ORDER BY sha,number", (run_id,))
-            for sha, number, body in rows:
-                yield sha, number, json.loads(body)
+        with self.read_transaction() as db:
+            rows = db.execute(
+                "SELECT sha,number,body FROM page WHERE run_id=? ORDER BY sha,number", (run_id,),
+            ).fetchall()
+        for sha, number, body in rows:
+            yield sha, number, json.loads(body)
 
     def page_count(self, run_id: str) -> int:
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             return db.execute("SELECT count(*) FROM page WHERE run_id=?", (run_id,)).fetchone()[0]
 
     def attempt_history(self, run_id: str) -> list[dict]:
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             return [{"source_sha256": sha, "page_index": index, "attempt": attempt, **json.loads(result)}
                     for sha, index, attempt, result in db.execute(
                 "SELECT sha,number,attempt,result FROM page_attempt WHERE run_id=? ORDER BY attempt,sha,number",

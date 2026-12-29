@@ -1,6 +1,7 @@
 """Run the Runner as `python -m src.agents.runner`."""
 
 import logging
+import os
 
 import uvicorn
 
@@ -15,6 +16,11 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     cfg = RunnerConfig()
+    if os.environ.get("KAE_AGENT_ALLOW_INSECURE_NO_AUTH") != "1" and not cfg.token:
+        raise SystemExit(
+            "KAE_RUNNER_TOKEN is required "
+            "(set KAE_AGENT_ALLOW_INSECURE_NO_AUTH=1 only for local dev)"
+        )
     # cfg.loaders comes from KAE_RUNNER_LOADERS (e.g. "qwen_vl"). Empty →
     # EchoLoader default is picked inside create_app so a bare `python -m
     # src.agents.runner` still boots on a CPU-only host for smoke checks.

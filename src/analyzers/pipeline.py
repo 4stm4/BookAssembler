@@ -120,6 +120,11 @@ class GuardedKnowledgeGraph(KnowledgeGraph):
             raise SecurityViolationError("Analyzer lacks KGPermission.READ permission.")
         return self._target.get_entity(entity_id)
 
+    def iter_entities(self) -> List[KGEntityNode]:
+        if KGPermission.READ not in self._permissions:
+            raise SecurityViolationError("Analyzer lacks KGPermission.READ permission.")
+        return self._target.iter_entities()
+
     def add_edge(
         self,
         source_id: str,
@@ -413,6 +418,9 @@ class PipelineRunner:
                     krm_before, self._krm_signatures(doc), manifest
                 )
             except SecurityViolationError:
+                self._restore_state(doc, doc_snap)
+                self._restore_state(rg, rg_snap)
+                self._restore_state(kg, kg_snap)
                 del doc_snap, rg_snap, kg_snap
                 raise
             except Exception as exc:

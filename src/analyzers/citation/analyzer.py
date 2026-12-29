@@ -118,7 +118,7 @@ class CitationLinkerAnalyzer(BaseAnalyzer):
     ) -> None:
         person_entities = {
             e.canonical_name: e.id
-            for e in kg._entities.values()
+            for e in kg.iter_entities()
             if e.entity_type == EntityType.PERSON and e.canonical_name
         }
         if not person_entities:

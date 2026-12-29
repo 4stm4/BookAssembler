@@ -60,7 +60,7 @@ def clamp_priority(task: str, proposed: Optional[int]) -> Priority:
     cap = MAX_PRIORITY.get(task, Priority.BULK)
     if proposed is None:
         return cap
-    return Priority(max(int(proposed), int(cap)))
+    return Priority(min(max(int(proposed), int(cap)), int(Priority.BULK)))
 
 
 def validate_payload(task: str, has_image: bool,

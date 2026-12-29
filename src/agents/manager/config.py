@@ -25,7 +25,7 @@ def _env_list(name: str, default: List[str]) -> List[str]:
 @dataclass(frozen=True)
 class ManagerConfig:
     # Public endpoint
-    host: str = os.environ.get("KAE_MANAGER_HOST", "0.0.0.0")
+    host: str = os.environ.get("KAE_MANAGER_HOST", "127.0.0.1")
     port: int = _env_int("KAE_MANAGER_PORT", 8080)
 
     # Auth (Bearer token)

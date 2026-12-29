@@ -56,6 +56,7 @@ class _Line:
     page_text: bool = False
     body_row: bool = False
     small: bool = False
+    note_size: bool = False
 
     @property
     def fixed(self) -> bool:
@@ -199,7 +200,11 @@ class DiagramDetectorAnalyzer(BaseAnalyzer):
             before = area
             gap = between(area, _bbox_of(caption)) if caption is not None else None
             for line in lines:
-                noted = gap is not None and holds(gap, line.box)
+                noted = gap is not None and holds(gap, line.box) and (
+                    line.small
+                    or not line.body_row
+                    or sum(1 for o in own if o.fixed and not o.small and o.body_row) < NOTE_LINES
+                )
                 if line.caption or (line.fixed and not noted) or any(line is o for o in own):
                     continue
                 if illustrated and not holds(strokes, line.box):
@@ -492,9 +497,15 @@ def _page_lines(np, ink: PageInk, page: int, blocks: List[Tuple[Any, ContainerUn
         size = next((pl.get("size") or 0.0 for pl in (line.block.metadata or {}).get("printed_lines") or []
                      if holds(line.box, tuple(pl["box"]))), 0.0)
         line.small = is_small(size, ink.em, height, body_tall, line.text)
+        line.note_size = bool(size and ink.em and size < NOTE_SIZE * ink.em)
         reads = _word_char_ratio(line.text) >= MIN_WORD_CHAR_RATIO
+        wire_small = (
+            line.small
+            and _RE_WIRE_RUN.search(line.text) is not None
+            and (not reads or sum(c.isalnum() for c in line.text) < len(line.text) * 0.65)
+        )
         line.body_row = (width >= ink.ems(BODY_ROW_EMS)[0] and len(line.text) >= PROSE_LINE_CHARS
-                         and not (line.small and _RE_WIRE_RUN.search(line.text))
+                         and not wire_small
                          and (len(line.text.split()) > MAX_LABEL_WORDS or
                               sum(char.isalnum() for char in line.text) >= PROSE_LINE_CHARS * 0.75))
         line.page_text = line.caption or line.body_row or (reads and not line.small)
@@ -535,7 +546,11 @@ def _caption_by(box: Box, lines: List[_Line]) -> Optional[Any]:
         return None
     gap, nearest = min(stretches, key=lambda found: found[0][3] - found[0][1])
     running = [l for l in lines if l.fixed and not l.small and not l.caption and meets(l.box, gap)]
-    return nearest if len(running) <= NOTE_LINES else None
+    small_prose = [
+        l for l in lines
+        if l.fixed and l.small and l.body_row and not l.note_size and not l.caption and meets(l.box, gap)
+    ]
+    return nearest if len(running) <= NOTE_LINES and len(small_prose) <= NOTE_LINES else None
 
 
 def _take_lines(block: Any, taken: List[_Line], reason: str) -> None:

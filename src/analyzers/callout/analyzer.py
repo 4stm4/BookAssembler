@@ -11,6 +11,7 @@ from src.analyzers.base import (
 )
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
+from src.krm.identity import derive_composite_id
 from src.krm.models import (
     CalloutBlock,
     ContainerUnit,
@@ -85,7 +86,9 @@ class CalloutDetectorAnalyzer(BaseAnalyzer):
                 classification_confidence=0.85,
                 confidence_score=min(child.extraction_confidence, 0.85),
             )
-            callout.id = child.id  # RFC 0001 §2.3
+            original_id = child.id
+            callout.id = original_id  # RFC 0001 §2.3
+            child.id = derive_composite_id("callout-body", original_id)
             new_children.append(callout)
 
         container.children = new_children

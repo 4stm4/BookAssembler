@@ -27,7 +27,7 @@ def _cache_dir() -> str:
 def _cache_key(img: Any, labels: List[Dict[str, Any]], backend: str) -> str:
     """Content address of a vectorization: the pixels in, the backend that runs."""
     digest = hashlib.sha256()
-    digest.update(bytes(img.shape))
+    digest.update(json.dumps(list(img.shape)).encode())
     digest.update(img.tobytes())
     digest.update(json.dumps(labels, sort_keys=True, default=str).encode())
     digest.update(backend.encode())

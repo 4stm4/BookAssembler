@@ -1276,7 +1276,10 @@ def create_app() -> FastAPI:
         return doc
 
     def _persist_doc(job_id: str, doc: KnowledgeDocument, analyzed: bool = True) -> None:
-        path = os.path.join(_docs_dir, f"{job_id}.json")
+        safe_job_id = os.path.basename(job_id)
+        if not safe_job_id or safe_job_id in (".", "..") or safe_job_id != job_id:
+            raise ValueError(f"Invalid job_id for persistence: {job_id!r}")
+        path = os.path.join(_docs_dir, f"{safe_job_id}.json")
         data = _serialize_document(doc, for_storage=True)
         data["_source_uri"] = doc.source_uri
         data["_source_type"] = doc.source_type
@@ -1543,13 +1546,15 @@ def create_app() -> FastAPI:
             )
 
         # Find document containing target KRM node
+        target_job_id: Optional[str] = None
         target_doc: Optional[KnowledgeDocument] = None
-        for doc in docs_store.values():
+        for doc_job_id, doc in docs_store.items():
             if hitl_manager._find_node_by_id(doc, task.target_krm_id) is not None:
+                target_job_id = doc_job_id
                 target_doc = doc
                 break
 
-        if target_doc is None:
+        if target_doc is None or target_job_id is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Document containing KRM node '{task.target_krm_id}' not found",
@@ -1561,6 +1566,7 @@ def create_app() -> FastAPI:
             correction_payload=body.correction_payload,
             reviewer_id=body.reviewer_id,
         )
+        _persist_doc(target_job_id, target_doc)
 
         audit_logger.log("HITL_CORRECTION", body.reviewer_id, {
             "task_id": body.task_id,
@@ -1676,7 +1682,13 @@ def create_app() -> FastAPI:
             options=req.options,
         )
 
-        sep_manager.register_provider(config)
+        try:
+            sep_manager.register_provider(config)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
 
         return SEPProviderResponse(
             provider_id=config.provider_id,
@@ -2331,22 +2343,57 @@ def create_app() -> FastAPI:
 
         return await asyncio.to_thread(_render)
 
+    def _validate_agent_host(host: str) -> str:
+        import ipaddress
+        import socket
+        from urllib.parse import urlparse
+
+        parsed = urlparse((host or "").strip())
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise HTTPException(400, "Agent host must be a valid http:// or https:// URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise HTTPException(400, "Userinfo in agent host URL is not allowed")
+        if parsed.port is not None and not (1 <= parsed.port <= 65535):
+            raise HTTPException(400, "Invalid port in agent host URL")
+        hostname = parsed.hostname
+        ip = None
+        try:
+            ip = ipaddress.ip_address(hostname)
+        except ValueError:
+            try:
+                ip = ipaddress.IPv4Address(socket.inet_aton(hostname))
+            except OSError:
+                ip = None
+        if ip is not None and (ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved):
+            raise HTTPException(400, f"Agent host address is not allowed: {hostname}")
+        return host.strip().rstrip("/")
+
+    def _no_redirect_open(req: Any, timeout: float):
+        import urllib.request
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
+
     def _call_infer(host: str, task: str, image_b64: str) -> Optional[str]:
         """POST an image region to a multimodel/got-ocr agent → recognized text."""
         import urllib.request
+        safe_host = _validate_agent_host(host)
         endpoint = "/infer"
         body = json.dumps({"image_b64": image_b64, "task": task}).encode()
         try:
-            req = urllib.request.Request(f"{host}{endpoint}", data=body,
+            req = urllib.request.Request(f"{safe_host}{endpoint}", data=body,
                                          headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=180) as r:
+            with _no_redirect_open(req, timeout=180) as r:
                 return json.loads(r.read()).get("text", "")
         except Exception:
             # Backwards-compat: old GOT-OCR agents expose /ocr instead of /infer.
             try:
-                req = urllib.request.Request(f"{host}/ocr", data=body,
+                req = urllib.request.Request(f"{safe_host}/ocr", data=body,
                                              headers={"Content-Type": "application/json"})
-                with urllib.request.urlopen(req, timeout=180) as r:
+                with _no_redirect_open(req, timeout=180) as r:
                     return json.loads(r.read()).get("text", "")
             except Exception:
                 logging.getLogger(__name__).exception("infer call failed")
@@ -2602,8 +2649,13 @@ def create_app() -> FastAPI:
         doc = _settled_doc(job_id)
         if job_id in translation_runs:
             raise HTTPException(status_code=409, detail="Translation is still running")
+        if not target_lang or "/" in target_lang or "\\" in target_lang or ".." in target_lang:
+            raise HTTPException(status_code=400, detail="Invalid target_lang")
         from src.assembler.translator import assemble_book
+        job_dir = os.path.realpath(_job_dir(job_id))
         output_path = os.path.join(_job_dir(job_id), f"translated_{target_lang.lower()}.pdf")
+        if os.path.commonpath([job_dir, os.path.realpath(output_path)]) != job_dir:
+            raise HTTPException(status_code=400, detail="Invalid target_lang")
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         if ctx is not None:
             await ctx.set_progress(0.2, message="Сборка PDF (XeLaTeX)...")
@@ -2810,14 +2862,20 @@ def create_app() -> FastAPI:
         return defaults
 
     def _save_agents_config(agents: List[Dict[str, str]]) -> None:
-        with open(AGENTS_CONFIG_PATH, "w") as f:
+        os.makedirs(os.path.dirname(AGENTS_CONFIG_PATH) or ".", exist_ok=True)
+        tmp_path = f"{AGENTS_CONFIG_PATH}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(agents, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, AGENTS_CONFIG_PATH)
 
     def _probe_ollama(host: str) -> tuple:
         import urllib.request
         try:
-            req = urllib.request.Request(f"{host}/api/tags")
-            with urllib.request.urlopen(req, timeout=3) as resp:
+            safe_host = _validate_agent_host(host)
+            req = urllib.request.Request(f"{safe_host}/api/tags")
+            with _no_redirect_open(req, timeout=3) as resp:
                 data = json.loads(resp.read())
                 return True, [m["name"] for m in data.get("models", [])]
         except Exception:
@@ -2828,15 +2886,19 @@ def create_app() -> FastAPI:
         Returns (available, models, extra) where extra is any additional health
         payload (for kind=managed: {runner, runner_url, queue_depth}).
         """
+        try:
+            safe_host = _validate_agent_host(host)
+        except HTTPException:
+            return False, [], {}
         if kind == "openai":
             from src.agents.router import _probe_openai
-            ok, models = _probe_openai(host, token)
+            ok, models = _probe_openai(safe_host, token)
             return ok, models, {}
         if kind in ("got-ocr", "multimodel", "managed"):
             import urllib.request
             try:
-                req = urllib.request.Request(f"{host.rstrip('/')}/health")
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                req = urllib.request.Request(f"{safe_host}/health")
+                with _no_redirect_open(req, timeout=5) as resp:
                     data = json.loads(resp.read())
                     tasks = data.get("tasks") or [data.get("model", kind)]
                     extra = {}
@@ -2954,13 +3016,14 @@ def create_app() -> FastAPI:
 
     @app.post("/api/v1/agents/config")
     async def add_agent(body: AgentCreateRequest) -> Dict[str, Any]:
+        safe_host = _validate_agent_host(body.host)
         _validate_agent_credential(body)
         agents = _load_agents_config()
-        if any(a["host"] == body.host for a in agents):
+        if any(a["host"] == safe_host for a in agents):
             raise HTTPException(400, "Agent with this host already exists")
         entry: Dict[str, Any] = {
             "name": body.name,
-            "host": body.host,
+            "host": safe_host,
             "active_model": body.active_model,
             "kind": body.kind,
             "roles": body.roles,
@@ -2973,10 +3036,11 @@ def create_app() -> FastAPI:
 
     @app.put("/api/v1/agents/config")
     async def update_agent(body: AgentCreateRequest) -> Dict[str, Any]:
+        safe_host = _validate_agent_host(body.host)
         _validate_agent_credential(body)
         agents = _load_agents_config()
         for a in agents:
-            if a["host"] == body.host:
+            if a["host"] == safe_host:
                 a["name"] = body.name
                 a["active_model"] = body.active_model
                 a["kind"] = body.kind

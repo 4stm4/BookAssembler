@@ -47,7 +47,7 @@ class PluginRegistry:
     def discover(self) -> List[PluginManifest]:
         return [package.manifest for package in self.discover_packages()]
 
-    def discover_packages(self) -> List[PluginPackage]:
+    def discover_packages(self, *, deduplicate: bool = True) -> List[PluginPackage]:
         if not self._plugins_dir.is_dir():
             return []
         packages: List[PluginPackage] = []
@@ -83,10 +83,11 @@ class PluginRegistry:
             if not manifest.id:
                 log.warning("Plugin manifest %s has no id, skipping", manifest_path)
                 continue
-            if manifest.id in seen_ids:
-                log.warning("Duplicate plugin id %s, skipping %s", manifest.id, entry)
-                continue
-            seen_ids.add(manifest.id)
+            if deduplicate:
+                if manifest.id in seen_ids:
+                    log.warning("Duplicate plugin id %s, skipping %s", manifest.id, entry)
+                    continue
+                seen_ids.add(manifest.id)
             package = PluginPackage(manifest=manifest, path=entry.resolve())
             packages.append(package)
         return packages
@@ -95,7 +96,13 @@ class PluginRegistry:
         self._manifests = {}
         self._packages = {}
         verified: List[PluginPackage] = []
-        for package in self.discover_packages():
+        verified_ids: set[str] = set()
+        # Deduplicate only after signature verification so an unsigned package
+        # sorted earlier cannot shadow a validly signed plugin with the same id.
+        for package in self.discover_packages(deduplicate=False):
+            if package.manifest.id in verified_ids:
+                log.warning("Duplicate verified plugin id %s, skipping %s", package.manifest.id, package.path)
+                continue
             try:
                 files = read_plugin_files(package.path)
                 snapshot_manifest = PluginManifest.from_yaml(
@@ -110,6 +117,7 @@ class PluginRegistry:
                 continue
             if self.verify_and_register(package.manifest, payload):
                 authenticated = PluginPackage(package.manifest, package.path, files)
+                verified_ids.add(package.manifest.id)
                 self._packages[package.manifest.id] = authenticated
                 verified.append(authenticated)
         return verified

@@ -24,7 +24,7 @@ def _env_list(name: str, default: List[str]) -> List[str]:
 
 @dataclass(frozen=True)
 class RunnerConfig:
-    host: str = os.environ.get("KAE_RUNNER_HOST", "0.0.0.0")
+    host: str = os.environ.get("KAE_RUNNER_HOST", "127.0.0.1")
     port: int = _env_int("KAE_RUNNER_PORT", 5005)
 
     # Shared secret with Manager (Bearer) — protects the public tunnel.

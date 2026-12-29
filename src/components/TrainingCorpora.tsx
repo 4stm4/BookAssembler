@@ -123,9 +123,28 @@ export function TrainingCorpora() {
       headers: { 'X-KAE-Corpus-Token': auth, 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    const result = await response.json();
-    if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : JSON.stringify(result.detail));
-    return result as T;
+    const raw = await response.text();
+    let result: { detail?: unknown } | null = null;
+    if (raw) {
+      try {
+        result = JSON.parse(raw) as { detail?: unknown };
+      } catch {
+        result = null;
+      }
+    }
+    if (!response.ok) {
+      const detail = result?.detail;
+      const err = new Error(
+        typeof detail === 'string'
+          ? detail
+          : detail !== undefined
+            ? JSON.stringify(detail)
+            : raw || `HTTP ${response.status}`,
+      ) as Error & { status?: number };
+      err.status = response.status;
+      throw err;
+    }
+    return (result ?? {}) as T;
   }, [auth]);
 
   const work = (operation: () => Promise<void>) => {
@@ -152,11 +171,17 @@ export function TrainingCorpora() {
     if (!auth) return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
+    let stop = false;
     const read = async () => {
-      try { await refresh(); } catch (error) {
+      try {
+        await refresh();
+      } catch (error) {
         if (!disposed) setMessage(String(error));
+        if (typeof error === 'object' && error !== null && 'status' in error && (error as { status?: number }).status === 401) {
+          stop = true;
+        }
       } finally {
-        if (!disposed) timer = setTimeout(() => void read(), 2500);
+        if (!disposed && !stop) timer = setTimeout(() => void read(), 2500);
       }
     };
     void read();

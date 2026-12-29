@@ -14,7 +14,14 @@ Guarantees:
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 from typing import Dict, List, Optional, Tuple
+
+
+def _clamp01(value: float) -> float:
+    if not math.isfinite(value):
+        return 0.0
+    return max(0.0, min(1.0, value))
 
 # Affine rescaling per extraction category (RFC 0017 §3): slope, intercept.
 CATEGORY_RESCALING: Dict[str, Tuple[float, float]] = {
@@ -85,7 +92,7 @@ class ConfidenceCalibrator:
         bin_correct_sums: List[int] = [0] * num_bins
 
         for p, gt in zip(predictions, ground_truth):
-            clamped_p = max(0.0, min(1.0, p))
+            clamped_p = _clamp01(p)
             bin_idx = int(clamped_p * num_bins)
             if bin_idx >= num_bins:
                 bin_idx = num_bins - 1
@@ -131,7 +138,7 @@ class ConfidenceCalibrator:
 
         observed: Dict[float, List[float]] = {}
         for prediction, truth in zip(predictions, ground_truth):
-            score = max(0.0, min(1.0, prediction))
+            score = _clamp01(prediction)
             observed.setdefault(score, []).append(1.0 if truth else 0.0)
         if not observed:
             return []
@@ -164,14 +171,14 @@ class ConfidenceCalibrator:
         (RFC 0017 §3). Uses a fitted isotonic curve when one exists, otherwise
         the shipped affine parameters; unknown categories pass through.
         """
-        raw = max(0.0, min(1.0, raw_confidence))
+        raw = _clamp01(raw_confidence)
 
         curve = self._isotonic.get(category)
         if curve:
             return _interpolate(curve, raw)
 
         slope, intercept = CATEGORY_RESCALING.get(category, (1.0, 0.0))
-        return max(0.0, min(1.0, raw * slope + intercept))
+        return _clamp01(raw * slope + intercept)
 
     @staticmethod
     def calibrate_confidence(
@@ -180,8 +187,10 @@ class ConfidenceCalibrator:
         """
         Applies temperature or offset calibration to raw confidence score, clamping to [0.0, 1.0].
         """
+        if not math.isfinite(raw_confidence) or not math.isfinite(ece_offset):
+            return 0.0
         calibrated = raw_confidence - ece_offset
-        return max(0.0, min(1.0, calibrated))
+        return _clamp01(calibrated)
 
     def calibrate(
         self, raw_confidence: float, ece_offset: float = 0.0

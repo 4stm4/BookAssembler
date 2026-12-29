@@ -232,11 +232,14 @@ def create_app(cfg: Optional[ManagerConfig] = None,
             metrics.observe_queue(inflight_state["n"])
 
         queued_at = time.time()
-        await scheduler.acquire(klass)
-        metrics.observe_queue_wait(int(klass), time.time() - queued_at)
+        acquired = False
         t0 = time.time()
         ok = False
         try:
+            await scheduler.acquire(klass)
+            acquired = True
+            metrics.observe_queue_wait(int(klass), time.time() - queued_at)
+            t0 = time.time()
             client = await orch.ensure_ready()
             text = await client.infer(image_png, task, prompt=prompt,
                                       timeout=cfg.infer_timeout)
@@ -255,15 +258,16 @@ def create_app(cfg: Optional[ManagerConfig] = None,
             log.exception("infer failed")
             raise HTTPException(503, f"Runner error: {e}") from e
         finally:
-            duration = time.time() - t0
-            metrics.record_infer(task, duration, ok)
-            if klass >= Priority.BULK:
-                metrics.bulk_seconds_used += duration
-            if ok:
-                audit.infer_completed(task,
-                                      duration_ms=int(duration * 1000),
-                                      bytes_in=len(image_png or b""))
-            await scheduler.release(klass)
+            if acquired:
+                duration = time.time() - t0
+                metrics.record_infer(task, duration, ok)
+                if klass >= Priority.BULK:
+                    metrics.bulk_seconds_used += duration
+                if ok:
+                    audit.infer_completed(task,
+                                          duration_ms=int(duration * 1000),
+                                          bytes_in=len(image_png or b""))
+                await scheduler.release(klass)
             async with inflight_lock:
                 inflight_state["n"] -= 1
 
@@ -289,7 +293,7 @@ def create_app(cfg: Optional[ManagerConfig] = None,
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
         log.exception("unhandled: %s %s", request.method, request.url.path)
-        return JSONResponse(status_code=500, content={"detail": str(exc)})
+        return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
     app.state.cfg = cfg
     app.state.manager_state = state

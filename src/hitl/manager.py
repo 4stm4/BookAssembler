@@ -155,14 +155,20 @@ class HITLManager:
             if key != "rejected" and hasattr(node, key):
                 before_state[key] = getattr(node, key)
 
-        # Apply payload attributes to node. Only whitelisted scalar fields go
-        # through setattr; `metadata` merges; everything else is recorded under
-        # metadata rather than written blindly onto the node.
+        # Validate scalar field updates up front so a bad type never leaves the
+        # node partially mutated. Reject dangerous metadata keys that bypass
+        # extraction/sanitization pipelines.
+        _FORBIDDEN_METADATA_KEYS = frozenset({"latex", "tikz", "translations", "printed_ink"})
+        prepared_attrs: Dict[str, Any] = {}
+        prepared_meta: Dict[str, Any] = {}
         for key, value in correction_payload.items():
             if key == "rejected":
                 continue
             if key == "metadata" and isinstance(value, dict):
-                node.metadata.update(value)
+                bad_keys = sorted(k for k in value if str(k) in _FORBIDDEN_METADATA_KEYS)
+                if bad_keys:
+                    raise ValueError(f"HITL correction cannot overwrite protected metadata keys: {bad_keys}")
+                prepared_meta.update(value)
                 continue
             if key in _CORRECTABLE_FIELDS and hasattr(node, key):
                 current = getattr(node, key)
@@ -175,18 +181,23 @@ class HITLManager:
                         f"HITL correction for '{key}' expects "
                         f"{type(current).__name__}, got {type(value).__name__}"
                     )
-                setattr(node, key, value)
+                prepared_attrs[key] = value
             else:
-                node.metadata[str(key)] = value
+                if str(key) in _FORBIDDEN_METADATA_KEYS:
+                    raise ValueError(f"HITL correction cannot overwrite protected metadata key: {key!r}")
+                prepared_meta[str(key)] = value
 
-        # Human correction boosts confidence to 1.0
-        node.confidence_score = 1.0
+        for key, value in prepared_attrs.items():
+            setattr(node, key, value)
+        if prepared_meta:
+            node.metadata.update(prepared_meta)
 
-        # Update task status
-        is_rejected = correction_payload.get("rejected", False)
+        # Update task status; only approved human corrections boost confidence.
+        is_rejected = bool(correction_payload.get("rejected", False))
         if is_rejected:
             task.status = CorrectionStatus.REJECTED_BY_HUMAN
         else:
+            node.confidence_score = 1.0
             task.status = CorrectionStatus.APPROVED_BY_HUMAN
         task.reviewer_id = reviewer_id
 

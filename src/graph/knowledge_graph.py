@@ -115,6 +115,10 @@ class KnowledgeGraph:
         """
         return self._entities.get(entity_id)
 
+    def iter_entities(self) -> List[KGEntityNode]:
+        """Returns a snapshot list of all entity nodes in the Knowledge Graph."""
+        return list(self._entities.values())
+
     def add_edge(
         self,
         source_id: str,

@@ -156,6 +156,11 @@ def _list_marker(paragraph: ET.Element) -> Optional[str]:
     return num_id.get(f"{_W}val", "") if num_id is not None else ""
 
 
+_MAX_DOCX_BYTES = 128 * 1024 * 1024
+_MAX_DOCX_XML_BYTES = 64 * 1024 * 1024
+_UNSAFE_XML_DECL = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
 class DocxSourceAdapter(BaseSourceAdapter):
     """Source Adapter for Microsoft Word documents (.docx)."""
 
@@ -183,21 +188,28 @@ class DocxSourceAdapter(BaseSourceAdapter):
             raise SourceAdapterParseError("Input stream is None")
 
         try:
-            raw_bytes = stream.read()
+            raw_bytes = stream.read(_MAX_DOCX_BYTES + 1)
         except Exception as e:
             raise SourceAdapterParseError(f"Failed to read DOCX stream: {e}") from e
         if not isinstance(raw_bytes, bytes):
             raise SourceAdapterParseError("Stream read did not return bytes")
+        if len(raw_bytes) > _MAX_DOCX_BYTES:
+            raise SourceAdapterParseError("DOCX input exceeds maximum allowed size")
 
         try:
             with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
-                document_xml = archive.read(_DOCUMENT_PART)
+                with archive.open(_DOCUMENT_PART) as part:
+                    document_xml = part.read(_MAX_DOCX_XML_BYTES + 1)
         except KeyError as e:
             raise SourceAdapterParseError(
                 f"DOCX archive has no {_DOCUMENT_PART} part"
             ) from e
         except (zipfile.BadZipFile, OSError) as e:
             raise SourceAdapterParseError(f"DOCX is not a readable archive: {e}") from e
+        if len(document_xml) > _MAX_DOCX_XML_BYTES:
+            raise SourceAdapterParseError(f"{_DOCUMENT_PART} exceeds maximum allowed size")
+        if _UNSAFE_XML_DECL.search(document_xml):
+            raise SourceAdapterParseError(f"Unsafe XML declaration in {_DOCUMENT_PART}")
 
         try:
             root = ET.fromstring(document_xml)

@@ -40,7 +40,7 @@ class RetrievalEvaluator:
         if not relevant_ids or k <= 0:
             return 0.0
 
-        top_k = retrieved_ids[:k]
+        top_k = list(dict.fromkeys(retrieved_ids[:k]))
         relevant_set = set(relevant_ids)
         found = sum(1 for item_id in top_k if item_id in relevant_set)
         return float(found) / float(len(relevant_set))
@@ -85,7 +85,11 @@ class RetrievalEvaluator:
         )
 
         dcg = 0.0
+        seen: set[str] = set()
         for i, item_id in enumerate(retrieved_ids[:k], start=1):
+            if item_id in seen:
+                continue
+            seen.add(item_id)
             gain = (2.0 ** grades.get(item_id, 0.0)) - 1.0
             dcg += gain / math.log2(i + 1)
 

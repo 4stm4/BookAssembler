@@ -331,7 +331,7 @@ def review_example(state: dict, example_id: str, request: ReviewRequest) -> dict
         example = Example.model_validate(raw)
         if example.split == "test" or example.verification:
             raise RunConflict("Controlled examples are fixed by their verified plan")
-        if state["status"] in {"queued", "running"}:
+        if state["status"] in {"queued", "running", "pausing"}:
             raise RunConflict("Complete or pause generation before reviewing an example")
         if request.input is not None or request.target is not None:
             example.input = request.input if request.input is not None else example.input

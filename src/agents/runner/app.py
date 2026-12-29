@@ -18,6 +18,7 @@ Endpoints:
 import asyncio
 import base64
 import binascii
+import hmac
 import logging
 import os
 import time
@@ -138,7 +139,10 @@ def create_app(cfg: Optional[RunnerConfig] = None,
             return
         if not authorization or not authorization.startswith("Bearer "):
             raise HTTPException(401, "Missing Bearer token")
-        if authorization.removeprefix("Bearer ").strip() != cfg.token:
+        if not hmac.compare_digest(
+            authorization.removeprefix("Bearer ").strip().encode("utf-8"),
+            cfg.token.encode("utf-8"),
+        ):
             raise HTTPException(401, "Bad Bearer token")
 
     def _bump() -> None:

@@ -13,6 +13,15 @@ from typing import Any, Dict, Optional
 log = logging.getLogger(__name__)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
 class RunnerClient:
     def __init__(self, url: str, token: str = "") -> None:
         self.url = url.rstrip("/")
@@ -31,7 +40,8 @@ class RunnerClient:
             req = urllib.request.Request(
                 f"{self.url}{path}", data=data, method=method, headers=self._headers(),
             )
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            opener = urllib.request.urlopen if urllib.request.urlopen is not _DEFAULT_URLOPEN else _NO_REDIRECT_OPENER.open
+            with opener(req, timeout=timeout) as r:
                 raw = r.read()
                 return json.loads(raw) if raw else {}
 

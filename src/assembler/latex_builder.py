@@ -232,9 +232,16 @@ _LATEX_FORBIDDEN = re.compile(
     r"\\(?:input|include|includegraphics|write|openin|openout|read|catcode|"
     r"def|edef|xdef|gdef|let|futurelet|csname|expandafter|immediate|special|"
     r"usepackage|RequirePackage|directlua|shipout|newread|newwrite|"
-    r"InputIfFileExists|IfFileExists|lstinputlisting|batchmode|scrollmode)"
+    r"InputIfFileExists|IfFileExists|lstinputlisting|VerbatimInput|BVerbatimInput|"
+    r"XeTeXpicfile|XeTeXpdffile|newcommand|renewcommand|providecommand|"
+    r"newenvironment|renewenvironment|loop|repeat|scantokens|detokenize|"
+    r"meaning|jobname|ExplSyntaxOn|batchmode|scrollmode|@@input|"
+    r"(?:sys|iow|ior|file)_[A-Za-z_@]+)"
     r"(?![A-Za-z@])",
 )
+_LATEX_CARET_ESCAPE = re.compile(r"\^\^(?:[0-9a-f]{2}|[^\s])")
+_VERBATIM_END_RE = re.compile(r"\\end\s*\{\s*verbatim\s*\}")
+_FANCY_VERBATIM_END_RE = re.compile(r"\\end\s*\{\s*Verbatim\s*\}")
 
 
 def _sanitize_latex_fragment(text: str) -> str:
@@ -242,6 +249,7 @@ def _sanitize_latex_fragment(text: str) -> str:
     fragment. Math, tabular and TikZ drawing markup pass through untouched."""
     if not text:
         return text
+    text = _LATEX_CARET_ESCAPE.sub(lambda m: m.group(0).replace("^", r"\textasciicircum "), text)
     return _LATEX_FORBIDDEN.sub(r"\\relax ", text)
 
 
@@ -675,12 +683,19 @@ def render_node(
         code = reviewed or node.code_text or ""
         # Keep literal characters and original line breaks while allowing a
         # long OCR line to wrap at the page margin in the translated PDF.
-        if target_lang and r"\end{Verbatim}" not in code:
+        if target_lang and not _FANCY_VERBATIM_END_RE.search(code):
             compact = r",fontsize=\footnotesize,baselinestretch=0.84" if reviewed else ""
             body.append(f"\\begin{{Verbatim}}[breaklines,breakanywhere,breaksymbolleft={{}}{compact}]\n"
                         + code + "\n\\end{Verbatim}\n")
-        else:
+        elif not _VERBATIM_END_RE.search(code):
             body.append("\\begin{verbatim}\n" + code + "\n\\end{verbatim}\n")
+        else:
+            escaped_lines = [_esc(line).replace(" ", "~") for line in code.splitlines()]
+            body.append(
+                "{\\ttfamily\\small\\noindent\n"
+                + " \\\\\n".join(escaped_lines)
+                + "\n\\par}\n"
+            )
     elif isinstance(node, CaptionBlock):
         cap = _esc(_translated(node, node.caption_text or "", target_lang))
         if cap and _printed_lines(node) and _translated(node, node.caption_text, target_lang) == node.caption_text:
@@ -1094,7 +1109,11 @@ def _render_translated_table(table: TableBlock, target_lang: str) -> str:
                     ("Input Capacitance", "Входная ёмкость"),
                     ("Output Capacitance", "Выходная ёмкость"),
                 ):
-                    recognized = recognized.replace(eng, rus)
+                    recognized = re.sub(
+                        rf"(?<![\\A-Za-z]){re.escape(eng)}(?![A-Za-z])",
+                        rus,
+                        recognized,
+                    )
             return _render_recognized_table(table, recognized)
     if not grid:
         return _render_table(table)
@@ -1375,7 +1394,14 @@ def _render_translated_diagram(node: Any, target_lang: str) -> str:
         if dot_pdf:
             graphic = f"\\includegraphics[width=0.96\\linewidth,height=0.28\\textheight,keepaspectratio]{{{dot_pdf}}}\n"
     if not graphic:
-        tikz_code = _sanitize_latex_fragment(_diagram_tikz(node, target_lang))
+        raw_tikz = _diagram_tikz(node, target_lang)
+        trusted_macro = (
+            r"\providecommand{\kaeDiagramWord}[2]{\begingroup\sbox2{#2}\leavevmode"
+            r"\ifdim\wd2>#1\relax\resizebox{#1}{!}{\usebox2}\else\usebox2\fi\endgroup}"
+        )
+        tikz_code = trusted_macro.join(
+            _sanitize_latex_fragment(part) for part in raw_tikz.split(trusted_macro, 1)
+        )
         graphic = (
             f"\\sbox0{{{tikz_code}}}%\n"
             "\\ifdim\\wd0>\\linewidth\\resizebox{\\linewidth}{!}{\\usebox0}\\else\\usebox0\\fi\n"
@@ -5158,13 +5184,22 @@ def compile_xelatex(
 
     base = os.path.splitext(os.path.basename(tex_path))[0]
     input_path = os.path.abspath(os.path.join(work_dir, tex_path))
-    env = {
-        **os.environ,
+    allowed_env_keys = (
+        "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL",
+        "TEXMFVAR", "TEXMFCONFIG", "TEXMFDIST", "TEXMFLOCAL",
+        "FONTCONFIG_PATH", "FONTCONFIG_FILE", "OSFONTDIR",
+    )
+    env = {k: os.environ[k] for k in allowed_env_keys if k in os.environ}
+    env.update({
         "SOURCE_DATE_EPOCH": str(source_date_epoch),
         "FORCE_SOURCE_DATE": "1",
+        # openin_any=r blocks dotfiles while allowing the staged compilation
+        # (cwd=staging) to read the explicit input_path and assets in work_dir.
+        "openin_any": "r",
+        "openout_any": "p",
         # Keep the original working directory in TeX's resource search path.
         "TEXINPUTS": os.pathsep.join((os.path.abspath(work_dir), os.environ.get("TEXINPUTS", ""))),
-    }
+    })
     pdf_path = os.path.join(work_dir, f"{base}.pdf")
     # A failed pass can write an incomplete PDF. Use a fresh output directory
     # for both passes, and replace the published PDF only after they succeed.
@@ -5176,7 +5211,13 @@ def compile_xelatex(
                 # A relative output name keeps the random staging path out of
                 # the PDF trailer ID.
                 proc = subprocess.run(
-                    ["xelatex", "-interaction=nonstopmode", "-halt-on-error", input_path],
+                    [
+                        "xelatex",
+                        "-no-shell-escape",
+                        "-interaction=nonstopmode",
+                        "-halt-on-error",
+                        input_path,
+                    ],
                     cwd=staging,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,

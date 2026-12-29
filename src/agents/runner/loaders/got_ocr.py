@@ -98,12 +98,21 @@ class GotOcrLoader:
                     "Run this loader inside the Runner (Kaggle/Colab GPU), not on CPU."
                 )
 
-            log.info("GOT-OCR: loading %s", self._model_id)
+            revision = os.environ.get("KAE_GOT_OCR_REVISION", "").strip()
+            allow_remote_code = os.environ.get("KAE_GOT_OCR_ALLOW_REMOTE_CODE") == "1"
+            if not allow_remote_code or not revision:
+                raise RuntimeError(
+                    "GotOcrLoader requires KAE_GOT_OCR_ALLOW_REMOTE_CODE=1 and a pinned "
+                    "KAE_GOT_OCR_REVISION commit SHA before loading remote model code."
+                )
+
+            log.info("GOT-OCR: loading %s (revision=%s)", self._model_id, revision)
             self._tokenizer = AutoTokenizer.from_pretrained(
-                self._model_id, trust_remote_code=True,
+                self._model_id, revision=revision, trust_remote_code=True,
             )
             self._model = AutoModel.from_pretrained(
                 self._model_id,
+                revision=revision,
                 trust_remote_code=True,
                 low_cpu_mem_usage=True,
                 device_map="cuda",

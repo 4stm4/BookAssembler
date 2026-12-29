@@ -106,19 +106,32 @@ class LocalFSProvider(BaseSEPProvider):
 
     def __init__(self, config: SEPConfig) -> None:
         super().__init__(config)
-        root = config.options.get("root_path") or config.credentials.get("root_path", "/")
-        self.root_path = os.path.abspath(str(root))
+        root = config.options.get("root_path") or config.credentials.get("root_path")
+        if not root or not isinstance(root, (str, os.PathLike)):
+            raise ValueError("LocalFSProvider requires an explicit non-root 'root_path'")
+        resolved = os.path.realpath(os.path.abspath(str(root)))
+        if resolved == os.path.dirname(resolved):
+            raise ValueError("LocalFSProvider refuses filesystem root as 'root_path'")
+        allowed_raw = os.environ.get("KAE_ALLOWED_SEP_ROOTS", "").strip()
+        if allowed_raw:
+            allowed_roots = [
+                os.path.realpath(os.path.abspath(entry.strip()))
+                for entry in allowed_raw.split(os.pathsep)
+                if entry.strip()
+            ]
+            if not any(os.path.commonpath([allowed, resolved]) == allowed for allowed in allowed_roots):
+                raise ValueError(f"SEP root_path '{resolved}' is outside KAE_ALLOWED_SEP_ROOTS")
+        self.root_path = resolved
 
     def _inside(self, rel: str) -> Optional[str]:
         """rel resolved under root_path, or None when it leads out of it.
 
         A prefix test let "../<root name>_secret" through: "/data/ssd_secret"
-        starts with "/data/ssd". The common path of the two is the root only
-        for what is inside it. Symlinks are left as they are: one in the root
-        is the operator's to put there, the API makes none.
+        starts with "/data/ssd". Resolving realpath also stops symlink escapes
+        out of the configured provider root.
         """
         clean_rel = rel.lstrip("/").replace("\\", "/")
-        target = os.path.abspath(os.path.join(self.root_path, clean_rel))
+        target = os.path.realpath(os.path.abspath(os.path.join(self.root_path, clean_rel)))
         if os.path.commonpath([self.root_path, target]) != self.root_path:
             return None
         return target

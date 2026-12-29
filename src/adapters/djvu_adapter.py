@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
@@ -23,8 +24,16 @@ from src.krm.models import (ContainerUnit, KnowledgeDocument, NormalizedRect, Pr
 
 def djvu_command(*args: str) -> str:
     try:
-        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
-                              check=True, timeout=75).stdout.strip()
+        return subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+            timeout=75,
+        ).stdout.strip()
     except FileNotFoundError as exc:
         raise SourceAdapterParseError("DJVULIBRE_UNAVAILABLE") from exc
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
@@ -51,8 +60,11 @@ _SIZE = re.compile(r"width=(\d+)\s+height=(\d+)")
 def _string(token: str) -> str:
     def replace(match: re.Match[bytes]) -> bytes:
         value = match[1]
-        if value.isdigit():
-            return bytes([int(value, 8)])
+        if all(48 <= b <= 55 for b in value):
+            byte_val = int(value, 8)
+            if 0 <= byte_val <= 255:
+                return bytes([byte_val])
+            return value
         return {b"n": b"\n", b"r": b"\r", b"t": b"\t"}.get(value, value)
 
     return _ESCAPE.sub(replace, token[1:-1].encode()).decode("utf-8", errors="replace")
@@ -270,7 +282,11 @@ class DjvuSourceAdapter(BaseSourceAdapter):
             with path.open("wb") as target:
                 shutil.copyfileobj(stream, target)
             count = djvu_page_count(path)
-            provenance = ProvenanceInfo(adapter_name="djvu", source_sha256=sha256_file(path))
+            provenance = ProvenanceInfo(
+                adapter_name="djvu",
+                extraction_timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                source_sha256=sha256_file(path),
+            )
             root = ContainerUnit(id=derive_source_id("root-container", source_uri, None, None, ""),
                                  level=1)
             for index in range(min(count, (options or {}).get("max_pages", count))):

@@ -81,8 +81,10 @@ class SEPManager:
         provider = self.get_provider(provider_id)
         
         # Verify file stream capability (raises error if missing/unreachable)
-        _stream = await provider.get_file_stream(file_id)
-
-        source_uri = f"sep://{provider_id}/{file_id.lstrip('/')}"
-        job = job_manager.create_job(source_uri=source_uri)
-        return job
+        stream = await provider.get_file_stream(file_id)
+        try:
+            source_uri = f"sep://{provider_id}/{file_id.lstrip('/')}"
+            job = job_manager.create_job(source_uri=source_uri)
+            return job
+        finally:
+            stream.close()
