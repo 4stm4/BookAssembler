@@ -1790,18 +1790,19 @@ def create_app() -> FastAPI:
                     "stage": stage,
                     "analyzer": name,
                 }
-                fut = asyncio.run_coroutine_threadsafe(
-                    pyjobkit_bridge.publish_event({
-                        "event": "job_progress", "job_id": job_id,
-                        "job_type": stage, "progress": current_step / total_steps,
-                        "status": "RUNNING", "stage": stage,
-                    }),
-                    loop,
-                )
-                fut.add_done_callback(
-                    lambda f: logging.getLogger(__name__).debug("progress publish failed: %s", f.exception())
-                    if not f.cancelled() and f.exception() else None
-                )
+                coro = pyjobkit_bridge.publish_event({
+                    "event": "job_progress", "job_id": job_id,
+                    "job_type": stage, "progress": current_step / total_steps,
+                    "status": "RUNNING", "stage": stage,
+                })
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(coro, loop)
+                    fut.add_done_callback(
+                        lambda f: logging.getLogger(__name__).debug("progress publish failed: %s", f.exception())
+                        if not f.cancelled() and f.exception() else None
+                    )
+                except RuntimeError:
+                    coro.close()
 
             await loop.run_in_executor(
                 None, lambda: pipeline.execute(doc, rg, kg, on_progress=on_progress)
@@ -2382,8 +2383,22 @@ def create_app() -> FastAPI:
                 ip = ipaddress.IPv4Address(socket.inet_aton(hostname))
             except OSError:
                 ip = None
+        _cgnat = ipaddress.ip_network("100.64.0.0/10")
+        _this_net = ipaddress.ip_network("0.0.0.0/8")
+
         def _bad_ip(addr: Any) -> bool:
-            return addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved
+            check = (
+                addr.ipv4_mapped
+                if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None
+                else addr
+            )
+            return (
+                check.is_link_local
+                or check.is_multicast
+                or check.is_unspecified
+                or check.is_reserved
+                or (isinstance(check, ipaddress.IPv4Address) and (check in _cgnat or check in _this_net))
+            )
 
         if ip is not None:
             if _bad_ip(ip):
@@ -3548,6 +3563,8 @@ def create_app() -> FastAPI:
 
         def _save() -> None:
             with doc_lock:
+                if stop.is_set() or job_id not in job_manager._jobs:
+                    return
                 _persist_doc(job_id, doc)
                 saved_at[0] = time.monotonic()
 

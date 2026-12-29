@@ -247,10 +247,10 @@ class NotebookSourceAdapter(BaseSourceAdapter):
 def _data_uri(mime: str, payload: str) -> str:
     """Self-contained reference to an embedded output image."""
     if mime == "image/svg+xml":
-        if re.search(r"<\s*(?:script|foreignObject)\b|\bon[a-z]+\s*=", payload, re.IGNORECASE):
-            return ""
-        encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii")
-        return f"data:{mime};base64,{encoded}"
+        # Inline SVG data URIs can carry active content via namespaces,
+        # <animate>, <use>, or javascript: links; omit them rather than
+        # relying on a brittle denylist.
+        return ""
 
     compact = "".join(payload.split())
     try:

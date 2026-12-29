@@ -57,9 +57,9 @@ def safe_member(name: str) -> bool:
                 and len(path.parts) <= 24)
 
 
-def _members(path: Path, parent: dict) -> list[dict]:
+def _members(source: Any, parent: dict) -> list[dict]:
     result = []
-    with zipfile.ZipFile(path) as archive:
+    with zipfile.ZipFile(source) as archive:
         entries = archive.infolist()
         too_many = len(entries) > MAX_ZIP_ENTRIES
         expanded = 0
@@ -82,7 +82,10 @@ def _members(path: Path, parent: dict) -> list[dict]:
                         row.update(stream_blob(stream, min(MAX_MEMBER_BYTES, remaining)))
                     expanded += row["size"]
                     row["status"] = _file_status(member.filename, row["format"])
-            except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
+            except ValueError:
+                expanded = MAX_ZIP_BYTES
+                row["status"] = "UNPACKED_LIMIT"
+            except (OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
                 row["status"] = "MEMBER_READ_FAILED"
             result.append(row)
     return result
@@ -127,15 +130,16 @@ def inventory(roots: dict[str, Path], previous: dict | None = None,
                         with os.fdopen(fd, "rb") as stream:
                             fd = -1
                             row.update(stream_blob(stream))
+                            row["status"] = _file_status(name, row["format"])
+                            if row["status"] == "OK" and row["format"] == "zip":
+                                stream.seek(0)
+                                try:
+                                    members.extend(_members(stream, row))
+                                except (OSError, zipfile.BadZipFile):
+                                    row["status"] = "ARCHIVE_READ_FAILED"
                     finally:
                         if fd >= 0:
                             os.close(fd)
-                    row["status"] = _file_status(name, row["format"])
-                    if row["status"] == "OK" and row["format"] == "zip":
-                        try:
-                            members.extend(_members(path, row))
-                        except (OSError, zipfile.BadZipFile):
-                            row["status"] = "ARCHIVE_READ_FAILED"
                 except OSError:
                     row["status"] = "READ_FAILED"
                 finally:

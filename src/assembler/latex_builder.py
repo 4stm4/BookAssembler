@@ -235,13 +235,16 @@ _LATEX_FORBIDDEN = re.compile(
     r"usepackage|RequirePackage|directlua|shipout|newread|newwrite|"
     r"InputIfFileExists|IfFileExists|lstinputlisting|VerbatimInput|BVerbatimInput|"
     r"LVerbatimInput|UseName|ExpandArgs|pgfimage|pgfdeclareimage|"
-    r"makeatletter|@input|@iinput|font|fontspec|newfontfamily|setmainfont|"
-    r"XeTeXpicfile|XeTeXpdffile|newcommand|renewcommand|providecommand|"
+    r"makeatletter|@input|@iinput|font|fontspec|newfontfamily|renewfontfamily|"
+    r"providefontfamily|setmainfont|setsansfont|setmonofont|setmathfont|addfontfeatures|"
+    r"XeTeXpicfile|XeTeXpdffile|newcommand|renewcommand|providecommand|DeclareRobustCommand|"
     r"NewDocumentCommand|DeclareDocumentCommand|ProvideDocumentCommand|RenewDocumentCommand|"
+    r"NewExpandableDocumentCommand|NewDocumentEnvironment|RenewDocumentEnvironment|"
     r"newenvironment|renewenvironment|loop|repeat|scantokens|detokenize|"
     r"meaning|jobname|ExplSyntaxOn|batchmode|scrollmode|@@input|"
     r"(?:sys|iow|ior|file)_[A-Za-z_@]+)"
-    r"(?![A-Za-z@])",
+    r"(?![A-Za-z@])"
+    r"|\\begin\s*\{\s*filecontents\*?\s*\}",
 )
 _LATEX_CARET_ESCAPE = re.compile(r"\^\^(?:[0-9a-f]{2}|[^\s])")
 _VERBATIM_END_RE = re.compile(r"\\end\s*\{\s*verbatim\s*\}")
@@ -752,7 +755,8 @@ def render_node(
         # Prefer real LaTeX if a vision agent replaced the fallback. Model
         # output goes in unescaped, so filter file/IO primitives first.
         latex = _sanitize_latex_fragment((node.latex_expression or "").strip())
-        latex = re.sub(r"\\end\s*\{\s*equation\*?\s*\}|\\\]", "", latex)
+        latex = re.sub(r"\\end\s*\{\s*(?:equation\*?|document)\s*\}", "", latex)
+        latex = re.sub(r"(?<!\\)((?:\\\\)*)\\\]", r"\1", latex)
         md = getattr(node, "metadata", None) or {}
         has_real_latex = not md.get("needs_vision_ocr", False)
         if has_real_latex and latex:
@@ -5208,7 +5212,7 @@ def compile_xelatex(
     base = os.path.splitext(os.path.basename(tex_path))[0]
     input_path = (
         os.path.abspath(tex_path)
-        if os.path.isabs(tex_path) or os.path.exists(tex_path)
+        if os.path.isabs(tex_path)
         else os.path.abspath(os.path.join(work_dir, tex_path))
     )
     allowed_env_keys = (

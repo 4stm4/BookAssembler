@@ -113,10 +113,17 @@ class LocalFSProvider(BaseSEPProvider):
         if resolved == os.path.dirname(resolved):
             raise ValueError("LocalFSProvider refuses filesystem root as 'root_path'")
         data_dir = os.environ.get("KAE_DATA_DIR", "").strip()
-        if data_dir and config.provider_id != "nvme-local":
+        self._blocked_data_dir: Optional[str] = None
+        if data_dir:
             data_real = os.path.realpath(os.path.abspath(data_dir))
-            if os.path.commonpath([data_real, resolved]) == data_real:
-                raise ValueError("LocalFSProvider refuses KAE_DATA_DIR as 'root_path'")
+            common = os.path.commonpath([data_real, resolved])
+            if config.provider_id != "nvme-local":
+                if common in (data_real, resolved):
+                    raise ValueError("LocalFSProvider refuses 'root_path' overlapping KAE_DATA_DIR")
+            elif data_real != resolved and common == resolved:
+                # Production places KAE_DATA_DIR (/data/ssd/.kae) inside KAE_SSD_PATH;
+                # keep nvme-local bootable while refusing browse/read access into KAE_DATA_DIR.
+                self._blocked_data_dir = data_real
         allowed_raw = os.environ.get("KAE_ALLOWED_SEP_ROOTS", "").strip()
         if allowed_raw:
             allowed_roots = [
@@ -140,6 +147,8 @@ class LocalFSProvider(BaseSEPProvider):
         clean_rel = rel.lstrip("/").replace("\\", "/")
         target = os.path.realpath(os.path.abspath(os.path.join(self.root_path, clean_rel)))
         if os.path.commonpath([self.root_path, target]) != self.root_path:
+            return None
+        if self._blocked_data_dir and os.path.commonpath([self._blocked_data_dir, target]) == self._blocked_data_dir:
             return None
         return target
 

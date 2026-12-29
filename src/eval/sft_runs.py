@@ -347,6 +347,7 @@ def review_example(state: dict, example_id: str, request: ReviewRequest) -> dict
             for check in preserved:
                 if check.name not in existing_names:
                     example.validation_results.append(check)
+                    existing_names.add(check.name)
             if example.task_type not in state["config"]["task_types"] and "task_type" not in existing_names:
                 example.validation_results.append(
                     Check(name="task_type", status="failed", detail="Task type is outside configured selection")

@@ -28,15 +28,17 @@ trap 'rm -rf "$STAGE"' EXIT
 
 cp -R "$SRC_DIR"/. "$STAGE"/
 
-# Single-pass JSON-escaped substitution via env vars (keeps secrets out of argv
-# and prevents chained replace or quote/backslash injection inside Python cells).
+# Single-pass Python-literal substitution via env vars (keeps secrets out of argv
+# and prevents quote/backslash/newline injection inside Python cells).
 KAE_STAGE_NB="$STAGE/runner.ipynb" KAE_MANAGER_URL="$KAE_MANAGER_URL" KAE_RUNNER_TOKEN="$KAE_RUNNER_TOKEN" python3 - <<'PY'
 import json, os, pathlib, re
 
 nb_path = pathlib.Path(os.environ["KAE_STAGE_NB"])
 replacements = {
-    "__KAE_MANAGER_URL__": os.environ["KAE_MANAGER_URL"],
-    "__KAE_RUNNER_TOKEN__": os.environ["KAE_RUNNER_TOKEN"],
+    "'__KAE_MANAGER_URL__'": repr(os.environ["KAE_MANAGER_URL"]),
+    "'__KAE_RUNNER_TOKEN__'": repr(os.environ["KAE_RUNNER_TOKEN"]),
+    "__KAE_MANAGER_URL__": repr(os.environ["KAE_MANAGER_URL"])[1:-1],
+    "__KAE_RUNNER_TOKEN__": repr(os.environ["KAE_RUNNER_TOKEN"])[1:-1],
 }
 pattern = re.compile("|".join(re.escape(k) for k in replacements))
 

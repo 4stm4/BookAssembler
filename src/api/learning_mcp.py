@@ -211,11 +211,11 @@ def build_learning_mcp(*, store, corpus, imported, sections, prepare, status, ca
     def _read_zip_bounded(path: Any) -> bytes:
         max_bytes = int(os.environ.get("KAE_MAX_MCP_ZIP_BYTES", str(128 * 1024 * 1024)))
         if path.stat().st_size > max_bytes:
-            raise HTTPException(413, "Archive exceeds MCP resource size limit")
+            raise ValueError("Archive exceeds MCP resource size limit")
         with path.open("rb") as stream:
             data = stream.read(max_bytes + 1)
         if len(data) > max_bytes:
-            raise HTTPException(413, "Archive exceeds MCP resource size limit")
+            raise ValueError("Archive exceeds MCP resource size limit")
         return data
 
     @server.resource("bookassembler://learning/{dataset_id}/{dataset_version}/train.zip", mime_type="application/zip")

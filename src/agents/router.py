@@ -434,6 +434,23 @@ def _is_timeout(exc: Exception) -> bool:
     return isinstance(exc, socket.timeout) or "timed out" in str(exc)
 
 
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _open_no_redirect(req: urllib.request.Request, timeout: int):
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
 def _post_infer(
     url: str, payload: bytes, headers: dict,
     timeout: Optional[int] = None, attempts: Optional[int] = None,
@@ -453,7 +470,7 @@ def _post_infer(
             for k, v in headers.items():
                 if k.lower() == "authorization":
                     req.add_unredirected_header("Authorization", v)
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with _open_no_redirect(req, timeout=timeout) as r:
                 return json.loads(r.read()).get("text", ""), None
         except Exception as exc:
             last = exc
@@ -471,7 +488,7 @@ def _ollama_generate(host: str, body: dict, timeout: int) -> dict:
         f"{host.rstrip('/')}/api/generate", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _open_no_redirect(request, timeout=timeout) as response:
         return json.loads(response.read())
 
 

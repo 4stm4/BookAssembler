@@ -90,12 +90,10 @@ class Orchestrator:
         should_stop = False
         cli = None
         async with self.state.lock:
-            self.state.consecutive_errors += 1
-            self.state.last_error = err
-            self.state.status = RunnerStatus.ERROR
+            self.state._set_status_locked(RunnerStatus.ERROR, err=err)
             if self.state.consecutive_errors >= 3:
                 should_stop = True
-                self.state.status = RunnerStatus.STOPPING
+                self.state._set_status_locked(RunnerStatus.STOPPING)
                 cli = RunnerClient(self.state.runner_url, token=self.cfg.runner_token) if self.state.runner_url else None
                 self.state.runner_url = None
         if should_stop:
@@ -110,4 +108,4 @@ class Orchestrator:
             async with self.state.lock:
                 # Never overwrite a healthy runner that announced during cooldown.
                 if self.state.status == RunnerStatus.STOPPING and self.state.runner_url is None:
-                    self.state.status = RunnerStatus.COLD
+                    self.state._set_status_locked(RunnerStatus.COLD)

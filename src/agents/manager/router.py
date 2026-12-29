@@ -16,6 +16,16 @@ import logging
 import os
 import urllib.request
 import urllib.error
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
 from typing import Any, Dict, List, Optional
 
 log = logging.getLogger(__name__)
@@ -119,7 +129,10 @@ def vision_generate(
     if token:
         req.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        urlopen_fn = urllib.request.urlopen
+        if urlopen_fn is _ORIG_URLOPEN:
+            urlopen_fn = _NO_REDIRECT_OPENER.open
+        with urlopen_fn(req, timeout=timeout) as resp:
             data = json.loads(resp.read())
             if kind == "multimodel":
                 return data.get("text", data.get("response", ""))

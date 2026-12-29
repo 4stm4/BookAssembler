@@ -226,7 +226,8 @@ async function startServer() {
   server.on('upgrade', (req, socket, head) => {
     let pathname = '/';
     try {
-      pathname = path.posix.normalize(new URL(req.url || '/', 'http://localhost').pathname);
+      const rawPath = new URL(req.url || '/', 'http://localhost').pathname;
+      pathname = path.posix.normalize(decodeURIComponent(rawPath));
     } catch {
       socket.destroy();
       return;

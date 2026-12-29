@@ -274,14 +274,25 @@ def _block_network() -> None:
     def _denied(*_args: Any, **_kwargs: Any) -> Any:
         raise PermissionError("Plugin manifest does not grant network access")
 
-    socket.socket = _denied  # type: ignore[misc,assignment]
-    socket.SocketType = _denied  # type: ignore[misc,assignment]
+    class _DeniedSocket:
+        def __new__(cls, *_args: Any, **_kwargs: Any) -> Any:
+            raise PermissionError("Plugin manifest does not grant network access")
+
+    socket.socket = _DeniedSocket  # type: ignore[misc,assignment]
+    socket.SocketType = _DeniedSocket  # type: ignore[misc,assignment]
     socket.create_connection = _denied  # type: ignore[assignment]
-    for name in ("fromfd", "socketpair", "getaddrinfo", "gethostbyaddr", "gethostbyname", "create_server"):
+    for name in (
+        "fromfd", "socketpair", "getaddrinfo", "gethostbyaddr",
+        "gethostbyname", "gethostbyname_ex", "getnameinfo", "create_server",
+    ):
         if hasattr(socket, name):
             setattr(socket, name, _denied)
     _low = sys.modules.get("_socket")
     if _low is not None:
-        for name in ("socket", "SocketType", "socketpair", "fromfd", "getaddrinfo", "gethostbyaddr", "gethostbyname"):
+        for name in (
+            "socket", "SocketType", "socketpair", "fromfd",
+            "getaddrinfo", "gethostbyaddr", "gethostbyname",
+            "gethostbyname_ex", "getnameinfo",
+        ):
             if hasattr(_low, name):
-                setattr(_low, name, _denied)
+                setattr(_low, name, _DeniedSocket if name == "SocketType" else _denied)

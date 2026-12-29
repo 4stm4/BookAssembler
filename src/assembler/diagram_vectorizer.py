@@ -351,7 +351,11 @@ def _llm_tikz(
                                      headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=900) as r:
-                data = _json.loads(r.read())
+                raw = r.read(4 * 1024 * 1024 + 1)
+                if len(raw) > 4 * 1024 * 1024:
+                    log.warning("TikZ LLM response exceeded 4 MB cap")
+                    return None
+                data = _json.loads(raw)
             if data.get("done_reason") == "length":
                 log.warning("TikZ LLM response truncated (done_reason=length)")
                 return None

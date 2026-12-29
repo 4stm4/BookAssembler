@@ -9,6 +9,11 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # Retain minimal file-access caps while container runs as UID 0 against host /data/kae.
+    cap_add:
+      - DAC_OVERRIDE
+      - DAC_READ_SEARCH
+      - FOWNER
     ports:
       - "3000:3000"
       # The API without the gateway's login: for this machine only.

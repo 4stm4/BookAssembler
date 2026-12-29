@@ -52,12 +52,16 @@ def _has_ocr_column_rules(block: ParagraphBlock | UnknownBlock) -> bool:
         words = (inline.metadata or {}).get("source_words") or []
         if not words:
             continue
-        text_boxes = [
-            word["bbox"] for word in words
+        valid_words = [
+            word for word in words
             if isinstance(word, dict)
-            and isinstance(word.get("text"), str)
             and isinstance(word.get("bbox"), (list, tuple))
             and len(word["bbox"]) == 4
+            and all(isinstance(v, (int, float)) for v in word["bbox"])
+        ]
+        text_boxes = [
+            word["bbox"] for word in valid_words
+            if isinstance(word.get("text"), str)
             and any(char.isalnum() for char in word["text"])
         ]
         if len(text_boxes) < 2:
@@ -66,14 +70,11 @@ def _has_ocr_column_rules(block: ParagraphBlock | UnknownBlock) -> bool:
         if height <= 0:
             continue
         bars = [
-            word["bbox"] for word in words
-            if isinstance(word, dict)
-            and word.get("text") == "|"
-            and isinstance(word.get("bbox"), (list, tuple))
-            and len(word["bbox"]) == 4
+            word["bbox"] for word in valid_words
+            if word.get("text") == "|"
             and word["bbox"][3] - word["bbox"][1] >= 1.4 * height
         ]
-        ordered = sorted(words, key=lambda word: word["bbox"][0])
+        ordered = sorted(valid_words, key=lambda word: word["bbox"][0])
         if len(bars) >= 2 and any(right["bbox"][0] - left["bbox"][2] >= .06
                                   for left, right in zip(ordered, ordered[1:])):
             return True

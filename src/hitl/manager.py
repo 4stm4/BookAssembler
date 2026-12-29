@@ -168,7 +168,11 @@ class HITLManager:
             for key, value in correction_payload.items():
                 if key == "rejected":
                     continue
-                if key == "metadata" and isinstance(value, dict):
+                if key == "metadata":
+                    if not isinstance(value, dict):
+                        raise ValueError(
+                            f"HITL correction for 'metadata' expects dict, got {type(value).__name__}"
+                        )
                     bad_keys = sorted((k for k in value if str(k) in _FORBIDDEN_METADATA_KEYS), key=str)
                     if bad_keys:
                         raise ValueError(f"HITL correction cannot overwrite protected metadata keys: {bad_keys}")

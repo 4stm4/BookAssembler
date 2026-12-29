@@ -143,7 +143,7 @@ class _KrmHtmlParser(HTMLParser):
             safe_src: Optional[str] = None
             if raw_src:
                 low_src = raw_src.lower()
-                if low_src.startswith(("http://", "https://", "data:image/png;base64,", "data:image/jpeg;base64,", "data:image/gif;base64,", "data:image/webp;base64,")) or (":" not in raw_src.split("/", 1)[0] and not raw_src.startswith("//")):
+                if low_src.startswith(("http://", "https://", "data:image/png;base64,", "data:image/jpeg;base64,", "data:image/gif;base64,", "data:image/webp;base64,")) or (":" not in raw_src.split("/", 1)[0] and not raw_src.startswith(("//", "/\\", "\\"))):
                     safe_src = raw_src
             self._emit(
                 FigureBlock(
