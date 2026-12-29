@@ -92,9 +92,12 @@ def _read_digit(shape: np.ndarray, examples: dict[str, list[np.ndarray]]) -> str
     return ""
 
 
-def _ink_outline(shape: np.ndarray) -> np.ndarray:
+def _ink_outline(shape: np.ndarray) -> np.ndarray | None:
     mask = (shape > .40).astype(np.uint8)
-    cv2.fillConvexPoly(mask, cv2.convexHull(cv2.findNonZero(mask)), 1)
+    points = cv2.findNonZero(mask)
+    if points is None:
+        return None
+    cv2.fillConvexPoly(mask, cv2.convexHull(points), 1)
     # The upper outline survives when the counters fill with ink. Near
     # the baseline, bleed and serifs make the outline less distinctive.
     rows = mask[1:17]
@@ -106,12 +109,20 @@ def _filled_denominators(unread: dict[Box, _Fraction],
     """Read a filled mark only when two printings support one digit."""
     if len(unread) < 2 or len(full_digits) < 2:
         return {}
-    outlines = {digit: [_ink_outline(shape) for shape in samples] for digit, samples in full_digits.items()}
+    outlines = {
+        digit: [ol for shape in samples if (ol := _ink_outline(shape)) is not None]
+        for digit, samples in full_digits.items()
+    }
+    outlines = {digit: samples for digit, samples in outlines.items() if samples}
+    if len(outlines) < 2:
+        return {}
     comparisons = {}
     for box, fraction in unread.items():
         if not fraction.numerator.isdecimal() or fraction.lowered.mean() < .62:
             continue
         outline = _ink_outline(fraction.lowered)
+        if outline is None:
+            continue
         comparisons[box] = {
             digit: min(float(np.mean(np.abs(outline - sample))) for sample in samples)
             for digit, samples in outlines.items()

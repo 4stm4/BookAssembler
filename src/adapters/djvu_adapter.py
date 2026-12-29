@@ -41,7 +41,11 @@ def djvu_command(*args: str) -> str:
 
 
 def djvu_page_count(path: Path) -> int:
-    count = int(djvu_command("djvused", "-e", "n", str(path)))
+    raw = djvu_command("djvused", "-e", "n", str(path))
+    try:
+        count = int(raw)
+    except ValueError as exc:
+        raise SourceAdapterParseError("DJVU_INVALID_PAGE_COUNT") from exc
     if count <= 0:
         raise SourceAdapterParseError("DJVU_EMPTY_DOCUMENT")
     return count
@@ -111,7 +115,13 @@ def _text(node: list) -> str:
 
 
 def _token(node: list) -> _Token:
-    return _Token(_text(node), tuple(map(int, node[1:5])))
+    if len(node) < 5:
+        raise SourceAdapterParseError("DJVU_TEXT_STRUCTURE")
+    try:
+        coords = tuple(map(int, node[1:5]))
+    except (TypeError, ValueError) as exc:
+        raise SourceAdapterParseError("DJVU_TEXT_STRUCTURE") from exc
+    return _Token(_text(node), coords)  # type: ignore[arg-type]
 
 
 def _wrap_box(token: _Token, before: _Token | None, after: _Token | None,
@@ -199,7 +209,9 @@ def _flat_rows(tokens: list[_Token], width: int, ink: DjvuInk | None):
 
 
 def _rows(node: list, width: int, ink: DjvuInk | None):
-    children = [c for c in node[5:] if isinstance(c, list) and len(c) >= 6]
+    if not node or not isinstance(node[0], str):
+        raise SourceAdapterParseError("DJVU_TEXT_STRUCTURE")
+    children = [c for c in node[5:] if isinstance(c, list) and len(c) >= 6 and isinstance(c[0], str)]
     if node[0] == "line":
         words = [_token(c) for c in children if c[0] == "word" and _text(c).strip()]
         yield words or [_token(node)]
@@ -277,11 +289,39 @@ class DjvuSourceAdapter(BaseSourceAdapter):
         ))
 
     def parse(self, stream, source_uri: str, options=None) -> KnowledgeDocument:
+        import os
+
+        if stream is None:
+            raise SourceAdapterParseError("Input stream is None")
+        max_bytes = int(os.environ.get("KAE_MAX_DJVU_BYTES", str(256 * 1024 * 1024)))
+        env_max_pages = os.environ.get("KAE_MAX_PAGES")
         with TemporaryDirectory(prefix="kae-djvu-") as directory:
             path = Path(directory) / "source.djvu"
-            with path.open("wb") as target:
-                shutil.copyfileobj(stream, target)
+            total = 0
+            try:
+                with path.open("wb") as target:
+                    while True:
+                        chunk = stream.read(65536)
+                        if not chunk:
+                            break
+                        if not isinstance(chunk, bytes):
+                            raise SourceAdapterParseError("Stream read did not return bytes")
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise SourceAdapterParseError("DjVu input exceeds maximum allowed size")
+                        target.write(chunk)
+            except SourceAdapterParseError:
+                raise
+            except OSError as exc:
+                raise SourceAdapterParseError(f"Failed to read DjVu stream: {exc}") from exc
             count = djvu_page_count(path)
+            raw_limit = (options or {}).get("max_pages")
+            if raw_limit is None:
+                limit = int(env_max_pages) if env_max_pages else count
+            elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 0:
+                raise SourceAdapterParseError("Invalid max_pages option")
+            else:
+                limit = raw_limit
             provenance = ProvenanceInfo(
                 adapter_name="djvu",
                 extraction_timestamp_utc=datetime.now(timezone.utc).isoformat(),
@@ -289,7 +329,7 @@ class DjvuSourceAdapter(BaseSourceAdapter):
             )
             root = ContainerUnit(id=derive_source_id("root-container", source_uri, None, None, ""),
                                  level=1)
-            for index in range(min(count, (options or {}).get("max_pages", count))):
+            for index in range(min(count, limit)):
                 root.children.extend(hidden_blocks(path, index, source_uri, root.id))
             return KnowledgeDocument(source_uri=source_uri, source_type="djvu",
                                      provenance_info=provenance, root_containers=[root],

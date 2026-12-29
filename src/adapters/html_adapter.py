@@ -121,7 +121,12 @@ class _KrmHtmlParser(HTMLParser):
         tag = tag.lower()
 
         if tag in _IGNORED:
-            self._skip_depth += 1
+            skip_stack = getattr(self, "_skip_stack", None)
+            if skip_stack is None:
+                skip_stack = []
+                self._skip_stack = skip_stack
+            skip_stack.append(tag)
+            self._skip_depth = len(skip_stack)
             return
         if self._skip_depth:
             return
@@ -134,9 +139,15 @@ class _KrmHtmlParser(HTMLParser):
             self._text = []
             return
         if tag == "img":
+            raw_src = (_attr(attrs, "src") or "").strip()
+            safe_src: Optional[str] = None
+            if raw_src:
+                low_src = raw_src.lower()
+                if low_src.startswith(("http://", "https://", "data:image/png;base64,", "data:image/jpeg;base64,", "data:image/gif;base64,", "data:image/webp;base64,")) or (":" not in raw_src.split("/", 1)[0] and not raw_src.startswith("//")):
+                    safe_src = raw_src
             self._emit(
                 FigureBlock(
-                    image_uri=_attr(attrs, "src") or None,
+                    image_uri=safe_src,
                     alt_text=_attr(attrs, "alt") or None,
                     provenance_info=self._provenance,
                 )
@@ -154,11 +165,11 @@ class _KrmHtmlParser(HTMLParser):
             self._text = []
             return
         if tag == "code":
+            if not self._in_pre:
+                return
             language = _language_from_class(_attr(attrs, "class"))
             if language:
                 self._code_language = language
-            if not self._in_pre:
-                return
             return
 
         if tag in _LIST_STYLES:
@@ -192,7 +203,14 @@ class _KrmHtmlParser(HTMLParser):
         tag = tag.lower()
 
         if tag in _IGNORED:
-            self._skip_depth = max(0, self._skip_depth - 1)
+            skip_stack = getattr(self, "_skip_stack", None)
+            if skip_stack and tag in skip_stack:
+                while skip_stack:
+                    if skip_stack.pop() == tag:
+                        break
+                self._skip_depth = len(skip_stack)
+            else:
+                self._skip_depth = max(0, self._skip_depth - 1)
             return
         if self._skip_depth:
             return
@@ -358,11 +376,13 @@ class HtmlSourceAdapter(BaseSourceAdapter):
             raise SourceAdapterParseError("Input stream is None")
 
         try:
-            raw_bytes = stream.read()
+            raw_bytes = stream.read(64 * 1024 * 1024 + 1)
         except Exception as e:
             raise SourceAdapterParseError(f"Failed to read HTML stream: {e}") from e
         if not isinstance(raw_bytes, bytes):
             raise SourceAdapterParseError("Stream read did not return bytes")
+        if len(raw_bytes) > 64 * 1024 * 1024:
+            raise SourceAdapterParseError("HTML input exceeds maximum allowed size")
 
         encoding = (options or {}).get("encoding", "utf-8")
         try:

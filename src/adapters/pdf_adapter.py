@@ -146,16 +146,15 @@ def _measure_stroke_pt(page: Any, rect: "fitz.Rect", zoom: float = 8.0) -> Optio
     try:
         import numpy as np
 
-        pix = page.get_pixmap(clip=rect, matrix=fitz.Matrix(zoom, zoom))
+        if rect.is_empty or rect.width * rect.height * zoom * zoom > 4_000_000:
+            return None
+        pix = page.get_pixmap(clip=rect, matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY)
     except Exception:
         return None
     if pix.width <= 0 or pix.height <= 0:
         return None
     arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-    grey = (
-        (arr[:, :, 0].astype(np.int32) + arr[:, :, 1] + arr[:, :, 2]) // 3
-        if pix.n >= 3 else arr[:, :, 0].astype(np.int32)
-    )
+    grey = arr[:, :, 0].astype(np.int32)
     ink = grey < _STROKE_INK_THRESHOLD
     if not ink.any():
         return None
@@ -273,47 +272,60 @@ class PdfSourceAdapter(BaseSourceAdapter):
         except Exception as e:
             raise SourceAdapterParseError(f"Failed to read PDF stream: {e}") from e
 
-        timestamp = datetime.now(timezone.utc).isoformat()
-        provenance = ProvenanceInfo(
-            adapter_name=self.capabilities.adapter_name,
-            extraction_timestamp_utc=timestamp,
-            source_sha256=source_sha256,
-        )
+        try:
+            timestamp = datetime.now(timezone.utc).isoformat()
+            provenance = ProvenanceInfo(
+                adapter_name=self.capabilities.adapter_name,
+                extraction_timestamp_utc=timestamp,
+                source_sha256=source_sha256,
+            )
 
-        title = fallback_title(source_uri)
-        pdf_title = pdf_doc.metadata.get("title", "").strip() if pdf_doc.metadata else ""
-        if pdf_title:
-            title = pdf_title
+            title = fallback_title(source_uri)
+            pdf_title = pdf_doc.metadata.get("title", "").strip() if pdf_doc.metadata else ""
+            if pdf_title:
+                title = pdf_title
 
-        doc = KnowledgeDocument(
-            title=title,
-            source_uri=source_uri,
-            source_type="pdf",
-            provenance_info=provenance,
-            metadata={"page_count": len(pdf_doc)},
-        )
+            doc = KnowledgeDocument(
+                title=title,
+                source_uri=source_uri,
+                source_type="pdf",
+                provenance_info=provenance,
+                metadata={"page_count": len(pdf_doc)},
+            )
 
-        opts = options or {}
-        # Whole document by default. A silent min(50, …) default truncated every
-        # book longer than 50 pages — for a book pipeline that is data loss, not
-        # a safety limit. A memory-constrained deploy sets KAE_MAX_PAGES; a
-        # per-call options["max_pages"] still overrides both.
-        _env_cap = os.environ.get("KAE_MAX_PAGES")
-        default_max = int(_env_cap) if _env_cap else len(pdf_doc)
-        max_pages = opts.get("max_pages", default_max)
+            opts = options or {}
+            # Whole document by default. A silent min(50, …) default truncated every
+            # book longer than 50 pages — for a book pipeline that is data loss, not
+            # a safety limit. A memory-constrained deploy sets KAE_MAX_PAGES; a
+            # per-call options["max_pages"] still overrides both.
+            _env_cap = os.environ.get("KAE_MAX_PAGES")
+            default_max = int(_env_cap) if _env_cap else len(pdf_doc)
+            raw_max_pages = opts.get("max_pages")
+            if raw_max_pages is None:
+                max_pages = default_max
+            elif isinstance(raw_max_pages, bool) or not isinstance(raw_max_pages, int) or raw_max_pages < 0:
+                raise SourceAdapterParseError("Invalid max_pages option")
+            else:
+                max_pages = raw_max_pages
 
-        # RFC 0008 §5.2: the adapter performs no semantic analysis (no heading
-        # detection). It emits a flat block list under a single root container;
-        # HeadingAnalyzer builds the heading hierarchy downstream. Typography
-        # (font size, bold) is preserved in each block's StyleDescriptor.
-        current_container = ContainerUnit(
-            id=derive_source_id("root-container", source_uri, None, None, title),
-            title=title,
-            level=1,
-            semantic_type=DOCUMENT_CONTAINER,
-            provenance_info=provenance,
-        )
-        doc.root_containers.append(current_container)
+            # RFC 0008 §5.2: the adapter performs no semantic analysis (no heading
+            # detection). It emits a flat block list under a single root container;
+            # HeadingAnalyzer builds the heading hierarchy downstream. Typography
+            # (font size, bold) is preserved in each block's StyleDescriptor.
+            current_container = ContainerUnit(
+                id=derive_source_id("root-container", source_uri, None, None, title),
+                title=title,
+                level=1,
+                semantic_type=DOCUMENT_CONTAINER,
+                provenance_info=provenance,
+            )
+            doc.root_containers.append(current_container)
+        except SourceAdapterParseError:
+            pdf_doc.close()
+            raise
+        except Exception as e:
+            pdf_doc.close()
+            raise SourceAdapterParseError(f"Failed to initialize PDF document: {e}") from e
 
         try:
             for page_idx in range(min(max_pages, len(pdf_doc))):
@@ -562,10 +574,18 @@ class PdfSourceAdapter(BaseSourceAdapter):
                         confidence_score=0.1,
                     )
                     current_container.children.append(placeholder)
-                    if page.get_images():
+                    try:
+                        has_images = bool(page.get_images())
+                    except Exception:
+                        has_images = False
+                    if has_images:
                         if not placeholder.metadata:
                             placeholder.metadata = {}
                         placeholder.metadata["needs_ocr"] = True
+        except SourceAdapterParseError:
+            raise
+        except Exception as e:
+            raise SourceAdapterParseError(f"Failed to parse PDF pages: {e}") from e
         finally:
             pdf_doc.close()
 

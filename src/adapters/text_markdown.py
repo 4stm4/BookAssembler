@@ -66,9 +66,11 @@ class MarkdownSourceAdapter(BaseSourceAdapter):
         try:
             if stream is None:
                 raise SourceAdapterParseError("Input stream is None")
-            raw_bytes = stream.read()
+            raw_bytes = stream.read(64 * 1024 * 1024 + 1)
             if not isinstance(raw_bytes, bytes):
                 raise SourceAdapterParseError("Stream read did not return bytes")
+            if len(raw_bytes) > 64 * 1024 * 1024:
+                raise SourceAdapterParseError("Markdown input exceeds maximum allowed size")
             text_content = raw_bytes.decode("utf-8")
         except SourceAdapterParseError:
             raise
@@ -136,9 +138,11 @@ class TextSourceAdapter(BaseSourceAdapter):
         try:
             if stream is None:
                 raise SourceAdapterParseError("Input stream is None")
-            raw_bytes = stream.read()
+            raw_bytes = stream.read(64 * 1024 * 1024 + 1)
             if not isinstance(raw_bytes, bytes):
                 raise SourceAdapterParseError("Stream read did not return bytes")
+            if len(raw_bytes) > 64 * 1024 * 1024:
+                raise SourceAdapterParseError("Markdown input exceeds maximum allowed size")
             text_content = raw_bytes.decode("utf-8")
         except SourceAdapterParseError:
             raise

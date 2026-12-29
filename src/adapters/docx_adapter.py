@@ -17,7 +17,9 @@ import hashlib
 import io
 import re
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 import zipfile
+import zlib
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 from src.adapters._shared import ContainerStack, fallback_title
@@ -158,7 +160,24 @@ def _list_marker(paragraph: ET.Element) -> Optional[str]:
 
 _MAX_DOCX_BYTES = 128 * 1024 * 1024
 _MAX_DOCX_XML_BYTES = 64 * 1024 * 1024
-_UNSAFE_XML_DECL = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+def _reject_dtd_and_entities(xml_bytes: bytes) -> None:
+    parser = expat.ParserCreate()
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+
+    def _forbidden(*_args: Any, **_kwargs: Any) -> None:
+        raise SourceAdapterParseError(f"Unsafe XML declaration in {_DOCUMENT_PART}")
+
+    parser.StartDoctypeDeclHandler = _forbidden
+    parser.EntityDeclHandler = _forbidden
+    parser.ExternalEntityRefHandler = _forbidden
+    try:
+        parser.Parse(xml_bytes, True)
+    except SourceAdapterParseError:
+        raise
+    except expat.ExpatError as e:
+        raise SourceAdapterParseError(f"Malformed {_DOCUMENT_PART}: {e}") from e
 
 
 class DocxSourceAdapter(BaseSourceAdapter):
@@ -204,12 +223,19 @@ class DocxSourceAdapter(BaseSourceAdapter):
             raise SourceAdapterParseError(
                 f"DOCX archive has no {_DOCUMENT_PART} part"
             ) from e
-        except (zipfile.BadZipFile, OSError) as e:
+        except (
+            zipfile.BadZipFile,
+            zipfile.LargeZipFile,
+            zlib.error,
+            EOFError,
+            NotImplementedError,
+            RuntimeError,
+            OSError,
+        ) as e:
             raise SourceAdapterParseError(f"DOCX is not a readable archive: {e}") from e
         if len(document_xml) > _MAX_DOCX_XML_BYTES:
             raise SourceAdapterParseError(f"{_DOCUMENT_PART} exceeds maximum allowed size")
-        if _UNSAFE_XML_DECL.search(document_xml):
-            raise SourceAdapterParseError(f"Unsafe XML declaration in {_DOCUMENT_PART}")
+        _reject_dtd_and_entities(document_xml)
 
         try:
             root = ET.fromstring(document_xml)

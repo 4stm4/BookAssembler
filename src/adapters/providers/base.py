@@ -112,6 +112,11 @@ class LocalFSProvider(BaseSEPProvider):
         resolved = os.path.realpath(os.path.abspath(str(root)))
         if resolved == os.path.dirname(resolved):
             raise ValueError("LocalFSProvider refuses filesystem root as 'root_path'")
+        data_dir = os.environ.get("KAE_DATA_DIR", "").strip()
+        if data_dir:
+            data_real = os.path.realpath(os.path.abspath(data_dir))
+            if os.path.commonpath([data_real, resolved]) == data_real:
+                raise ValueError("LocalFSProvider refuses KAE_DATA_DIR as 'root_path'")
         allowed_raw = os.environ.get("KAE_ALLOWED_SEP_ROOTS", "").strip()
         if allowed_raw:
             allowed_roots = [
@@ -130,6 +135,8 @@ class LocalFSProvider(BaseSEPProvider):
         starts with "/data/ssd". Resolving realpath also stops symlink escapes
         out of the configured provider root.
         """
+        if "\x00" in rel:
+            return None
         clean_rel = rel.lstrip("/").replace("\\", "/")
         target = os.path.realpath(os.path.abspath(os.path.join(self.root_path, clean_rel)))
         if os.path.commonpath([self.root_path, target]) != self.root_path:
@@ -152,26 +159,30 @@ class LocalFSProvider(BaseSEPProvider):
 
         items: List[RemoteFileItem] = []
         try:
-            for entry in os.scandir(target):
-                rel_entry_path = os.path.relpath(entry.path, self.root_path).replace("\\", "/")
-                stat = entry.stat()
-                mod_time = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
-                
-                is_dir = entry.is_dir()
-                mime = "inode/directory" if is_dir else "application/octet-stream"
-
-                items.append(
-                    RemoteFileItem(
-                        file_id=rel_entry_path,
-                        name=entry.name,
-                        is_directory=is_dir,
-                        size_bytes=stat.st_size if not is_dir else 0,
-                        mime_type=mime,
-                        path="/" + rel_entry_path,
-                        modified_at_utc=mod_time,
+            with os.scandir(target) as it:
+                for entry in it:
+                    rel_entry_path = os.path.relpath(entry.path, self.root_path).replace("\\", "/")
+                    try:
+                        if entry.is_symlink() and self._inside(rel_entry_path) is None:
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    mod_time = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat()
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    mime = "inode/directory" if is_dir else "application/octet-stream"
+                    items.append(
+                        RemoteFileItem(
+                            file_id=rel_entry_path,
+                            name=entry.name,
+                            is_directory=is_dir,
+                            size_bytes=st.st_size if not is_dir else 0,
+                            mime_type=mime,
+                            path="/" + rel_entry_path,
+                            modified_at_utc=mod_time,
+                        )
                     )
-                )
-        except PermissionError:
+        except OSError:
             return []
 
         items.sort(key=lambda x: (not x.is_directory, x.name.lower()))
@@ -179,14 +190,43 @@ class LocalFSProvider(BaseSEPProvider):
 
     async def get_file_stream(self, file_id: str) -> BinaryIO:
         """
-        Opens file binary stream safely from local filesystem.
+        Opens file binary stream safely from local filesystem without following
+        symlinks past root_path or blocking on FIFOs.
         """
+        import stat as _stat
+
         target = self._inside(file_id)
-        if target is None or not os.path.isfile(target):
+        if target is None:
+            raise FileNotFoundError(f"File '{file_id}' not found under local SEP root '{self.root_path}'")
+        rel_path = os.path.relpath(target, self.root_path)
+        parts = [p for p in rel_path.replace("\\", "/").split("/") if p and p != "."]
+        if not parts or any(p == ".." for p in parts):
             raise FileNotFoundError(f"File '{file_id}' not found under local SEP root '{self.root_path}'")
 
-        file_obj = open(target, "rb")
-        return file_obj
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        try:
+            cur_fd = os.open(self.root_path, dir_flags)
+            try:
+                for segment in parts[:-1]:
+                    next_fd = os.open(segment, dir_flags | nofollow, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = next_fd
+                file_fd = os.open(parts[-1], os.O_RDONLY | nofollow | nonblock, dir_fd=cur_fd)
+            finally:
+                os.close(cur_fd)
+            try:
+                if not _stat.S_ISREG(os.fstat(file_fd).st_mode):
+                    raise FileNotFoundError(f"File '{file_id}' is not a regular file")
+            except BaseException:
+                os.close(file_fd)
+                raise
+            return os.fdopen(file_fd, "rb")
+        except OSError as exc:
+            raise FileNotFoundError(
+                f"File '{file_id}' not found under local SEP root '{self.root_path}'"
+            ) from exc
 
 
 class S3MinIOProvider(BaseSEPProvider):

@@ -21,6 +21,7 @@ import binascii
 from datetime import datetime, timezone
 import hashlib
 import json
+import re
 from typing import Any, BinaryIO, Dict, List, Optional
 
 from src.adapters._shared import ContainerStack, fallback_title, render_markdown
@@ -44,24 +45,31 @@ _IMAGE_MIMES = ("image/png", "image/jpeg", "image/svg+xml", "image/gif")
 def _source_text(cell: Dict[str, Any]) -> str:
     """Notebook `source` is either a string or a list of lines."""
     source = cell.get("source", "")
+    if source is None:
+        return ""
     if isinstance(source, list):
-        return "".join(str(part) for part in source)
+        return "".join(str(part) for part in source if part is not None)
     return str(source)
 
 
 def _output_text(value: Any) -> str:
+    if value is None:
+        return ""
     if isinstance(value, list):
-        return "".join(str(part) for part in value)
+        return "".join(str(part) for part in value if part is not None)
     return str(value)
 
 
 def _kernel_language(notebook: Dict[str, Any]) -> Optional[str]:
-    metadata = notebook.get("metadata") or {}
-    language_info = metadata.get("language_info") or {}
-    name = language_info.get("name")
+    metadata = notebook.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    language_info = metadata.get("language_info")
+    name = language_info.get("name") if isinstance(language_info, dict) else None
     if not name:
-        kernelspec = metadata.get("kernelspec") or {}
-        name = kernelspec.get("language") or kernelspec.get("name")
+        kernelspec = metadata.get("kernelspec")
+        if isinstance(kernelspec, dict):
+            name = kernelspec.get("language") or kernelspec.get("name")
     return str(name) if name else None
 
 
@@ -90,11 +98,13 @@ class NotebookSourceAdapter(BaseSourceAdapter):
             raise SourceAdapterParseError("Input stream is None")
 
         try:
-            raw_bytes = stream.read()
+            raw_bytes = stream.read(64 * 1024 * 1024 + 1)
         except Exception as e:
             raise SourceAdapterParseError(f"Failed to read notebook stream: {e}") from e
         if not isinstance(raw_bytes, bytes):
             raise SourceAdapterParseError("Stream read did not return bytes")
+        if len(raw_bytes) > 64 * 1024 * 1024:
+            raise SourceAdapterParseError("Notebook input exceeds maximum allowed size")
 
         try:
             notebook = json.loads(raw_bytes.decode("utf-8"))
@@ -154,9 +164,11 @@ class NotebookSourceAdapter(BaseSourceAdapter):
                 code.metadata["execution_count"] = execution_count
             stack.add(code)
 
-            for output in cell.get("outputs") or []:
-                if isinstance(output, dict):
-                    stack.add(self._output_block(output, code.id, provenance))
+            outputs = cell.get("outputs")
+            if isinstance(outputs, list):
+                for output in outputs:
+                    if isinstance(output, dict):
+                        stack.add(self._output_block(output, code.id, provenance))
 
         if not doc.root_containers:
             stack.current()
@@ -187,9 +199,13 @@ class NotebookSourceAdapter(BaseSourceAdapter):
             )
 
         if output_type == "error":
-            traceback = "\n".join(
-                str(line) for line in output.get("traceback") or []
-            ).rstrip("\n")
+            raw_tb = output.get("traceback")
+            if isinstance(raw_tb, list):
+                traceback = "\n".join(str(line) for line in raw_tb if line is not None).rstrip("\n")
+            elif isinstance(raw_tb, str):
+                traceback = raw_tb.rstrip("\n")
+            else:
+                traceback = ""
             summary = ": ".join(
                 str(part)
                 for part in (output.get("ename"), output.get("evalue"))
@@ -203,7 +219,9 @@ class NotebookSourceAdapter(BaseSourceAdapter):
             )
 
         if output_type in ("display_data", "execute_result"):
-            data = output.get("data") or {}
+            data = output.get("data")
+            if not isinstance(data, dict):
+                return None
             for mime in _IMAGE_MIMES:
                 if mime in data:
                     return FigureBlock(
@@ -229,6 +247,8 @@ class NotebookSourceAdapter(BaseSourceAdapter):
 def _data_uri(mime: str, payload: str) -> str:
     """Self-contained reference to an embedded output image."""
     if mime == "image/svg+xml":
+        if re.search(r"<\s*(?:script|foreignObject)\b|\bon[a-z]+\s*=", payload, re.IGNORECASE):
+            return ""
         encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii")
         return f"data:{mime};base64,{encoded}"
 
