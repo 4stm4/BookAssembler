@@ -140,7 +140,11 @@ def _verify_zip(package: zipfile.ZipFile, trusted: dict[str, dict] | None, *, ex
 
     def rows(name: str):
         with package.open(name) as stream:
-            for raw in stream:
+            while True:
+                raw = stream.readline(_MAX_META_BYTES + 1)
+                if not raw:
+                    break
+                _require(len(raw) <= _MAX_META_BYTES, "PACKAGE_SIZE_LIMIT")
                 _require(raw.endswith(b"\n") and not raw.endswith(b"\r\n") and raw != b"\n", "JSONL_LINE")
                 yield _json(raw[:-1]), raw[:-1]
 
@@ -149,12 +153,23 @@ def _verify_zip(package: zipfile.ZipFile, trusted: dict[str, dict] | None, *, ex
         checksum = hashlib.sha256()
         count = size = 0
         with package.open(name) as stream:
-            for chunk in stream:
-                count += 1
-                checksum.update(chunk)
-                size += len(chunk)
-                total_actual += len(chunk)
-                _require(total_actual <= _MAX_PACKAGE_BYTES, "PACKAGE_SIZE_LIMIT")
+            if name.endswith(".jsonl"):
+                while True:
+                    chunk = stream.readline(_MAX_META_BYTES + 1)
+                    if not chunk:
+                        break
+                    _require(len(chunk) <= _MAX_META_BYTES, "PACKAGE_SIZE_LIMIT")
+                    count += 1
+                    checksum.update(chunk)
+                    size += len(chunk)
+                    total_actual += len(chunk)
+                    _require(total_actual <= _MAX_PACKAGE_BYTES, "PACKAGE_SIZE_LIMIT")
+            else:
+                while chunk := stream.read(65536):
+                    checksum.update(chunk)
+                    size += len(chunk)
+                    total_actual += len(chunk)
+                    _require(total_actual <= _MAX_PACKAGE_BYTES, "PACKAGE_SIZE_LIMIT")
         _require(checksum.hexdigest() == claim["sha256"] and size == claim["bytes"], "FILE_CHECKSUM")
         if name.endswith(".jsonl"):
             _require(claim["lines"] == count, "FILE_COUNT")

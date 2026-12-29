@@ -130,6 +130,27 @@ def validate_review(body: ReviewDecision) -> None:
         profile = body.task.get("profile")
         if not isinstance(profile, str) or profile not in required or not required[profile] <= body.task.keys():
             raise ValueError("INVALID_PROFILE_ANNOTATION")
+        if profile == "ru_norm_v1":
+            surfaces = body.task["surfaces"]
+            if (
+                not isinstance(body.task["input"], str)
+                or not isinstance(surfaces, list) or not surfaces
+                or not all(isinstance(s, str) and s for s in surfaces)
+            ):
+                raise ValueError("INVALID_PROFILE_ANNOTATION")
+        elif profile == "qa_v1":
+            span = body.task["answer_span"]
+            if (
+                not isinstance(body.task["question"], str)
+                or not isinstance(body.task["answer"], str)
+                or not isinstance(span, list) or len(span) != 2
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in span)
+                or not (0 <= span[0] < span[1])
+            ):
+                raise ValueError("INVALID_PROFILE_ANNOTATION")
+        elif profile == "correction_v1":
+            if not isinstance(body.task["input"], str) or not isinstance(body.task["operation"], str):
+                raise ValueError("INVALID_PROFILE_ANNOTATION")
 
 
 def same_reviewer(record: dict, reviewer: dict) -> bool:

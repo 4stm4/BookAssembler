@@ -20,6 +20,10 @@ from typing import Any, Dict, List, Optional
 
 
 def _cosine_sim(a: List[float], b: List[float]) -> float:
+    if len(a) != len(b):
+        raise ValueError(f"Embedding vector length mismatch: {len(a)} != {len(b)}")
+    if not all(math.isfinite(x) for x in a) or not all(math.isfinite(y) for y in b):
+        raise ValueError("Embedding vectors must contain only finite numbers")
     dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(x * x for x in b))
@@ -34,7 +38,12 @@ class OllamaEmbeddingRetriever:
         host: Optional[str] = None,
         model: Optional[str] = None,
     ) -> None:
-        self.host = (host or os.environ.get("KAE_OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
+        from urllib.parse import urlsplit
+        raw_host = (host or os.environ.get("KAE_OLLAMA_HOST", "http://localhost:11434")).rstrip("/")
+        parsed = urlsplit(raw_host)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(f"Invalid Ollama host URL: {raw_host!r}")
+        self.host = raw_host
         self.model = model or os.environ.get("KAE_EMBED_MODEL", "nomic-embed-text:v1.5")
         self._corpus: List[Dict[str, Any]] = []
         self._embeddings: List[List[float]] = []
@@ -48,12 +57,24 @@ class OllamaEmbeddingRetriever:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read())
-        return data.get("embedding", [])
+            raw = resp.read(16 * 1024 * 1024 + 1)
+        if len(raw) > 16 * 1024 * 1024:
+            raise ValueError("Embedding response exceeds maximum size")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("Embedding response must be a JSON object")
+        emb = data.get("embedding")
+        if not isinstance(emb, list) or not emb or not all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in emb
+        ):
+            raise ValueError("Embedding response contains invalid vector")
+        return [float(x) for x in emb]
 
     def index(self, chunks: List[Dict[str, str]]) -> None:
-        self._corpus = list(chunks)
-        self._embeddings = [self._embed(c["text"]) for c in chunks]
+        corpus = list(chunks)
+        embeddings = [self._embed(c["text"]) for c in corpus]
+        self._corpus = corpus
+        self._embeddings = embeddings
 
     def query(self, query_text: str, k: int = 10) -> List[str]:
         q_emb = self._embed(query_text)

@@ -63,7 +63,11 @@ def local_vision() -> LocalVision | None:
         port = url.port
     except ValueError as exc:
         raise ValueError("CORPUS_VISION_REQUIRES_LOCAL_ENDPOINT") from exc
-    if (url.scheme not in {"http", "https"} or not (address.is_private or address.is_loopback)
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if (url.scheme not in {"http", "https"}
+            or not (address.is_private or address.is_loopback)
+            or address.is_link_local or address.is_unspecified or address.is_multicast or address.is_reserved
             or url.username or url.password or url.path or url.query or url.fragment or port == 0 or not model):
         raise ValueError("CORPUS_VISION_REQUIRES_LOCAL_ENDPOINT")
     return LocalVision(host, model)
@@ -214,8 +218,11 @@ def _strip_image(gray, regions, *, contrast=False):
     strips = []
     for key, (x0, y0, x1, y1) in regions.items():
         strip = gray[y0:y1, x0:x1]
+        if strip.size == 0:
+            continue
         scale = min(1050 / strip.shape[1], 55 / strip.shape[0])
-        image = cv2.resize(strip, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
+        dsize = (max(1, round(strip.shape[1] * scale)), max(1, round(strip.shape[0] * scale)))
+        image = cv2.resize(strip, dsize, interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
         if contrast:
             image = cv2.createCLAHE(clipLimit=2, tileGridSize=(6, 2)).apply(image)
         strips.append((key, image))

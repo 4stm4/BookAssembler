@@ -146,7 +146,7 @@ def _grid_axes(ink, caption, stop):
     right_pt = transform @ [x1, start + y1, 1]
     top_y = round((left_pt[1] + right_pt[1]) / 2)
     x0 = max(0, min(width - 1, round(left_pt[0])))
-    x1 = max(x0 + 1, min(width, round(right_pt[0])))
+    x1 = max(x0 + 1, min(width - 1, round(right_pt[0])))
     if not 0 <= top_y < stop:
         return None
 

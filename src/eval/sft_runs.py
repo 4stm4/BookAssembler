@@ -334,11 +334,23 @@ def review_example(state: dict, example_id: str, request: ReviewRequest) -> dict
         if state["status"] in {"queued", "running", "pausing"}:
             raise RunConflict("Complete or pause generation before reviewing an example")
         if request.input is not None or request.target is not None:
+            preserved = [
+                check for check in example.validation_results
+                if check.name in {"candidate_evidence", "task_type"}
+            ]
             example.input = request.input if request.input is not None else example.input
             example.target = request.target if request.target is not None else example.target
             material = next(m for m in state["material"] if m["material_id"] == example.skill_id)
             example.validation_results = validate(example, material["text"], material["extraction_issues"],
                                                   state["config"]["language"])
+            existing_names = {check.name for check in example.validation_results}
+            for check in preserved:
+                if check.name not in existing_names:
+                    example.validation_results.append(check)
+            if example.task_type not in state["config"]["task_types"] and "task_type" not in existing_names:
+                example.validation_results.append(
+                    Check(name="task_type", status="failed", detail="Task type is outside configured selection")
+                )
             for other in state["examples"]:
                 if other["example_id"] != example_id and other["review_status"] != "rejected":
                     why = duplicates(example, Example.model_validate(other))

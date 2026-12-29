@@ -67,19 +67,20 @@ def _members(path: Path, parent: dict) -> list[dict]:
             row = {"root_id": parent["root_id"], "relative_path": parent["relative_path"],
                    "archive_sha256": parent["sha256"], "member": member.filename,
                    "ordinal": ordinal}
-            expanded += member.file_size
             try:
+                remaining = MAX_ZIP_BYTES - expanded
                 if not safe_member(member.filename) or stat.S_ISLNK(member.external_attr >> 16):
                     row["status"] = "UNSAFE_MEMBER"
                 elif member.is_dir():
                     row["status"] = "DIRECTORY"
-                elif too_many or expanded > MAX_ZIP_BYTES or member.file_size > MAX_MEMBER_BYTES:
+                elif too_many or remaining <= 0 or member.file_size > MAX_MEMBER_BYTES:
                     row["status"] = "UNPACKED_LIMIT"
                 elif SUFFIXES.get(PurePosixPath(member.filename).suffix.lower()) not in {"djvu", "pdf"}:
                     row["status"] = "UNSUPPORTED_MEMBER"
                 else:
                     with archive.open(member) as stream:
-                        row.update(stream_blob(stream, MAX_MEMBER_BYTES))
+                        row.update(stream_blob(stream, min(MAX_MEMBER_BYTES, remaining)))
+                    expanded += row["size"]
                     row["status"] = _file_status(member.filename, row["format"])
             except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
                 row["status"] = "MEMBER_READ_FAILED"
@@ -118,11 +119,17 @@ def inventory(roots: dict[str, Path], previous: dict | None = None,
                 row = {"root_id": root_id, "relative_path": path.relative_to(root).as_posix()}
                 paths.append(row)
                 try:
-                    if not stat.S_ISREG(path.lstat().st_mode):
-                        row["status"] = "NOT_REGULAR_FILE"
-                        continue
-                    with path.open("rb") as stream:
-                        row.update(stream_blob(stream))
+                    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                    try:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            row["status"] = "NOT_REGULAR_FILE"
+                            continue
+                        with os.fdopen(fd, "rb") as stream:
+                            fd = -1
+                            row.update(stream_blob(stream))
+                    finally:
+                        if fd >= 0:
+                            os.close(fd)
                     row["status"] = _file_status(name, row["format"])
                     if row["status"] == "OK" and row["format"] == "zip":
                         try:
@@ -177,11 +184,24 @@ def source_path(root: Path, occurrence: dict) -> Path:
 
 def copy_occurrence(root: Path, occurrence: dict, target: Path) -> None:
     """Copy just one selected document, verifying the previously inventoried bytes."""
+    import os
+    from tempfile import NamedTemporaryFile
+
     path = source_path(root, occurrence)
-    with path.open("rb") as origin, target.open("wb") as destination:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("SOURCE_PATH_CHANGED")
+        origin = os.fdopen(fd, "rb")
+        fd = -1
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    tmp_path: Path | None = None
+    with origin:
         checksum = hashlib.sha256()
 
-        def copy(stream: BinaryIO) -> None:
+        def copy_to(stream: BinaryIO, destination: BinaryIO) -> None:
             copied = 0
             while data := stream.read(CHUNK):
                 copied += len(data)
@@ -192,20 +212,37 @@ def copy_occurrence(root: Path, occurrence: dict, target: Path) -> None:
             if copied != occurrence["size"]:
                 raise ValueError("SOURCE_CHANGED")
 
-        if "member" in occurrence:
-            if stream_blob(origin)["sha256"] != occurrence["archive_sha256"]:
-                raise ValueError("ARCHIVE_CHANGED")
-            origin.seek(0)
-            with zipfile.ZipFile(origin) as archive:
-                member = archive.infolist()[occurrence["ordinal"]]
-                if not safe_member(member.filename) or member.filename != occurrence["member"]:
-                    raise ValueError("MEMBER_CHANGED")
-                with archive.open(member) as stream:
-                    copy(stream)
-        else:
-            copy(origin)
-        if checksum.hexdigest() != occurrence["sha256"]:
-            raise ValueError("SOURCE_CHANGED")
+        try:
+            with NamedTemporaryFile(dir=target.parent, prefix=".corpus-copy-", delete=False) as tf:
+                tmp_path = Path(tf.name)
+                if "member" in occurrence:
+                    if stream_blob(origin)["sha256"] != occurrence["archive_sha256"]:
+                        raise ValueError("ARCHIVE_CHANGED")
+                    origin.seek(0)
+                    with zipfile.ZipFile(origin) as archive:
+                        entries = archive.infolist()
+                        ordinal = occurrence["ordinal"]
+                        if not isinstance(ordinal, int) or not (0 <= ordinal < len(entries)):
+                            raise ValueError("MEMBER_CHANGED")
+                        member = entries[ordinal]
+                        if (
+                            not safe_member(member.filename)
+                            or member.filename != occurrence["member"]
+                            or member.is_dir()
+                            or stat.S_ISLNK(member.external_attr >> 16)
+                        ):
+                            raise ValueError("MEMBER_CHANGED")
+                        with archive.open(member) as stream:
+                            copy_to(stream, tf)
+                else:
+                    copy_to(origin, tf)
+            if checksum.hexdigest() != occurrence["sha256"]:
+                raise ValueError("SOURCE_CHANGED")
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
 
 def main() -> None:

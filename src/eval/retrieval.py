@@ -83,6 +83,15 @@ class RetrievalEvaluator:
             if isinstance(relevant_ids, dict)
             else {item_id: 1.0 for item_id in relevant_ids}
         )
+        for grade in grades.values():
+            if isinstance(grade, bool) or not isinstance(grade, (int, float)) or not math.isfinite(grade) or grade < 0.0:
+                raise ValueError(f"Invalid relevance grade: {grade!r}")
+
+        def _gain(g: float) -> float:
+            try:
+                return (2.0 ** g) - 1.0
+            except OverflowError as exc:
+                raise ValueError(f"Relevance grade too large: {g!r}") from exc
 
         dcg = 0.0
         seen: set[str] = set()
@@ -90,12 +99,12 @@ class RetrievalEvaluator:
             if item_id in seen:
                 continue
             seen.add(item_id)
-            gain = (2.0 ** grades.get(item_id, 0.0)) - 1.0
+            gain = _gain(grades.get(item_id, 0.0))
             dcg += gain / math.log2(i + 1)
 
         ideal_grades = sorted(grades.values(), reverse=True)[:k]
         idcg = sum(
-            ((2.0 ** grade) - 1.0) / math.log2(i + 1)
+            _gain(grade) / math.log2(i + 1)
             for i, grade in enumerate(ideal_grades, start=1)
         )
 

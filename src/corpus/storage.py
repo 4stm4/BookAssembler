@@ -25,36 +25,40 @@ class Store:
     def _connect(self) -> sqlite3.Connection:
         self.directory.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.directory / "catalog.sqlite3", timeout=10, isolation_level=None)
-        if not self._schema_ready:
-            with self._init_lock:
-                if not self._schema_ready:
-                    connection.execute("PRAGMA journal_mode=WAL")
-                    connection.executescript("""
-                        CREATE TABLE IF NOT EXISTS work (
-                            id TEXT PRIMARY KEY, kind TEXT NOT NULL, request_id TEXT NOT NULL,
-                            signature TEXT NOT NULL, body BLOB NOT NULL, UNIQUE(kind, request_id)
-                        );
-                        CREATE TABLE IF NOT EXISTS page (
-                            run_id TEXT NOT NULL, sha TEXT NOT NULL, number INTEGER NOT NULL, body BLOB NOT NULL,
-                            PRIMARY KEY(run_id, sha, number)
-                        );
-                        CREATE TABLE IF NOT EXISTS page_attempt (
-                            run_id TEXT NOT NULL, sha TEXT NOT NULL, number INTEGER NOT NULL,
-                            attempt INTEGER NOT NULL, result BLOB NOT NULL,
-                            PRIMARY KEY(run_id, sha, number, attempt)
-                        );
-                        CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, body BLOB NOT NULL);
-                        CREATE TABLE IF NOT EXISTS split_history (
-                            family TEXT PRIMARY KEY, split TEXT NOT NULL, release TEXT NOT NULL
-                        );
-                        CREATE TABLE IF NOT EXISTS source_family (sha TEXT PRIMARY KEY, family TEXT NOT NULL);
-                        CREATE TABLE IF NOT EXISTS review_batch (
-                            run_id TEXT NOT NULL, id TEXT NOT NULL, signature TEXT NOT NULL, result BLOB NOT NULL,
-                            PRIMARY KEY(run_id, id)
-                        );
-                        CREATE TABLE IF NOT EXISTS publication (id TEXT PRIMARY KEY, receipt BLOB NOT NULL);
-                    """)
-                    self._schema_ready = True
+        try:
+            if not self._schema_ready:
+                with self._init_lock:
+                    if not self._schema_ready:
+                        connection.execute("PRAGMA journal_mode=WAL")
+                        connection.executescript("""
+                            CREATE TABLE IF NOT EXISTS work (
+                                id TEXT PRIMARY KEY, kind TEXT NOT NULL, request_id TEXT NOT NULL,
+                                signature TEXT NOT NULL, body BLOB NOT NULL, UNIQUE(kind, request_id)
+                            );
+                            CREATE TABLE IF NOT EXISTS page (
+                                run_id TEXT NOT NULL, sha TEXT NOT NULL, number INTEGER NOT NULL, body BLOB NOT NULL,
+                                PRIMARY KEY(run_id, sha, number)
+                            );
+                            CREATE TABLE IF NOT EXISTS page_attempt (
+                                run_id TEXT NOT NULL, sha TEXT NOT NULL, number INTEGER NOT NULL,
+                                attempt INTEGER NOT NULL, result BLOB NOT NULL,
+                                PRIMARY KEY(run_id, sha, number, attempt)
+                            );
+                            CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, body BLOB NOT NULL);
+                            CREATE TABLE IF NOT EXISTS split_history (
+                                family TEXT PRIMARY KEY, split TEXT NOT NULL, release TEXT NOT NULL
+                            );
+                            CREATE TABLE IF NOT EXISTS source_family (sha TEXT PRIMARY KEY, family TEXT NOT NULL);
+                            CREATE TABLE IF NOT EXISTS review_batch (
+                                run_id TEXT NOT NULL, id TEXT NOT NULL, signature TEXT NOT NULL, result BLOB NOT NULL,
+                                PRIMARY KEY(run_id, id)
+                            );
+                            CREATE TABLE IF NOT EXISTS publication (id TEXT PRIMARY KEY, receipt BLOB NOT NULL);
+                        """)
+                        self._schema_ready = True
+        except BaseException:
+            connection.close()
+            raise
         return connection
 
     @contextmanager
@@ -187,7 +191,7 @@ class Store:
     def split_bindings(self, selection: list[dict], requested: dict[str, str]) -> dict[str, str]:
         families = {item["family_id"] for item in selection}
         result = dict(requested)
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             for item in selection:
                 row = db.execute("SELECT family FROM source_family WHERE sha=?", (item["sha256"],)).fetchone()
                 if row and row[0] != item["family_id"]:
@@ -283,13 +287,13 @@ class Store:
             return run, result
 
     def published_receipt(self, release_id: str) -> dict | None:
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             row = db.execute("SELECT receipt FROM publication WHERE id=?", (release_id,)).fetchone()
             return json.loads(row[0]) if row else None
 
     def legacy_publications(self) -> set[str]:
         """Only SQLite can attest that a release predating the registry committed."""
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             known = {row[0] for row in db.execute("SELECT DISTINCT release FROM split_history")}
             for (raw,) in db.execute("SELECT body FROM work WHERE kind='run'"):
                 run = json.loads(raw)
