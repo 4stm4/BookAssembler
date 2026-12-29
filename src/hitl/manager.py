@@ -9,6 +9,7 @@ Guarantees:
 - Preserves full audit lineage via ProvenanceTracker without overwriting history
 """
 
+import copy
 from dataclasses import dataclass, field
 from enum import Enum
 import math
@@ -150,17 +151,24 @@ class HITLManager:
 
         before_state = {
             "confidence_score": node.confidence_score,
-            "metadata": dict(node.metadata) if node.metadata else {},
+            "metadata": copy.deepcopy(node.metadata) if node.metadata else {},
         }
         for key in correction_payload:
             if key != "rejected" and hasattr(node, key):
-                before_state[key] = getattr(node, key)
+                before_state[key] = copy.deepcopy(getattr(node, key))
 
         # Validate scalar field updates up front so a bad type never leaves the
         # node partially mutated. Reject dangerous metadata keys that bypass
         # extraction/sanitization pipelines.
-        is_rejected = bool(correction_payload.get("rejected", False))
-        _FORBIDDEN_METADATA_KEYS = frozenset({"latex", "tikz", "translations", "printed_ink"})
+        raw_rejected = correction_payload.get("rejected", False)
+        if not isinstance(raw_rejected, bool):
+            raise ValueError("HITL correction 'rejected' must be a boolean")
+        is_rejected = raw_rejected
+        _FORBIDDEN_METADATA_KEYS = frozenset({
+            "latex", "tikz", "translations", "printed_ink", "printed_lines",
+            "active_skills", "technical_recognition", "diagram_model",
+            "diagram_label_localizations",
+        })
         _CONFIDENCE_FIELDS = frozenset({"confidence_score", "extraction_confidence", "classification_confidence"})
         prepared_attrs: Dict[str, Any] = {}
         prepared_meta: Dict[str, Any] = {}
@@ -229,11 +237,11 @@ class HITLManager:
 
         after_state = {
             "confidence_score": node.confidence_score,
-            "metadata": dict(node.metadata) if node.metadata else {},
+            "metadata": copy.deepcopy(node.metadata) if node.metadata else {},
         }
         for key in correction_payload:
             if key != "rejected" and hasattr(node, key):
-                after_state[key] = getattr(node, key)
+                after_state[key] = copy.deepcopy(getattr(node, key))
 
         from datetime import datetime, timezone
         task.correction_history.append({

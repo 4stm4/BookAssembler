@@ -34,11 +34,41 @@ class BoundedLRU(OrderedDict):
 
     def __getitem__(self, key: Any) -> Any:
         with self._lock:
-            return super().__getitem__(key)
+            val = super().__getitem__(key)
+            self.move_to_end(key)
+            return val
 
     def __contains__(self, key: object) -> bool:
         with self._lock:
             return super().__contains__(key)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return super().__len__()
+
+    def __iter__(self) -> Iterator[Any]:
+        with self._lock:
+            return iter(list(super().__iter__()))
+
+    def keys(self) -> Any:
+        with self._lock:
+            return list(super().keys())
+
+    def values(self) -> Any:
+        with self._lock:
+            return list(super().values())
+
+    def items(self) -> Any:
+        with self._lock:
+            return list(super().items())
+
+    def clear(self) -> None:
+        with self._lock:
+            super().clear()
+
+    def copy(self) -> Dict[Any, Any]:
+        with self._lock:
+            return dict(super().items())
 
     def __delitem__(self, key: Any) -> None:
         with self._lock:
@@ -87,58 +117,90 @@ class DocStore:
         self._resident: "OrderedDict[str, Any]" = OrderedDict()
         self._lock = threading.RLock()
         self._versions: dict[str, int] = {}
+        self._inflight: dict[str, int] = {}
 
     def _path(self, job_id: str) -> str:
-        return os.path.join(self._dir, f"{os.path.basename(job_id)}.json")
+        safe = os.path.basename(job_id)
+        if not safe or safe in (".", "..") or safe != job_id or "\x00" in job_id:
+            raise ValueError(f"Invalid job_id: {job_id!r}")
+        return os.path.join(self._dir, f"{safe}.json")
 
     def _keep(self, job_id: str, doc: Any) -> None:
         with self._lock:
             self._resident[job_id] = doc
             self._resident.move_to_end(job_id)
             while len(self._resident) > self._max:
-                self._resident.popitem(last=False)
+                evicted, _ = self._resident.popitem(last=False)
+                if not self._inflight.get(evicted):
+                    self._versions.pop(evicted, None)
 
     def get(self, job_id: str, default: Any = None) -> Any:
+        try:
+            path = self._path(job_id)
+        except ValueError:
+            return default
         with self._lock:
             if job_id in self._resident:
                 self._resident.move_to_end(job_id)
                 return self._resident[job_id]
             ver = self._versions.get(job_id, 0)
-        path = self._path(job_id)
-        if not os.path.isfile(path):
-            return default
+            self._inflight[job_id] = self._inflight.get(job_id, 0) + 1
         try:
-            with open(path, encoding="utf-8") as fh:
-                doc = self._rebuild(json.load(fh))
-        except Exception:
-            log.exception("Failed to load persisted document '%s'", job_id)
-            return default
-        with self._lock:
-            if self._versions.get(job_id, 0) != ver:
-                return self._resident.get(job_id, default)
-            self._keep(job_id, doc)
-            return self._resident[job_id]
+            if not os.path.isfile(path):
+                return default
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    doc = self._rebuild(json.load(fh))
+            except Exception:
+                log.exception("Failed to load persisted document '%s'", job_id)
+                return default
+            with self._lock:
+                if self._versions.get(job_id, 0) != ver:
+                    return self._resident.get(job_id, default)
+                self._keep(job_id, doc)
+                return self._resident[job_id]
+        finally:
+            with self._lock:
+                left = self._inflight.get(job_id, 1) - 1
+                if left <= 0:
+                    self._inflight.pop(job_id, None)
+                    if job_id not in self._resident:
+                        self._versions.pop(job_id, None)
+                else:
+                    self._inflight[job_id] = left
 
     def __setitem__(self, job_id: str, doc: Any) -> None:
+        self._path(job_id)
         with self._lock:
             self._versions[job_id] = self._versions.get(job_id, 0) + 1
             self._keep(job_id, doc)
 
     def __contains__(self, job_id: str) -> bool:
+        try:
+            path = self._path(job_id)
+        except ValueError:
+            return False
         with self._lock:
             if job_id in self._resident:
                 return True
-        return os.path.isfile(self._path(job_id))
+        return os.path.isfile(path)
 
     def __delitem__(self, job_id: str) -> None:
         with self._lock:
-            self._versions[job_id] = self._versions.get(job_id, 0) + 1
             self._resident.pop(job_id, None)
+            if self._inflight.get(job_id):
+                self._versions[job_id] = self._versions.get(job_id, 0) + 1
+            else:
+                self._versions.pop(job_id, None)
 
     def pop(self, job_id: str, default: Any = None) -> Any:
         with self._lock:
-            self._versions[job_id] = self._versions.get(job_id, 0) + 1
-            return self._resident.pop(job_id, default)
+            val = self._resident.pop(job_id, default)
+            if self._inflight.get(job_id):
+                self._versions[job_id] = self._versions.get(job_id, 0) + 1
+            else:
+                self._versions.pop(job_id, None)
+            return val
 
     def all_ids(self) -> List[str]:
         with self._lock:

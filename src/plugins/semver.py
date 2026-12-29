@@ -6,7 +6,7 @@ Hand-rolled because the project pins no packaging/semver dependency.
 import re
 from typing import Tuple
 
-_CLAUSE_RE = re.compile(r"^(>=|<=|==|!=|>|<)?\s*(\d+(?:\.\d+){0,2})$")
+_CLAUSE_RE = re.compile(r"^(>=|<=|==|!=|>|<)?\s*(\d+(?:\.\d+){0,2})$", re.ASCII)
 
 Version = Tuple[int, int, int]
 
@@ -14,7 +14,7 @@ Version = Tuple[int, int, int]
 def parse_version(text: str) -> Version:
     """Parse ``MAJOR[.MINOR[.PATCH]]`` into a comparable triple."""
     parts = (text or "").strip().split(".")
-    if not parts or not all(p.isdigit() for p in parts) or len(parts) > 3:
+    if not parts or not all(p.isascii() and p.isdigit() for p in parts) or len(parts) > 3:
         raise ValueError(f"Malformed version: {text!r}")
     numbers = [int(p) for p in parts] + [0, 0]
     return numbers[0], numbers[1], numbers[2]
@@ -45,10 +45,11 @@ def satisfies(version: str, spec: str) -> bool:
         return True
 
     current = parse_version(version)
-    for clause in spec.split(","):
+    clauses = spec.split(",")
+    for clause in clauses:
         clause = clause.strip()
         if not clause:
-            continue
+            raise ValueError(f"Empty clause in version spec: {spec!r}")
         match = _CLAUSE_RE.match(clause)
         if match is None:
             raise ValueError(f"Malformed version spec clause: {clause!r}")

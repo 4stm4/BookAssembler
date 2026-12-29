@@ -179,10 +179,16 @@ def _matches_recipe(entry_point: PluginEntryPoint, target_recipe: str) -> bool:
     return declared.removeprefix("recipe.") == target.removeprefix("recipe.")
 
 
-def _jsonable(value: Any, budget: Optional[List[int]] = None) -> Any:
+def _jsonable(
+    value: Any,
+    budget: Optional[List[int]] = None,
+    seen: Optional[set[int]] = None,
+) -> Any:
     """Turn dataclass state into data only; no live core objects cross IPC."""
     if budget is None:
         budget = [MAX_PLUGIN_STATE_BYTES]
+    if seen is None:
+        seen = set()
     # Bound traversal before making copies using an estimate close to JSON size;
     # _encode_message still enforces the exact UTF-8 byte cap before spawning.
     if value is None or isinstance(value, bool):
@@ -203,38 +209,63 @@ def _jsonable(value: Any, budget: Optional[List[int]] = None) -> Any:
     if isinstance(value, bytes):
         return {"base64": base64.b64encode(value).decode("ascii")}
     if isinstance(value, Enum):
-        return _jsonable(value.value, budget)
+        return _jsonable(value.value, budget, seen)
     if is_dataclass(value) and not isinstance(value, type):
-        # PipelineRunner records all 35+ analyzer names on every span and inline.
-        # Document/container/block nodes keep full provenance; eliding it on
-        # leaf inlines/spans keeps real multi-hundred-page books within the cap.
-        omit_provenance = isinstance(value, (InlineUnit, SpanUnit))
-        result: Dict[str, Any] = {}
-        for field in fields(value):
-            budget[0] -= len(field.name) + 4
-            if budget[0] < 0:
-                raise PluginExecutionError("Plugin state exceeds its size limit")
-            if omit_provenance and field.name == "provenance_info":
-                result[field.name] = None
-            else:
-                result[field.name] = _jsonable(getattr(value, field.name), budget)
-        if isinstance(value, BaseKRMNode):
-            node_type = type(value).__name__
-            if node_type == "GuardedKnowledgeDocument":
-                node_type = "KnowledgeDocument"
-            result["type"] = node_type
-        return result
+        obj_id = id(value)
+        if obj_id in seen:
+            raise PluginExecutionError("Plugin state contains a reference cycle")
+        seen.add(obj_id)
+        try:
+            # PipelineRunner records all 35+ analyzer names on every span and inline.
+            # Document/container/block nodes keep full provenance; eliding it on
+            # leaf inlines/spans keeps real multi-hundred-page books within the cap.
+            omit_provenance = isinstance(value, (InlineUnit, SpanUnit))
+            result: Dict[str, Any] = {}
+            for field in fields(value):
+                budget[0] -= len(field.name) + 4
+                if budget[0] < 0:
+                    raise PluginExecutionError("Plugin state exceeds its size limit")
+                if omit_provenance and field.name == "provenance_info":
+                    result[field.name] = None
+                else:
+                    result[field.name] = _jsonable(getattr(value, field.name), budget, seen)
+            if isinstance(value, BaseKRMNode):
+                node_type = type(value).__name__
+                if node_type == "GuardedKnowledgeDocument":
+                    node_type = "KnowledgeDocument"
+                result["type"] = node_type
+            return result
+        finally:
+            seen.discard(obj_id)
     if isinstance(value, dict):
-        result_dict: Dict[str, Any] = {}
-        for key, item in value.items():
-            key_str = str(key)
-            budget[0] -= len(key_str) + 4
-            if budget[0] < 0:
-                raise PluginExecutionError("Plugin state exceeds its size limit")
-            result_dict[key_str] = _jsonable(item, budget)
-        return result_dict
+        obj_id = id(value)
+        if obj_id in seen:
+            raise PluginExecutionError("Plugin state contains a reference cycle")
+        seen.add(obj_id)
+        try:
+            result_dict: Dict[str, Any] = {}
+            for key, item in value.items():
+                key_str = str(key)
+                budget[0] -= len(key_str) + 4
+                if budget[0] < 0:
+                    raise PluginExecutionError("Plugin state exceeds its size limit")
+                result_dict[key_str] = _jsonable(item, budget, seen)
+            return result_dict
+        finally:
+            seen.discard(obj_id)
     if isinstance(value, (list, tuple, set)):
-        return [_jsonable(item, budget) for item in value]
+        obj_id = id(value)
+        if obj_id in seen:
+            raise PluginExecutionError("Plugin state contains a reference cycle")
+        seen.add(obj_id)
+        try:
+            return [_jsonable(item, budget, seen) for item in value]
+        finally:
+            seen.discard(obj_id)
     if isinstance(value, Path):
         return str(value)
-    return repr(value)
+    text = repr(value)
+    if len(text) > budget[0]:
+        raise PluginExecutionError("Plugin state exceeds its size limit")
+    budget[0] -= len(text)
+    return text

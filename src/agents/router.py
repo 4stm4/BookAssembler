@@ -38,11 +38,24 @@ def load_agents() -> List[dict]:
     return []
 
 
+_MAX_AGENT_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def _read_bounded_json(resp: Any, limit: int = _MAX_AGENT_RESPONSE_BYTES) -> Any:
+    try:
+        raw = resp.read(limit + 1)
+    except TypeError:
+        raw = resp.read()
+    if len(raw) > limit:
+        raise ValueError("Agent response exceeds size limit")
+    return json.loads(raw)
+
+
 def _probe_ollama(host: str) -> Tuple[bool, List[str]]:
     try:
         req = urllib.request.Request(f"{host.rstrip('/')}/api/tags")
-        with urllib.request.urlopen(req, timeout=3) as r:
-            data = json.loads(r.read())
+        with _open_no_redirect(req, timeout=3) as r:
+            data = _read_bounded_json(r)
             return True, [m["name"] for m in data.get("models", [])]
     except Exception:
         return False, []
@@ -107,8 +120,8 @@ def _probe_openai(host: str, token: Optional[str] = None) -> Tuple[bool, List[st
         )
         if token:
             req.add_unredirected_header("Authorization", f"Bearer {token}")
-        with urllib.request.urlopen(req, timeout=5) as r:
-            data = json.loads(r.read())
+        with _open_no_redirect(req, timeout=5) as r:
+            data = _read_bounded_json(r)
         values = data.get("data", data.get("models", []))
         models = []
         for item in values:
@@ -136,8 +149,8 @@ def _health(host: str) -> Optional[dict]:
     for timeout in _HEALTH_TIMEOUTS:
         try:
             req = urllib.request.Request(f"{host}/health")
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read())
+            with _open_no_redirect(req, timeout=timeout) as r:
+                return _read_bounded_json(r)
         except Exception as exc:  # noqa: BLE001 — any failure is "not reachable"
             last = exc
             if not _is_timeout(exc):
@@ -382,8 +395,8 @@ def _call_openai(
                 req = urllib.request.Request(url, data=encoded, headers=headers)
                 if token:
                     req.add_unredirected_header("Authorization", f"Bearer {token}")
-                with urllib.request.urlopen(req, timeout=req_timeout) as r:
-                    return _extract_openai_text(json.loads(r.read()))
+                with _open_no_redirect(req, timeout=req_timeout) as r:
+                    return _extract_openai_text(_read_bounded_json(r))
             except urllib.error.HTTPError as exc:
                 log.warning("openai %s (%s) attempt %d/%d: HTTP %s",
                             url, model_name, attempt + 1, req_attempts, exc.code)
@@ -471,7 +484,7 @@ def _post_infer(
                 if k.lower() == "authorization":
                     req.add_unredirected_header("Authorization", v)
             with _open_no_redirect(req, timeout=timeout) as r:
-                return json.loads(r.read()).get("text", ""), None
+                return _read_bounded_json(r).get("text", ""), None
         except Exception as exc:
             last = exc
             log.warning("agent %s attempt %d/%d: %s",
@@ -489,7 +502,7 @@ def _ollama_generate(host: str, body: dict, timeout: int) -> dict:
         headers={"Content-Type": "application/json"},
     )
     with _open_no_redirect(request, timeout=timeout) as response:
-        return json.loads(response.read())
+        return _read_bounded_json(response)
 
 
 def configured_ollama_models() -> list[str]:

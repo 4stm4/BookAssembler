@@ -1416,6 +1416,11 @@ def create_app() -> FastAPI:
             # resolve_source_path then followed out of it.
             max_upload = int(os.environ.get("KAE_MAX_UPLOAD_BYTES", str(256 * 1024 * 1024)))
             name = os.path.basename(file.filename.replace("\\", "/"))
+            if "\x00" in name or not name or name in (".", ".."):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid upload filename",
+                )
             source_uri = f"upload://{name}"
             raw_bytes = await file.read(max_upload + 1)
             if len(raw_bytes) > max_upload:
@@ -1566,12 +1571,17 @@ def create_app() -> FastAPI:
                 detail=f"Document containing KRM node '{task.target_krm_id}' not found",
             )
 
-        hitl_manager.apply_human_correction(
-            doc=target_doc,
-            task_id=body.task_id,
-            correction_payload=body.correction_payload,
-            reviewer_id=body.reviewer_id,
-        )
+        try:
+            hitl_manager.apply_human_correction(
+                doc=target_doc,
+                task_id=body.task_id,
+                correction_payload=body.correction_payload,
+                reviewer_id=body.reviewer_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         _persist_doc(target_job_id, target_doc)
 
         audit_logger.log("HITL_CORRECTION", body.reviewer_id, {
@@ -1864,10 +1874,11 @@ def create_app() -> FastAPI:
                 detail=f"SEP Provider with ID '{provider_id}' not found",
             )
         except Exception as exc:
+            logging.getLogger(__name__).warning("SEP import failed for provider %s: %s", provider_id, type(exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Failed to import file from SEP provider: {str(exc)}",
-            )
+                detail="Failed to import file from SEP provider",
+            ) from exc
 
         ext = os.path.splitext(body.file_id)[1].lstrip(".")
         await _queue_import(
@@ -2019,9 +2030,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/jobs/{job_id}/page-image/{page_num}")
     async def get_page_image(job_id: str, page_num: int) -> Response:
-        doc = docs_store.get(job_id)
-        if doc is None:
-            raise HTTPException(status_code=404, detail="Document not found")
+        doc = _settled_doc(job_id)
         pdf_doc = await _open_source_pdf(job_id, doc)
         if page_num < 0 or page_num >= len(pdf_doc):
             pdf_doc.close()
@@ -2082,7 +2091,9 @@ def create_app() -> FastAPI:
                 page = pdf_doc[pg]
                 pw, ph = page.rect.width, page.rect.height
                 bb = vl.bounding_box
-                clip = fitz.Rect(bb.x0 * pw, bb.y0 * ph, bb.x1 * pw, bb.y1 * ph)
+                clip = fitz.Rect(bb.x0 * pw, bb.y0 * ph, bb.x1 * pw, bb.y1 * ph) & page.rect
+                if clip.is_empty or clip.width <= 0 or clip.height <= 0:
+                    raise HTTPException(status_code=400, detail="Diagram region is empty")
                 return page.get_pixmap(clip=clip, dpi=72).tobytes("jpeg", jpg_quality=85)
             finally:
                 pdf_doc.close()
@@ -2189,9 +2200,13 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=422, detail="The agent found no diagram in this region")
         if result.get("topology_unverified"):
             raise HTTPException(status_code=422, detail="The agent could not verify the diagram connections against the scan")
+        model_data = result.get("model") if isinstance(result.get("model"), dict) else None
+        if model_data is None:
+            raise HTTPException(status_code=503, detail="Vision agent returned invalid diagram model")
         kg = (graphs_store.get(job_id) or {}).get("kg")
         apply_diagram_reconstruction(node, dict(result, target_lang=body.target_lang), kg=kg)
-        _persist_doc(job_id, doc)
+        if job_id in job_manager._jobs:
+            _persist_doc(job_id, doc)
         audit_logger.log(
             "DIAGRAM_RECONSTRUCTED",
             "agent",
@@ -2199,8 +2214,8 @@ def create_app() -> FastAPI:
                 "job_id": job_id,
                 "block_id": block_id,
                 "model": result.get("agent_model", ""),
-                "nodes": len(result["model"].get("nodes") or []),
-                "edges": len(result["model"].get("edges") or []),
+                "nodes": len(model_data.get("nodes") or []),
+                "edges": len(model_data.get("edges") or []),
             },
         )
         return {"status": "reconstructed", "block_id": block_id, **result}
@@ -2349,13 +2364,18 @@ def create_app() -> FastAPI:
         import pymupdf as fitz
         pdf_doc = await _open_source_pdf(job_id, doc)
         pg = vl.page_or_screen_index
+        if pg < 0 or pg >= len(pdf_doc):
+            pdf_doc.close()
+            raise HTTPException(400, "Block page out of range")
 
         def _render() -> bytes:
             try:
                 page = pdf_doc[pg]
                 pw, ph = page.rect.width, page.rect.height
                 bb = vl.bounding_box
-                clip = fitz.Rect(bb.x0 * pw, bb.y0 * ph, bb.x1 * pw, bb.y1 * ph)
+                clip = fitz.Rect(bb.x0 * pw, bb.y0 * ph, bb.x1 * pw, bb.y1 * ph) & page.rect
+                if clip.is_empty or clip.width <= 0 or clip.height <= 0:
+                    raise HTTPException(400, "Block region is empty")
                 return page.get_pixmap(clip=clip, dpi=100).tobytes("png")
             finally:
                 pdf_doc.close()
@@ -2440,14 +2460,20 @@ def create_app() -> FastAPI:
             req = urllib.request.Request(f"{safe_host}{endpoint}", data=body,
                                          headers={"Content-Type": "application/json"})
             with _no_redirect_open(req, timeout=180) as r:
-                return json.loads(r.read()).get("text", "")
+                raw = r.read(16 * 1024 * 1024 + 1)
+                if len(raw) > 16 * 1024 * 1024:
+                    return None
+                return json.loads(raw).get("text", "")
         except Exception:
             # Backwards-compat: old GOT-OCR agents expose /ocr instead of /infer.
             try:
                 req = urllib.request.Request(f"{safe_host}/ocr", data=body,
                                              headers={"Content-Type": "application/json"})
                 with _no_redirect_open(req, timeout=180) as r:
-                    return json.loads(r.read()).get("text", "")
+                    raw = r.read(16 * 1024 * 1024 + 1)
+                    if len(raw) > 16 * 1024 * 1024:
+                        return None
+                    return json.loads(raw).get("text", "")
             except Exception:
                 logging.getLogger(__name__).exception("infer call failed")
                 return None
@@ -2461,7 +2487,7 @@ def create_app() -> FastAPI:
         node = _find_node(doc, block_id)
         if node is None or not isinstance(node, TableBlock):
             raise HTTPException(404, "Table not found")
-        host, model, kind = _pick_agent_for_role("table")
+        host, model, kind = await asyncio.to_thread(_pick_agent_for_role, "table")
         if not host:
             raise HTTPException(503, "No agent with role 'table' available")
         png = await _render_block_png(job_id, doc, node)
@@ -2528,7 +2554,9 @@ def create_app() -> FastAPI:
                     raise HTTPException(422, "Source page out of range")
                 page = pdf[body.page_index]
                 w, h = page.rect.width, page.rect.height
-                clip = fitz.Rect(w * region.x0, h * region.y0, w * region.x1, h * region.y1)
+                clip = fitz.Rect(w * region.x0, h * region.y0, w * region.x1, h * region.y1) & page.rect
+                if clip.is_empty or clip.width <= 0 or clip.height <= 0:
+                    raise HTTPException(422, "Empty source region")
                 zoom = min(4.0, 2200 / max(clip.width, clip.height))
                 return page.get_pixmap(clip=clip, matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY).tobytes("png")
 
@@ -2566,16 +2594,18 @@ def create_app() -> FastAPI:
         stop = translation_runs.get(safe_job_id)
         if stop is not None:
             stop.set()
+        json_path = os.path.join(_docs_dir, f"{safe_job_id}.json")
+        try:
+            os.remove(json_path)
+        except FileNotFoundError:
+            pass
         docs_store.pop(safe_job_id, None)
         graphs_store.pop(safe_job_id, None)
         progress_store.pop(safe_job_id, None)
         job_manager._jobs.pop(safe_job_id, None)
-        json_path = os.path.join(_docs_dir, f"{safe_job_id}.json")
-        if os.path.exists(json_path):
-            os.remove(json_path)
         if os.path.isdir(ssd_dir):
             import shutil
-            shutil.rmtree(ssd_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, ssd_dir, True)
         return {"status": "deleted", "job_id": safe_job_id}
 
     def _build_job_chunks(job_id: str, doc: KnowledgeDocument):
@@ -2613,6 +2643,12 @@ def create_app() -> FastAPI:
             if isinstance(body.relevant_ids, dict)
             else body.relevant_ids
         )
+        try:
+            ndcg = RetrievalEvaluator.compute_ndcg(
+                body.retrieved_ids, body.relevant_ids, body.k
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {
             "recall_at_k": RetrievalEvaluator.compute_recall_at_k(
                 body.retrieved_ids, relevant_for_rank, body.k
@@ -2620,9 +2656,7 @@ def create_app() -> FastAPI:
             "mrr_score": RetrievalEvaluator.compute_mrr(
                 body.retrieved_ids, relevant_for_rank
             ),
-            "ndcg_score": RetrievalEvaluator.compute_ndcg(
-                body.retrieved_ids, body.relevant_ids, body.k
-            ),
+            "ndcg_score": ndcg,
             "k": body.k,
         }
 
@@ -2920,7 +2954,7 @@ def create_app() -> FastAPI:
         _save_agents_config(defaults)
         return defaults
 
-    _agents_config_lock = threading.Lock()
+    _agents_config_lock = threading.RLock()
 
     def _save_agents_config(agents: List[Dict[str, str]]) -> None:
         from tempfile import NamedTemporaryFile
@@ -2945,7 +2979,10 @@ def create_app() -> FastAPI:
             safe_host = _validate_agent_host(host)
             req = urllib.request.Request(f"{safe_host}/api/tags")
             with _no_redirect_open(req, timeout=3) as resp:
-                data = json.loads(resp.read())
+                raw = resp.read(8 * 1024 * 1024 + 1)
+                if len(raw) > 8 * 1024 * 1024:
+                    return False, []
+                data = json.loads(raw)
                 return True, [m["name"] for m in data.get("models", [])]
         except Exception:
             return False, []
@@ -2968,7 +3005,10 @@ def create_app() -> FastAPI:
             try:
                 req = urllib.request.Request(f"{safe_host}/health")
                 with _no_redirect_open(req, timeout=5) as resp:
-                    data = json.loads(resp.read())
+                    raw = resp.read(8 * 1024 * 1024 + 1)
+                    if len(raw) > 8 * 1024 * 1024:
+                        return False, [], {}
+                    data = json.loads(raw)
                     tasks = data.get("tasks") or [data.get("model", kind)]
                     extra = {}
                     if kind == "managed":
@@ -3020,7 +3060,7 @@ def create_app() -> FastAPI:
         runner = _get_skills_runner()
         pack = runner.packs.get(skill_name)
         if pack is None:
-            return {"error": f"Skill pack '{skill_name}' not found"}
+            raise HTTPException(status_code=404, detail=f"Skill pack '{skill_name}' not found")
         doc = _settled_doc(job_id)
         active = doc.metadata.setdefault("active_skills", [])
         if skill_name not in active:
@@ -3085,38 +3125,40 @@ def create_app() -> FastAPI:
     async def add_agent(body: AgentCreateRequest) -> Dict[str, Any]:
         safe_host = _validate_agent_host(body.host)
         _validate_agent_credential(body)
-        agents = _load_agents_config()
-        if any(a["host"] == safe_host for a in agents):
-            raise HTTPException(400, "Agent with this host already exists")
-        entry: Dict[str, Any] = {
-            "name": body.name,
-            "host": safe_host,
-            "active_model": body.active_model,
-            "kind": body.kind,
-            "roles": body.roles,
-        }
-        if body.credential_id:
-            entry["credential_id"] = body.credential_id
-        agents.append(entry)
-        _save_agents_config(agents)
+        with _agents_config_lock:
+            agents = _load_agents_config()
+            if any(a["host"] == safe_host for a in agents):
+                raise HTTPException(400, "Agent with this host already exists")
+            entry: Dict[str, Any] = {
+                "name": body.name,
+                "host": safe_host,
+                "active_model": body.active_model,
+                "kind": body.kind,
+                "roles": body.roles,
+            }
+            if body.credential_id:
+                entry["credential_id"] = body.credential_id
+            agents.append(entry)
+            _save_agents_config(agents)
         return {"status": "added", "name": body.name}
 
     @app.put("/api/v1/agents/config")
     async def update_agent(body: AgentCreateRequest) -> Dict[str, Any]:
         safe_host = _validate_agent_host(body.host)
         _validate_agent_credential(body)
-        agents = _load_agents_config()
-        for a in agents:
-            if a["host"] == safe_host:
-                a["name"] = body.name
-                a["active_model"] = body.active_model
-                a["kind"] = body.kind
-                a["roles"] = body.roles
-                if body.credential_id is not None:
-                    a["credential_id"] = body.credential_id
-                    a.pop("api_key_env", None)
-                _save_agents_config(agents)
-                return {"status": "updated", "name": body.name}
+        with _agents_config_lock:
+            agents = _load_agents_config()
+            for a in agents:
+                if a["host"] == safe_host:
+                    a["name"] = body.name
+                    a["active_model"] = body.active_model
+                    a["kind"] = body.kind
+                    a["roles"] = body.roles
+                    if body.credential_id is not None:
+                        a["credential_id"] = body.credential_id
+                        a.pop("api_key_env", None)
+                    _save_agents_config(agents)
+                    return {"status": "updated", "name": body.name}
         raise HTTPException(404, "Agent not found")
 
     def _pick_agent_for_role(role: str) -> tuple:
@@ -3145,11 +3187,12 @@ def create_app() -> FastAPI:
 
     @app.delete("/api/v1/agents/{host:path}")
     async def delete_agent(host: str) -> Dict[str, Any]:
-        agents = _load_agents_config()
-        new = [a for a in agents if a["host"] != host]
-        if len(new) == len(agents):
-            raise HTTPException(404, "Agent not found")
-        _save_agents_config(new)
+        with _agents_config_lock:
+            agents = _load_agents_config()
+            new = [a for a in agents if a["host"] != host]
+            if len(new) == len(agents):
+                raise HTTPException(404, "Agent not found")
+            _save_agents_config(new)
         return {"status": "deleted"}
 
     # --- Node Refinement (HITL / LLM Agent) ---
@@ -3182,11 +3225,15 @@ def create_app() -> FastAPI:
         if body.mode == 'manual' and body.patch:
             if 'type' in body.patch and hasattr(target, 'block_type'):
                 target.block_type = body.patch['type']
-            if 'text' in body.patch:
+            if 'text' in body.patch and isinstance(body.patch['text'], str):
                 if hasattr(target, 'title'):
                     target.title = body.patch['text']
             target.classification_confidence = 1.0
             target.extraction_confidence = 1.0
+            if hasattr(target, 'update_confidence'):
+                target.update_confidence()
+            else:
+                target.confidence_score = 1.0
             _persist_doc(job_id, doc)
             audit_logger.log("HITL_CORRECTION", "user", {
                 "job_id": job_id, "node_id": body.node_id, "mode": "manual",
@@ -3215,7 +3262,7 @@ def create_app() -> FastAPI:
                 f'paragraph, toc_entry, caption, heading, code, formula, list_item, table_cell.\n\n'
                 f'Text: "{snippet}"\n\nType:'
             )
-            response = _call_ollama(prompt)
+            response = await asyncio.to_thread(_call_ollama, prompt)
             if not response:
                 return {"status": "error", "detail": "LLM unavailable or timed out"}
 
@@ -3299,24 +3346,26 @@ def create_app() -> FastAPI:
         # Prefer a vision agent (sees the page image); fall back to text-only ollama.
         from src.agents.router import pick as _pick_role, call_infer as _call_agent
         from src.analyzers.source_io import resolve_source_path as _resolve_source_path
-        host_v, model_v, _ = _pick_role("vision")
+        host_v, model_v, kind_v = _pick_role("vision")
         model = model_v
         resp: Optional[str] = None
         if host_v:
             try:
                 import pymupdf as fitz
-                pdf_path = _resolve_source_path(doc)
-                if pdf_path:
-                    pdf = fitz.open(pdf_path)
+                pdf = await _open_source_pdf(job_id, doc)
+                def _render_refine_page() -> Optional[bytes]:
                     try:
                         if 0 <= page < len(pdf):
-                            png = pdf[page].get_pixmap(dpi=100).tobytes("png")
-                        else:
-                            png = None
+                            return pdf[page].get_pixmap(dpi=100).tobytes("png")
+                        return None
                     finally:
                         pdf.close()
-                    if png is not None:
-                        resp = await asyncio.to_thread(_call_agent, host_v, "vision", png, prompt)
+                png = await asyncio.to_thread(_render_refine_page)
+                if png is not None:
+                    resp = await asyncio.to_thread(
+                        _call_agent, host_v, "vision", png, prompt,
+                        kind=kind_v, model=model_v,
+                    )
             except Exception:
                 logging.getLogger(__name__).exception("vision refine-page failed; falling back")
         if not resp:
@@ -3374,13 +3423,12 @@ def create_app() -> FastAPI:
         r"\s+(?=(?:Section|Chapter|Appendix|Part|Глава|Раздел|Приложение)\b|\d+\.\d)",
         _re_toc.IGNORECASE,
     )
-    _RE_TOC_ENTRY = _re_toc.compile(
-        r"^(?P<kind>Section|Chapter|Appendix|Part|Глава|Раздел|Приложение)?\s*"
-        r"(?P<num>[A-Z0-9]+(?:\.\d+)*)?\s*"
-        r"(?P<title>.*?)"
-        r"(?:\s*[.\s]{2,}\s*|\s+)(?P<page>\d{1,4}|[ivxlcdm]+|[IVXLCDM]+)?\s*$",
+    _RE_TOC_PREFIX = _re_toc.compile(
+        r"^(?:(?P<kind>Section|Chapter|Appendix|Part|Глава|Раздел|Приложение)\s+)?"
+        r"(?:(?P<num>[A-Z0-9]+(?:\.\d+)*)\s+)?",
         _re_toc.IGNORECASE,
     )
+    _ROMAN_CHARS = frozenset("ivxlcdm")
 
     def _split_toc_line(text: str) -> List[str]:
         """Split OCR-glued TOC lines at prefix boundaries ("Section 2 X 2.1 Y…")."""
@@ -3390,13 +3438,27 @@ def create_app() -> FastAPI:
     def _parse_toc_entry(text: str) -> Dict[str, Any]:
         """Extract {level, number, title, target_page, display} from one entry."""
         t = text.strip()
-        m = _RE_TOC_ENTRY.match(t)
-        if not m:
-            return {"level": 1, "number": None, "title": t, "target_page": None, "display": t}
-        kind = (m.group("kind") or "").strip()
-        num = (m.group("num") or "").strip()
-        title = (m.group("title") or "").strip(" .·—-").strip()
-        page = m.group("page")
+        pm = _RE_TOC_PREFIX.match(t)
+        kind = (pm.group("kind") or "").strip() if pm else ""
+        num = (pm.group("num") or "").strip() if pm else ""
+        rest = t[pm.end():] if pm else t
+        page = None
+        stripped_rest = rest.rstrip()
+        i = len(stripped_rest)
+        while i > 0 and stripped_rest[i - 1].isascii() and (
+            stripped_rest[i - 1].isdigit() or stripped_rest[i - 1].lower() in _ROMAN_CHARS
+        ):
+            i -= 1
+        candidate = stripped_rest[i:]
+        before = stripped_rest[:i]
+        is_page = bool(candidate) and (
+            (candidate.isdigit() and len(candidate) <= 4)
+            or (candidate.isalpha() and set(candidate.lower()) <= _ROMAN_CHARS)
+        )
+        if is_page and before and (before[-1].isspace() or before.endswith("..")) and before.strip(" .·—-"):
+            page = candidate
+            rest = before
+        title = rest.strip(" .·—-").strip()
         try:
             page_num = int(page) if page and page.isdigit() else None
         except Exception:
@@ -3782,9 +3844,8 @@ def create_app() -> FastAPI:
         """
         Server-Sent Events (SSE) endpoint broadcasting all PyJobKit job status and progress events.
         """
-        queue = pyjobkit_bridge.subscribe_global_events()
-
         async def event_generator() -> AsyncGenerator[str, None]:
+            queue = pyjobkit_bridge.subscribe_global_events()
             yield ": connected\n\n"
             try:
                 while True:

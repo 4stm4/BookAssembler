@@ -2,7 +2,9 @@
 
 import base64
 import hmac
+import posixpath
 import time
+from urllib.parse import urlparse
 
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
@@ -48,21 +50,36 @@ class APIAuthMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] in {"http", "websocket"}:
-            path = scope["path"]
+            raw_path = scope["path"]
             root = scope.get("root_path", "").rstrip("/")
-            if root and path.startswith(root + "/"):
-                path = path[len(root):]
+            if root and raw_path.startswith(root + "/"):
+                raw_path = raw_path[len(root):]
+            path = posixpath.normpath(raw_path) if raw_path else "/"
+            if not path.startswith("/"):
+                path = "/" + path
             # Every route under /api/v1/corpora enforces its own scoped Bearer token.
-            is_corpus = path == "/api/v1/corpora" or path.startswith("/api/v1/corpora/")
-            if (path == "/api/v1" or path.startswith("/api/v1/")) and not is_corpus and not self._authenticated(
-                HTTPConnection(scope)
-            ):
+            has_dot_segments = any(part == ".." for part in raw_path.split("/"))
+            is_corpus = not has_dot_segments and (path == "/api/v1/corpora" or path.startswith("/api/v1/corpora/"))
+            if (path == "/api/v1" or path.startswith("/api/v1/")) and not is_corpus:
+                conn = HTTPConnection(scope)
                 if scope["type"] == "websocket":
-                    await send({"type": "websocket.close", "code": 1008})
-                else:
-                    response = JSONResponse({"detail": "Unauthorized"}, status_code=401, headers={
-                        "WWW-Authenticate": 'Basic realm="BookAssembler", charset="UTF-8"',
-                    })
-                    await response(scope, receive, send)
-                return
+                    origin = conn.headers.get("origin")
+                    host = conn.headers.get("host")
+                    if origin and self._valid_session(conn.cookies.get("kae_session", "")):
+                        try:
+                            origin_host = urlparse(origin).netloc
+                        except ValueError:
+                            origin_host = ""
+                        if not origin_host or origin_host != host:
+                            await send({"type": "websocket.close", "code": 1008})
+                            return
+                if not self._authenticated(conn):
+                    if scope["type"] == "websocket":
+                        await send({"type": "websocket.close", "code": 1008})
+                    else:
+                        response = JSONResponse({"detail": "Unauthorized"}, status_code=401, headers={
+                            "WWW-Authenticate": 'Basic realm="BookAssembler", charset="UTF-8"',
+                        })
+                        await response(scope, receive, send)
+                    return
         await self.app(scope, receive, send)
