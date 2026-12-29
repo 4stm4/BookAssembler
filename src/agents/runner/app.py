@@ -79,7 +79,12 @@ class TextTaskRequest(BaseModel):
     max_new_tokens: Optional[int] = Field(default=None, ge=1)
 
 
+_MAX_IMAGE_B64_BYTES = 32 * 1024 * 1024
+
+
 def _decode_png(b64: str) -> bytes:
+    if len(b64) > _MAX_IMAGE_B64_BYTES:
+        raise HTTPException(413, "image_b64 exceeds maximum allowed size")
     try:
         return base64.b64decode(b64, validate=True)
     except binascii.Error as e:

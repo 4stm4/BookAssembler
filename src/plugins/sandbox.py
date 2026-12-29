@@ -276,3 +276,10 @@ def _block_network() -> None:
 
     socket.socket = _denied  # type: ignore[misc,assignment]
     socket.create_connection = _denied  # type: ignore[assignment]
+    if hasattr(socket, "fromfd"):
+        socket.fromfd = _denied  # type: ignore[misc,assignment]
+    if hasattr(socket, "socketpair"):
+        socket.socketpair = _denied  # type: ignore[misc,assignment]
+    _low = sys.modules.get("_socket")
+    if _low is not None and hasattr(_low, "socket"):
+        _low.socket = _denied  # type: ignore[attr-defined]

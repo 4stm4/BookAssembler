@@ -854,18 +854,28 @@ def corpus_router(bridge, serialize):
     async def validate(key: str, _: str = Depends(_operator)):
         get(key, "run")
 
+        previous: dict[str, str] = {}
+
         def mark(row):
             if row["status"] not in {"reviewing", "blocked", "ready"}:
                 raise Conflict("RUN_NOT_SETTLED")
+            previous["status"] = row["status"]
             row.update(status="validating", attempt=row["attempt"] + 1)
 
         try:
             run = store.update(key, "run", mark)
         except Conflict as exc:
             raise HTTPException(409, detail=str(exc)) from exc
-        await bridge.submit_kae_job("corpus_validate", {"job_id": key, "attempt": run["attempt"]},
-                                    idempotency_key=f"corpus-validation-{key}-{run['attempt']}",
-                                    max_attempts=1, timeout_s=3600)
+        try:
+            await bridge.submit_kae_job("corpus_validate", {"job_id": key, "attempt": run["attempt"]},
+                                        idempotency_key=f"corpus-validation-{key}-{run['attempt']}",
+                                        max_attempts=1, timeout_s=3600)
+        except Exception:
+            def rollback(row):
+                if row["status"] == "validating" and row["attempt"] == run["attempt"]:
+                    row["status"] = previous["status"]
+            store.update(key, "run", rollback)
+            raise
         return {"run_id": key, "status": "validating"}
 
     @router.get("/runs/{key}/quality")

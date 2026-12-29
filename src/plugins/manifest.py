@@ -38,14 +38,24 @@ class PluginManifest:
     @classmethod
     def from_yaml(cls, yaml_text: str) -> "PluginManifest":
         data = yaml.safe_load(yaml_text) or {}
-        perms_data = data.get("permissions", {})
+        if not isinstance(data, dict):
+            raise ValueError("plugin.yaml must contain a YAML mapping")
+        perms_data = data.get("permissions") or {}
+        if not isinstance(perms_data, dict):
+            raise ValueError("plugin.yaml permissions must be a mapping")
+        raw_mem = perms_data.get("max_memory_mb", 512)
+        if isinstance(raw_mem, bool) or not isinstance(raw_mem, int) or raw_mem < 0:
+            raise ValueError("plugin.yaml max_memory_mb must be a non-negative integer")
+        raw_timeout = perms_data.get("timeout_seconds", 300)
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or raw_timeout <= 0:
+            raise ValueError("plugin.yaml timeout_seconds must be a positive integer")
         perms = PluginPermissions(
             krm_permissions=perms_data.get("krm_permissions", []),
             rg_permissions=perms_data.get("rg_permissions", []),
             kg_permissions=perms_data.get("kg_permissions", []),
-            allow_network=perms_data.get("allow_network", False),
-            max_memory_mb=perms_data.get("max_memory_mb", 512),
-            timeout_seconds=perms_data.get("timeout_seconds", 300),
+            allow_network=bool(perms_data.get("allow_network", False)),
+            max_memory_mb=raw_mem,
+            timeout_seconds=raw_timeout,
         )
         eps: Dict[str, List[PluginEntryPoint]] = {}
         for category, items in (data.get("entry_points") or {}).items():

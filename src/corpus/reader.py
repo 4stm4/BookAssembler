@@ -105,13 +105,24 @@ def verify(path: Path, *, receipt_sha256: str | None = None,
         return report
 
 
+_MAX_META_BYTES = 16 * 1024 * 1024
+_MAX_PACKAGE_BYTES = 8 * 1024**3
+
+
+def _read_member_bounded(package: zipfile.ZipFile, name: str, limit: int) -> bytes:
+    with package.open(name) as stream:
+        raw = stream.read(limit + 1)
+    _require(len(raw) <= limit, "PACKAGE_SIZE_LIMIT")
+    return raw
+
+
 def _verify_zip(package: zipfile.ZipFile, trusted: dict[str, dict] | None, *, expected_scope: str | None = None) -> dict:
     filenames = package.namelist()
     _require(len(filenames) == len(set(filenames)), "DUPLICATE_FILE")
     _require("manifest.json" in filenames and all("/" not in name and "\\" not in name for name in filenames),
              "FILE_SCOPE")
-    _require(sum(info.file_size for info in package.infolist()) <= 8 * 1024**3, "PACKAGE_SIZE_LIMIT")
-    manifest = _json(package.read("manifest.json"))
+    _require(sum(info.file_size for info in package.infolist()) <= _MAX_PACKAGE_BYTES, "PACKAGE_SIZE_LIMIT")
+    manifest = _json(_read_member_bounded(package, "manifest.json", _MAX_META_BYTES))
     _require(manifest.get("schema_version") == "kae.corpus.release.v1", "RELEASE_SCHEMA")
     scope = manifest["scope"]
     _require(scope in SCOPES, "FILE_SCOPE")
@@ -133,6 +144,7 @@ def _verify_zip(package: zipfile.ZipFile, trusted: dict[str, dict] | None, *, ex
                 _require(raw.endswith(b"\n") and not raw.endswith(b"\r\n") and raw != b"\n", "JSONL_LINE")
                 yield _json(raw[:-1]), raw[:-1]
 
+    total_actual = 0
     for name, claim in manifest["files"].items():
         checksum = hashlib.sha256()
         count = size = 0
@@ -141,10 +153,12 @@ def _verify_zip(package: zipfile.ZipFile, trusted: dict[str, dict] | None, *, ex
                 count += 1
                 checksum.update(chunk)
                 size += len(chunk)
+                total_actual += len(chunk)
+                _require(total_actual <= _MAX_PACKAGE_BYTES, "PACKAGE_SIZE_LIMIT")
         _require(checksum.hexdigest() == claim["sha256"] and size == claim["bytes"], "FILE_CHECKSUM")
         if name.endswith(".jsonl"):
             _require(claim["lines"] == count, "FILE_COUNT")
-    tokenizer = package.read("tokenizer.json")
+    tokenizer = _read_member_bounded(package, "tokenizer.json", _MAX_META_BYTES)
     _require(hash_bytes(tokenizer) == manifest["tokenizer_sha256"], "TOKENIZER_CHECKSUM")
     vocabulary = _json(tokenizer)
     _require(vocabulary["schema"] == "kae.utf8_dictionary.v1", "TOKENIZER_SCHEMA")

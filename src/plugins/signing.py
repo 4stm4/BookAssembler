@@ -136,11 +136,22 @@ def load_trusted_key(pubkey_id: str, keys_dir: Optional[Path] = None) -> Optiona
         return None
     d = keys_dir or _TRUSTED_KEYS_DIR
     key_path = d / f"{pubkey_id}.pub"
-    if not key_path.exists():
+    if key_path.is_symlink() or not key_path.is_file():
         return None
-    raw = key_path.read_bytes().strip()
     try:
-        return base64.b64decode(raw)
+        root_real = d.resolve()
+        key_real = key_path.resolve()
+        if not key_real.is_relative_to(root_real):
+            return None
+        with key_path.open("rb") as stream:
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return None
+        raw = raw.strip()
+    except OSError:
+        return None
+    try:
+        return base64.b64decode(raw, validate=True)
     except Exception:
         return raw
 

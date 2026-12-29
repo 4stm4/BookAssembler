@@ -58,7 +58,12 @@ class AnnounceRequest(BaseModel):
     secret: str
 
 
+_MAX_IMAGE_B64_BYTES = 32 * 1024 * 1024
+
+
 def _decode_png(image_b64: str) -> bytes:
+    if len(image_b64) > _MAX_IMAGE_B64_BYTES:
+        raise HTTPException(413, "image_b64 exceeds maximum allowed size")
     try:
         return base64.b64decode(image_b64, validate=True)
     except binascii.Error as e:
