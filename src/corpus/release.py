@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -85,13 +86,19 @@ def _example(unit: dict, tokenizer: profiles.DictionaryTokenizer, profile: str, 
     if task.get("profile") != profile or unit.get("review_state") != "image_verified":
         return {"reason": "PROFILE_ANNOTATION_REQUIRED"}
     if profile == "ru_norm_v1":
+        if "input" not in task or "surfaces" not in task:
+            return {"reason": "PROFILE_ANNOTATION_REQUIRED"}
         result = profiles.normalization(task["input"], source, surfaces=task["surfaces"])
     elif profile == "qa_v1":
+        if any(k not in task for k in ("question", "answer", "answer_span")):
+            return {"reason": "PROFILE_ANNOTATION_REQUIRED"}
         result = profiles.qa(source, task["question"], task["answer"], True, task["answer_span"])
         if result["status"] == "keep":
             result = {"evidence": source, "question": task["question"], "answer": result["answer"],
                       "answer_span": task["answer_span"]}
     else:
+        if "input" not in task or "operation" not in task:
+            return {"reason": "PROFILE_ANNOTATION_REQUIRED"}
         result = profiles.correction(source, task["input"], task["operation"], True)
     if not result.get("reason"):
         input_text = ((result["question"] + "\n\n" + result["evidence"]) if profile == "qa_v1" else result["input"])
@@ -143,6 +150,8 @@ def leakage(units: list[dict], minimum: int = 80) -> list[dict]:
                         failures.append({"reason": "PASSAGE_NEAR_MATCH",
                                          "units": [previous["unit_id"], unit["unit_id"]]})
                         break
+                if len(near_windows) >= 250_000:
+                    raise BlockedRelease("LEAKAGE_INDEX_LIMIT")
                 index = len(near_windows)
                 near_windows.append((shingles, unit))
                 for shingle in shingles:
@@ -177,7 +186,7 @@ def prepare(units: list[dict], *, profile: str, seed: int, window: int, pinned: 
         candidates.append(unit)
         group_sizes[unit["family_id"]] += len(unit["text"])
     assignments = plan_splits(list(group_sizes), pinned=pinned, volumes=dict(group_sizes), seed=seed, targets=targets)
-    if "reason" in assignments:
+    if assignments.get("status") == "blocked":
         raise BlockedRelease(assignments["reason"])
     chosen = [{**unit, "split": assignments[unit["family_id"]]} for unit in candidates]
     if failures := leakage(chosen):
@@ -292,13 +301,22 @@ def check_release_file(path: Path, claim: dict) -> None:
 
 
 def read_release_receipt(directory: Path, snapshot: str, *, expected: dict | None = None) -> dict:
-    receipt = json.loads((directory / "receipt.json").read_bytes())
+    receipt_path = directory / "receipt.json"
+    try:
+        if receipt_path.stat().st_size > 1024 * 1024:
+            raise BlockedRelease("RELEASE_RECEIPT_MISMATCH")
+        receipt = json.loads(receipt_path.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BlockedRelease("RELEASE_RECEIPT_MISMATCH") from exc
     if not isinstance(receipt, dict) or set(receipt) != set(SCOPES) or (expected is not None and receipt != expected):
         raise BlockedRelease("RELEASE_RECEIPT_MISMATCH")
     for scope, claim in receipt.items():
         if not isinstance(claim, dict) or claim.get("scope") != scope or claim.get("snapshot_id") != snapshot:
             raise BlockedRelease("RELEASE_RECEIPT_MISMATCH")
-        check_release_file(directory / f"{scope}.zip", claim)
+        try:
+            check_release_file(directory / f"{scope}.zip", claim)
+        except (KeyError, OSError, TypeError) as exc:
+            raise BlockedRelease("RELEASE_ARTIFACT_MISMATCH") from exc
     return receipt
 
 
@@ -335,7 +353,9 @@ def publish(destination: Path, snapshot: str, prepared: dict, report: dict, buil
         sync_directory(first)
         try:
             os.rename(first, destination)
-        except FileExistsError:
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
             receipt = read_release_receipt(destination, snapshot, expected=receipt)
         sync_directory(destination.parent)
         sync_directory(destination.parent.parent)

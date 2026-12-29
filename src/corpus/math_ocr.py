@@ -211,17 +211,22 @@ def reread_equations(gray: np.ndarray, lines: list[Line], read) -> list[Line]:
 
 
 def _shape(ink: np.ndarray, box: Box) -> np.ndarray:
-    x0, y0, x1, y1 = box
+    h, w = ink.shape[:2]
+    x0, y0, x1, y1 = max(0, int(box[0])), max(0, int(box[1])), min(w, int(box[2])), min(h, int(box[3]))
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("Empty glyph crop")
     return cv2.resize(ink[y0:y1, x0:x1], (14, 20), interpolation=cv2.INTER_AREA).astype(np.float32)
 
 
 def _digits(ink: np.ndarray, lines: list[Line], height: float) -> dict[str, list[tuple[np.ndarray, float]]]:
+    h, w = ink.shape[:2]
     digits: dict[str, list[tuple[np.ndarray, float]]] = {}
     for line in lines:
         for glyph in line.glyphs:
             x0, y0, x1, y1 = glyph.box
             if (glyph.text in "0123456789" and len(glyph.text) == 1 and glyph.confidence >= 96
-                    and .8 * height <= y1 - y0 <= 1.25 * height and x1 > x0):
+                    and .8 * height <= y1 - y0 <= 1.25 * height
+                    and 0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
                 examples = digits.setdefault(glyph.text, [])
                 if len(examples) < 16:
                     examples.append((_shape(ink, glyph.box), (x1 - x0) / (y1 - y0)))
@@ -341,7 +346,7 @@ def _unit_powers(line: Line, components: list[Box], binary, digits, baseline: fl
         box = nearby[0]
         consume_suffix = (unit[2] and suffix and max(box[0], suffix.box[0]) < min(box[2], suffix.box[2])
                           and max(box[1], suffix.box[1]) < min(box[3], suffix.box[3]))
-        name = unit[1].translate(str.maketrans("cxkmх", "сккмк"))
+        name = unit[1].lower().translate(str.maketrans("cxkmх", "сккмк"))
         yield unit.start(1), unit.end(2) if consume_suffix else unit.end(1), name + digit.translate(_SUPER)
 
 
@@ -427,7 +432,7 @@ def math_repairs(gray: np.ndarray, lines: list[Line]) -> dict[Box, tuple[str, in
             if len(nearby) == 1 and (digit := _read_digit(binary, nearby[0], digits)):
                 powers.append((base.at + 1, following.at + 1, digit.translate(_SUPER)))
         _, fraction_count = _apply(line.text, fractions)
-        _, total = _apply(line.text, fractions + powers)
+        _, power_count = _apply(line.text, powers)
         marks = [box for box in punctuation if line.box[0] <= box[0] <= line.box[2]
                  and y - height <= box[1] <= y + .17 * height]
         adjacent = min((following for following in lines
@@ -438,5 +443,5 @@ def math_repairs(gray: np.ndarray, lines: list[Line]) -> dict[Box, tuple[str, in
         marks_edits = list(_numeric_marks(line, marks, y, height))
         text, _ = _apply(line.text, fractions + powers + marks_edits + ([wrap] if wrap else []))
         if line.text != text:
-            result[line.box] = (text, fraction_count, total - fraction_count)
+            result[line.box] = (text, fraction_count, power_count)
     return result

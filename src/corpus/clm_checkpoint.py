@@ -47,6 +47,12 @@ def load_checkpoint(path: Path, expected_sha256: str | None = None):
             if expected_sha256 is not None and checksum != expected_sha256:
                 raise ValueError("CHECKPOINT_HASH_MISMATCH")
             stream.seek(0)
+            max_unpacked = int(os.environ.get("KAE_MAX_CHECKPOINT_BYTES", str(512 * 1024 * 1024)))
+            with zipfile.ZipFile(stream) as zf:
+                entries = zf.infolist()
+                if len(entries) > 64 or sum(e.file_size for e in entries) > max_unpacked:
+                    raise ValueError("CHECKPOINT_TOO_LARGE")
+            stream.seek(0)
             with np.load(stream, allow_pickle=False) as archive:
                 report = json.loads(archive["metadata"].item())
                 tokenizer = json.loads(archive["tokenizer"].item())
@@ -83,6 +89,8 @@ def load_checkpoint(path: Path, expected_sha256: str | None = None):
                 if schema == LEGACY_SCHEMA:
                     return report, tokenizer, weights, None, None, checksum
                 best = read_weights("selected_") if selection is not None else None
+                if schema == SCHEMA and selection is None and report.get("epochs") and report.get("validation_sha256") is not None:
+                    raise ValueError("INVALID_CHECKPOINT")
                 if best is not None:
                     epoch = selection["epoch"]
                     if (type(epoch) is not int or not 1 <= epoch <= len(report["epochs"])
@@ -102,13 +110,16 @@ def load_checkpoint(path: Path, expected_sha256: str | None = None):
 def save_checkpoint(output, report, tokenizer, weights, best, unigram, *, replace=False):
     if not all(np.isfinite(value).all() for value in weights.values()):
         raise ValueError("NONFINITE_MODEL_WEIGHTS")
+    if best is not None and not all(np.isfinite(value).all() for value in best.values()):
+        raise ValueError("NONFINITE_MODEL_WEIGHTS")
     selected = {"selected_" + key: value for key, value in best.items()} if best is not None else {}
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".clm-", dir=output.parent) as work:
         temporary = Path(work) / "weights.npz"
         with temporary.open("wb") as stream:
             np.savez_compressed(stream, **weights, **selected, unigram=unigram,
-                                metadata=json.dumps(report, allow_nan=False), tokenizer=json.dumps(tokenizer))
+                                metadata=json.dumps(report, allow_nan=False),
+                                tokenizer=json.dumps(tokenizer, allow_nan=False))
             stream.flush()
             os.fsync(stream.fileno())
         if replace:

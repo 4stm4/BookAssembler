@@ -12,7 +12,7 @@ def label_candidates(node):
     """Locate OCR labels that can be replaced without covering a crossing stroke."""
     ink = (node.metadata or {}).get("printed_ink") or {}
     shape, box = ink.get("shape"), ink.get("box")
-    if not shape or not box:
+    if not shape or not box or not isinstance(shape, (list, tuple)) or len(shape) != 2:
         return {}
     rows, cols = shape
     x0, y0, x1, y1 = box

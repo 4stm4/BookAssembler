@@ -165,14 +165,14 @@ def render(blocks: list[dict], links: list[dict], *, reading_order=None, tombsto
             del active[key]
     if not active:
         return rejected("FIGURE_REQUIRED" if excluded else "EMPTY_CONTENT")
-    if alternate_reading is not None and not verified:
-        original = nfc(next(iter(active.values()))["text"])
-        if original != nfc(alternate_reading):
-            return rejected("CRITICAL_MISMATCH")
     order = reading_order if reading_order is not None else list(active)
     order = [key for key in order if key in active]
     if len(order) != len(active) or set(order) != active.keys():
         return rejected("INVALID_READING_ORDER")
+    if alternate_reading is not None and not verified:
+        original = nfc("\n".join(active[k]["text"] for k in order))
+        if original != nfc(alternate_reading):
+            return rejected("CRITICAL_MISMATCH")
     successor = {}
     predecessor = {}
     for link in links:

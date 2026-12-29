@@ -83,12 +83,18 @@ def validate(example: Example, source_text: str, extraction_issues: list[str], l
         facts = [Fact(**fact) for fact in data["facts"]]
         query = Fact(**data["query"])
         rendered = render_case(example.family, facts, query, language)
+        try:
+            verdict = compute_verdict(facts, query)
+            correct = answer == verdict and question == rendered
+            detail = "Independent fact lookup and exact controlled wording agree"
+        except ValueError as exc:
+            correct = False
+            detail = str(exc)
         checks.extend([
             status("source_support", bool(example.unit), "PDF anchors support truth conditions and negation", "Missing anchors for formal rule"),
             status("answer_format", answer in {"confirmed", "refuted", "unknown"},
                    "One formal verdict", "Expected one formal verdict"),
-            status("answer_correctness", answer == compute_verdict(facts, query) and question == rendered,
-                   "Independent fact lookup and exact controlled wording agree", "Answer or wording differs from the formal case"),
+            status("answer_correctness", correct, detail, detail if not correct else "Answer or wording differs from the formal case"),
         ])
     else:
         checks.extend([

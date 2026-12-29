@@ -13,6 +13,7 @@ import asyncio
 import json
 from typing import Any, Dict, List, Optional
 import urllib.error
+from urllib.parse import urlparse
 import urllib.request
 
 from src.connectors.llm_base import (
@@ -22,6 +23,33 @@ from src.connectors.llm_base import (
     LLMResponse,
 )
 from src.security.manager import Capability, get_security_manager
+
+_ORIG_URLOPEN = urllib.request.urlopen
+_MAX_LLM_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _open_url(req: urllib.request.Request, timeout: float):
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
+def _read_bounded(resp: Any, limit: int = _MAX_LLM_RESPONSE_BYTES) -> bytes:
+    try:
+        raw = resp.read(limit + 1)
+    except TypeError:
+        raw = resp.read()
+    if len(raw) > limit:
+        raise LLMProviderUnavailableError("LLM response exceeds maximum allowed size")
+    return raw
 
 
 class OpenAICompatibleAdapter(BaseLLMAdapter):
@@ -37,7 +65,15 @@ class OpenAICompatibleAdapter(BaseLLMAdapter):
         provider_name: str = "openai_compatible",
         timeout: float = 30.0,
     ) -> None:
-        self.endpoint_url = endpoint_url.rstrip("/")
+        cleaned = endpoint_url.rstrip("/")
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid LLM endpoint URL: {endpoint_url!r}")
+        for suffix in ("/v1/chat/completions", "/chat/completions", "/v1/models", "/v1"):
+            if cleaned.endswith(suffix):
+                cleaned = cleaned[: -len(suffix)]
+                break
+        self.endpoint_url = cleaned.rstrip("/")
         self.api_key = api_key or "no-key"
         self.model_name = model_name
         self.provider_name = provider_name
@@ -49,23 +85,25 @@ class OpenAICompatibleAdapter(BaseLLMAdapter):
         """
         get_security_manager().enforce(Capability.ACCESS_NETWORK_LLM)
 
-        url = self.endpoint_url
-        if not url.endswith("/chat/completions"):
-            url = f"{url}/v1/chat/completions"
+        url = f"{self.endpoint_url}/v1/chat/completions"
 
         data = json.dumps(payload).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
         }
 
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        req.add_unredirected_header("Authorization", f"Bearer {self.api_key}")
 
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                resp_bytes = response.read()
-                res_dict: Dict[str, Any] = json.loads(resp_bytes.decode("utf-8"))
+            with _open_url(req, timeout=self.timeout) as response:
+                resp_bytes = _read_bounded(response)
+                res_dict = json.loads(resp_bytes.decode("utf-8"))
+                if not isinstance(res_dict, dict):
+                    raise LLMProviderUnavailableError("LLM response must be a JSON object")
                 return res_dict
+        except LLMProviderUnavailableError:
+            raise
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, Exception) as exc:
             raise LLMProviderUnavailableError(
                 f"LLM Provider '{self.provider_name}' at '{self.endpoint_url}' unavailable: {exc}"
@@ -92,20 +130,30 @@ class OpenAICompatibleAdapter(BaseLLMAdapter):
 
         try:
             res_json = await asyncio.to_thread(self._sync_request, payload)
-        except LLMProviderUnavailableError:
+        except (LLMProviderUnavailableError, PermissionError):
             raise
         except Exception as exc:
             raise LLMProviderUnavailableError(
                 f"Unexpected error calling provider '{self.provider_name}': {exc}"
             ) from exc
 
-        choices = res_json.get("choices", [])
-        if not choices:
+        choices = res_json.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise LLMProviderUnavailableError(
                 f"Invalid response from provider '{self.provider_name}': missing 'choices'"
             )
 
-        text_content = choices[0].get("message", {}).get("content", "")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise LLMProviderUnavailableError(
+                f"Invalid response from provider '{self.provider_name}': missing 'message'"
+            )
+        raw_content = message.get("content", "")
+        if not isinstance(raw_content, str):
+            raise LLMProviderUnavailableError(
+                f"Invalid response from provider '{self.provider_name}': non-string 'content'"
+            )
+        text_content = raw_content
 
         raw_json: Optional[Dict[str, Any]] = None
         if request.response_format_json:
@@ -116,9 +164,10 @@ class OpenAICompatibleAdapter(BaseLLMAdapter):
             except Exception:
                 raw_json = None
 
-        usage = res_json.get("usage", {})
-        prompt_tokens = usage.get("prompt_tokens", 0)
-        completion_tokens = usage.get("completion_tokens", 0)
+        usage = res_json.get("usage")
+        usage_dict = usage if isinstance(usage, dict) else {}
+        prompt_tokens = int(usage_dict.get("prompt_tokens") or 0)
+        completion_tokens = int(usage_dict.get("completion_tokens") or 0)
 
         return LLMResponse(
             text_content=text_content,
@@ -132,12 +181,13 @@ class OpenAICompatibleAdapter(BaseLLMAdapter):
         """
         Synchronous health check ping.
         """
-        url = f"{self.endpoint_url}/v1/models" if not self.endpoint_url.endswith("/models") else self.endpoint_url
-        headers = {"Authorization": f"Bearer {self.api_key}"}
-        req = urllib.request.Request(url, headers=headers, method="GET")
+        get_security_manager().enforce(Capability.ACCESS_NETWORK_LLM)
+        url = f"{self.endpoint_url}/v1/models"
+        req = urllib.request.Request(url, method="GET")
+        req.add_unredirected_header("Authorization", f"Bearer {self.api_key}")
 
         try:
-            with urllib.request.urlopen(req, timeout=5.0) as response:
+            with _open_url(req, timeout=5.0) as response:
                 return response.status in (200, 204)
         except Exception:
             return False
@@ -148,6 +198,8 @@ class OpenAICompatibleAdapter(BaseLLMAdapter):
         """
         try:
             return await asyncio.to_thread(self._sync_health)
+        except PermissionError:
+            raise
         except Exception:
             return False
 
@@ -173,6 +225,8 @@ class HybridLLMRouter(BaseLLMAdapter):
             try:
                 response = await adapter.generate(request)
                 return response
+            except PermissionError:
+                raise
             except LLMProviderUnavailableError as exc:
                 last_exception = exc
                 continue

@@ -46,6 +46,12 @@ class BuildLockManifest:
         Deserializes BuildLockManifest from a JSON string.
         """
         data = json.loads(json_str)
+        if not isinstance(data, dict):
+            raise ValueError("Build lock manifest must be a JSON object")
+        comp = data.get("components_hashes", {})
+        art = data.get("artifacts_hashes", {})
+        if not isinstance(comp, dict) or not isinstance(art, dict):
+            raise ValueError("Build lock hash maps must be JSON objects")
         return cls(
             schema_version=data.get("schema_version", "1.0"),
             build_id=data["build_id"],
@@ -55,8 +61,8 @@ class BuildLockManifest:
             kae_core_version=data["kae_core_version"],
             recipe_id=data["recipe_id"],
             recipe_version=data["recipe_version"],
-            components_hashes=dict(data.get("components_hashes", {})),
-            artifacts_hashes=dict(data.get("artifacts_hashes", {})),
+            components_hashes=dict(comp),
+            artifacts_hashes=dict(art),
         )
 
 
@@ -120,6 +126,8 @@ class BuildLockManager:
         """
         Verifies whether current build manifest matches reference manifest across all hashes and versions.
         """
+        if current_manifest.schema_version != reference_manifest.schema_version:
+            return False
         if current_manifest.source_sha256 != reference_manifest.source_sha256:
             return False
         if current_manifest.recipe_id != reference_manifest.recipe_id:

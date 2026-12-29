@@ -139,8 +139,14 @@ class CorpusWordGrids(BaseAnalyzer):
                 continue
             boxes = [inline.visual_layout.bounding_box for inline in rest]
             block.inlines = rest
-            block.visual_layout.bounding_box = NormalizedRect(min(b.x0 for b in boxes), min(b.y0 for b in boxes),
-                                                               max(b.x1 for b in boxes), max(b.y1 for b in boxes))
+            if block.visual_layout is not None:
+                block.visual_layout.bounding_box = NormalizedRect(min(b.x0 for b in boxes), min(b.y0 for b in boxes),
+                                                                   max(b.x1 for b in boxes), max(b.y1 for b in boxes))
+            else:
+                block.visual_layout = VisualLayout(
+                    NormalizedRect(min(b.x0 for b in boxes), min(b.y0 for b in boxes),
+                                   max(b.x1 for b in boxes), max(b.y1 for b in boxes))
+                )
             # Printed lines described the original block, including moved ink.
             block.metadata = {k: v for k, v in (block.metadata or {}).items() if k != "printed_lines"}
         root.children.insert(at, table)

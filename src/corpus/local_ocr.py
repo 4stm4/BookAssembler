@@ -6,6 +6,7 @@ from ctypes import CDLL, c_char_p, c_int, c_void_p
 from ctypes.util import find_library
 import hashlib
 import io
+import math
 import os
 from pathlib import Path
 from statistics import median
@@ -133,6 +134,8 @@ def read_crop(gray, *, mode, language, whitelist=None):
         try:
             score = float(row["conf"])
         except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(score):
             continue
         rows.append(token)
         scores.append(score)

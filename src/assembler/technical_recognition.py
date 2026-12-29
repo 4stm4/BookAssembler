@@ -131,7 +131,7 @@ def _listing_rows(payload: Any) -> list[ListingLine]:
             raise UnverifiedRecognition("A listing row is missing a valid address, bytes or mnemonic")
         if line.decoded and not statement:
             raise UnverifiedRecognition("A machine-code row has no instruction")
-        if statement or label or comment:
+        if statement or label or line.comment:
             rows.append(line)
     return rows
 
@@ -144,7 +144,12 @@ def _validate_listing(lines: list[ListingLine]) -> int:
     machine_rows = [(line, decoded) for line in lines if (decoded := line.decoded)]
     if len(machine_rows) < 2:
         raise UnverifiedRecognition("Too few readable machine-code rows")
-    labels = {line.label: address for line, (address, _) in machine_rows if line.label}
+    labels: dict[str, int] = {}
+    for line, (address, _) in machine_rows:
+        if line.label:
+            if line.label in labels:
+                raise UnverifiedRecognition(f"Duplicate label '{line.label}' in listing")
+            labels[line.label] = address
     for (line, (address, code)), (_, (following, _)) in zip(machine_rows, machine_rows[1:]):
         if (address + len(code)) % 65536 != following:
             raise UnverifiedRecognition(f"Non-contiguous machine-code addresses near {line.address}")

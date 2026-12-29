@@ -43,6 +43,11 @@ class DictionaryTokenizer:
         if any(not isinstance(word, str) or not word or len(word) > 64
                or SEGMENTS.fullmatch(word) is None for word in entries) or len(set(entries)) != len(entries):
             raise ValueError("INVALID_TOKENIZER")
+        try:
+            for word in entries:
+                word.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("INVALID_TOKENIZER") from exc
         self.entries = tuple(entries)
         self.encoding = {word: WORD_OFFSET + i for i, word in enumerate(entries)}
 
@@ -188,6 +193,8 @@ def normalization(text: str, gold_full_text: str | None, *, surface=None, surfac
     markers = surfaces if surfaces is not None else [surface]
     if not markers or any(not isinstance(item, str) or not item for item in markers):
         return rejected("AMBIGUOUS_NORMALIZATION")
+    if len(markers) > len(DEFAULT_SPECIAL.sentinels):
+        return rejected("SENTINEL_EXHAUSTED")
     context = []
     end = 0
     for item in markers:

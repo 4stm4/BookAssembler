@@ -29,7 +29,7 @@ def _messages(example: Example) -> dict:
 def _quality(state: dict, examples: list[Example]) -> tuple[dict, dict[str, list[Example]]]:
     accepted = [e for e in examples if e.review_status == "accepted"]
     for e in accepted:
-        if not e.review or any(c.status != "passed" for c in e.validation_results):
+        if not e.review or not e.validation_results or any(c.status != "passed" for c in e.validation_results):
             raise RunConflict("An accepted example has incomplete validation")
         if e.review.kind == "program" and not e.verification:
             raise RunConflict("A free candidate cannot be accepted by the generator")
