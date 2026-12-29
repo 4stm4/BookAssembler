@@ -121,6 +121,7 @@ _PREAMBLE = r"""\documentclass[11pt]{book}
 \usepackage[framemethod=default]{mdframed}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta}
+\usetikzlibrary{positioning}
 \usepackage[a4paper,margin=2.2cm]{geometry}
 \usepackage{sectsty}
 \setmainfont{DejaVu Serif}
@@ -233,7 +234,10 @@ _LATEX_FORBIDDEN = re.compile(
     r"def|edef|xdef|gdef|let|futurelet|csname|expandafter|immediate|special|"
     r"usepackage|RequirePackage|directlua|shipout|newread|newwrite|"
     r"InputIfFileExists|IfFileExists|lstinputlisting|VerbatimInput|BVerbatimInput|"
+    r"LVerbatimInput|UseName|ExpandArgs|pgfimage|pgfdeclareimage|"
+    r"makeatletter|@input|@iinput|font|fontspec|newfontfamily|setmainfont|"
     r"XeTeXpicfile|XeTeXpdffile|newcommand|renewcommand|providecommand|"
+    r"NewDocumentCommand|DeclareDocumentCommand|ProvideDocumentCommand|RenewDocumentCommand|"
     r"newenvironment|renewenvironment|loop|repeat|scantokens|detokenize|"
     r"meaning|jobname|ExplSyntaxOn|batchmode|scrollmode|@@input|"
     r"(?:sys|iow|ior|file)_[A-Za-z_@]+)"
@@ -676,7 +680,7 @@ def render_node(
                 render(child, depth + 1)
     elif isinstance(node, TitlePageBlock):
         # Special page: centered, larger (cover/title/copyright).
-        txt = _esc(_para_text(node))
+        txt = _esc(_translated(node, _para_text(node), target_lang))
         if txt:
             body.append("\\begin{center}\n\\Large\n" + txt + "\n\\end{center}\n\\clearpage\n")
     elif isinstance(node, BlankPageBlock):
@@ -748,6 +752,7 @@ def render_node(
         # Prefer real LaTeX if a vision agent replaced the fallback. Model
         # output goes in unescaped, so filter file/IO primitives first.
         latex = _sanitize_latex_fragment((node.latex_expression or "").strip())
+        latex = re.sub(r"\\end\s*\{\s*equation\*?\s*\}|\\\]", "", latex)
         md = getattr(node, "metadata", None) or {}
         has_real_latex = not md.get("needs_vision_ocr", False)
         if has_real_latex and latex:
@@ -1881,7 +1886,8 @@ def _scan_ink_png(
         h.update(f"{r},{a},{b};".encode())
     filename = f"ink_{h.hexdigest()[:12]}.png"
     out_path = os.path.join(asset_dir, filename)
-    if not os.path.exists(out_path):
+    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+        from tempfile import NamedTemporaryFile
         os.makedirs(asset_dir, exist_ok=True)
         canvas = np.zeros((rows, cols, 4), dtype=np.uint8)
         color = np.array([rgb[0], rgb[1], rgb[2], 255], dtype=np.uint8)
@@ -1891,7 +1897,15 @@ def _scan_ink_png(
                 cb = max(0, min(cols, int(b)))
                 if cb > ca:
                     canvas[r, ca:cb] = color
-        Image.fromarray(canvas, mode="RGBA").save(out_path, format="PNG", optimize=True)
+        with NamedTemporaryFile(dir=asset_dir, prefix=".ink-", suffix=".png", delete=False) as tf:
+            tmp_path = tf.name
+        try:
+            Image.fromarray(canvas, mode="RGBA").save(tmp_path, format="PNG", optimize=True)
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
     w_mm = max(0.01, (x1 - x0) * page_w)
     h_mm = max(0.01, (y1 - y0) * page_h)
     return (
@@ -1907,6 +1921,8 @@ def _scan_ink(scan: Dict[str, Any], page_w: float, page_h: float, origin: Tuple[
     joined to it."""
     x0, y0, x1, y1 = scan["box"]
     rows, cols = scan["shape"]
+    if rows <= 0 or cols <= 0:
+        return ""
     pw, ph = (x1 - x0) * page_w / cols, (y1 - y0) * page_h / rows
     spans: Dict[Tuple[int, int], List[int]] = {}
     rects: List[List[int]] = []
@@ -2410,17 +2426,21 @@ def _ink_in_face(face: str, bold: bool, italic: bool, text: str) -> Optional[Tup
         return None
     import numpy as np
     import pymupdf
+    if not text or len(text) > 120:
+        return None
     size, x0, zoom = 100.0, 20.0, 2.0
     doc = pymupdf.open()
-    page = doc.new_page(width=x0 * 2 + size * len(text), height=size * 2)
-    page.insert_font(fontname="F", fontfile=path)
-    page.insert_text((x0, size * 1.4), text, fontsize=size, fontname="F")
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom))
-    grey = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3].mean(axis=2)
-    ink = grey < _FACE_INK_LEVEL
-    cols = np.flatnonzero(ink.any(axis=0))
-    advance = pymupdf.Font(fontfile=path).text_length(text, fontsize=size)
-    doc.close()
+    try:
+        page = doc.new_page(width=x0 * 2 + size * len(text), height=size * 2)
+        page.insert_font(fontname="F", fontfile=path)
+        page.insert_text((x0, size * 1.4), text, fontsize=size, fontname="F")
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom))
+        grey = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)[:, :, :3].mean(axis=2)
+        ink = grey < _FACE_INK_LEVEL
+        cols = np.flatnonzero(ink.any(axis=0))
+        advance = pymupdf.Font(fontfile=path).text_length(text, fontsize=size)
+    finally:
+        doc.close()
     if not len(cols):
         return None
     padded = np.pad(ink, 1)
@@ -5186,7 +5206,11 @@ def compile_xelatex(
     get_security_manager().enforce(Capability.EXECUTE_LATEX_SANDBOX)
 
     base = os.path.splitext(os.path.basename(tex_path))[0]
-    input_path = os.path.abspath(os.path.join(work_dir, tex_path))
+    input_path = (
+        os.path.abspath(tex_path)
+        if os.path.isabs(tex_path) or os.path.exists(tex_path)
+        else os.path.abspath(os.path.join(work_dir, tex_path))
+    )
     allowed_env_keys = (
         "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL",
         "TEXMFVAR", "TEXMFCONFIG", "TEXMFDIST", "TEXMFLOCAL",

@@ -71,15 +71,19 @@ def _render_region(pdf_path: str, page_index: int, bbox: Any, dpi: int = 150):
     import numpy as np
 
     doc = fitz.open(pdf_path)
-    page = doc[page_index]
-    pw, ph = page.rect.width, page.rect.height
-    clip = fitz.Rect(bbox.x0 * pw, bbox.y0 * ph, bbox.x1 * pw, bbox.y1 * ph)
-    pix = page.get_pixmap(clip=clip, dpi=dpi)
-    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-    if pix.n >= 3:
-        img = img[:, :, :3]
-    doc.close()
-    return img
+    try:
+        if page_index < 0 or page_index >= len(doc):
+            raise IndexError(f"Page index {page_index} out of range")
+        page = doc[page_index]
+        pw, ph = page.rect.width, page.rect.height
+        clip = fitz.Rect(bbox.x0 * pw, bbox.y0 * ph, bbox.x1 * pw, bbox.y1 * ph) & page.rect
+        pix = page.get_pixmap(clip=clip, dpi=dpi)
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n).copy()
+        if pix.n >= 3:
+            img = img[:, :, :3]
+        return img
+    finally:
+        doc.close()
 
 
 def _extract_words(pdf_path: str, page_index: int, bbox: Any) -> List[Dict[str, Any]]:
@@ -91,26 +95,30 @@ def _extract_words(pdf_path: str, page_index: int, bbox: Any) -> List[Dict[str, 
     import pymupdf as fitz
 
     doc = fitz.open(pdf_path)
-    page = doc[page_index]
-    pw, ph = page.rect.width, page.rect.height
-    rx0, ry0 = bbox.x0 * pw, bbox.y0 * ph
-    rw, rh = (bbox.x1 - bbox.x0) * pw, (bbox.y1 - bbox.y0) * ph
-    words = []
-    for w in page.get_text("words"):
-        x0, y0, x1, y1, txt = w[0], w[1], w[2], w[3], w[4]
-        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-        if not (rx0 <= cx <= rx0 + rw and ry0 <= cy <= ry0 + rh):
-            continue
-        if not txt.strip():
-            continue
-        words.append({
-            "text": txt,
-            "lx0": (x0 - rx0) / max(1e-6, rw), "lx1": (x1 - rx0) / max(1e-6, rw),
-            "ly0": (y0 - ry0) / max(1e-6, rh), "ly1": (y1 - ry0) / max(1e-6, rh),
-            "cx": (cx - rx0) / max(1e-6, rw), "cy": (cy - ry0) / max(1e-6, rh),
-        })
-    doc.close()
-    return words
+    try:
+        if page_index < 0 or page_index >= len(doc):
+            return []
+        page = doc[page_index]
+        pw, ph = page.rect.width, page.rect.height
+        rx0, ry0 = bbox.x0 * pw, bbox.y0 * ph
+        rw, rh = (bbox.x1 - bbox.x0) * pw, (bbox.y1 - bbox.y0) * ph
+        words = []
+        for w in page.get_text("words"):
+            x0, y0, x1, y1, txt = w[0], w[1], w[2], w[3], w[4]
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            if not (rx0 <= cx <= rx0 + rw and ry0 <= cy <= ry0 + rh):
+                continue
+            if not txt.strip():
+                continue
+            words.append({
+                "text": txt,
+                "lx0": (x0 - rx0) / max(1e-6, rw), "lx1": (x1 - rx0) / max(1e-6, rw),
+                "ly0": (y0 - ry0) / max(1e-6, rh), "ly1": (y1 - ry0) / max(1e-6, rh),
+                "cx": (cx - rx0) / max(1e-6, rw), "cy": (cy - ry0) / max(1e-6, rh),
+            })
+        return words
+    finally:
+        doc.close()
 
 
 def _detect_boxes(gray) -> List[Rect]:
@@ -343,7 +351,11 @@ def _llm_tikz(
                                      headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=900) as r:
-                return _json.loads(r.read()).get("response", "")
+                data = _json.loads(r.read())
+            if data.get("done_reason") == "length":
+                log.warning("TikZ LLM response truncated (done_reason=length)")
+                return None
+            return str(data.get("response") or "")
         except Exception:
             log.warning("TikZ LLM call failed")
             return None
@@ -378,7 +390,10 @@ def _llm_tikz(
     if "\\begin{tikzpicture}" not in resp:
         return ""
     start = resp.index("\\begin{tikzpicture}")
-    end = resp.rindex("\\end{tikzpicture}") + len("\\end{tikzpicture}")
+    end_marker = resp.find("\\end{tikzpicture}", start)
+    if end_marker == -1:
+        return ""
+    end = end_marker + len("\\end{tikzpicture}")
     return _sanitize_latex_fragment(resp[start:end])
 
 

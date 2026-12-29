@@ -594,7 +594,7 @@ def _render_printed_page(slot: PageSlot) -> str:
     top = min(e[1] for _, e in placed)
     width = max(e[2] for _, e in placed) - x0
     height = max(e[3] for _, e in placed) - top
-    scale = min(1.0, _TEXT_W_MM / width, _TEXT_H_MM / height)
+    scale = min(1.0, _TEXT_W_MM / max(1e-6, width), _TEXT_H_MM / max(1e-6, height))
     nodes: List[str] = []
     for block, _ in placed:
         ink = _figure_ink(block)

@@ -199,8 +199,8 @@ def normalize_diagram_model(raw: Dict[str, Any], caption: str = "") -> Dict[str,
         while nid in used_ids:
             nid = f"{nid}_{idx}"
         used_ids.add(nid)
-        id_map[orig_id] = nid
-        id_map[nid] = nid
+        id_map.setdefault(orig_id, nid)
+        id_map.setdefault(nid, nid)
         kind = str(item.get("kind") or "block").strip().lower()
         if kind not in VALID_NODE_KINDS:
             kind = "block"

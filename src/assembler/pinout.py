@@ -163,7 +163,7 @@ def _reading_sheet(image, body, pins, groups):
         bottom = min(height, y+int(pitch*.52)+1, (y_values[index+1]+y)//2 if index+1 < len(pins) else height)
         strip = Image.fromarray(image[top:bottom, start:end])
         factor = min((strip_width-38)/strip.width, (row_height-3)/strip.height)
-        strip = strip.resize((round(strip.width*factor), round(strip.height*factor)))
+        strip = strip.resize((max(1, round(strip.width*factor)), max(1, round(strip.height*factor))))
         y0 = index*row_height
         pen.text((4, y0+10), f"{index+1:02d}", fill=0)
         sheet.paste(strip, (31, y0+(row_height-strip.height)//2))

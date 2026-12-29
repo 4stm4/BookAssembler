@@ -776,6 +776,7 @@ def discard_translation_commentary(doc: KnowledgeDocument) -> None:
 def _cleaned(reply: str, original: str) -> str:
     text = (reply or "").strip()
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.I | re.S).strip()
+    text = re.sub(r"<think>.*$", "", text, flags=re.I | re.S).strip()
     text = re.sub(r"^```\w*\s*|\s*```$", "", text).strip()
     text = re.sub(r"^(?:translation|перевод)\s*:\s*", "", text, flags=re.I).strip()
     if len(original) <= 120 and _SELF_CORRECT.search(text) and not _SELF_CORRECT.search(original):
@@ -1304,7 +1305,7 @@ def _generate_pdf(
     with open(tex_path, "w", encoding="utf-8") as f:
         f.write(tex_source)
 
-    pdf_path = compile_xelatex(tex_path, out_dir)
+    pdf_path = compile_xelatex(os.path.abspath(tex_path), out_dir)
     if os.path.abspath(pdf_path) != os.path.abspath(output_path):
         shutil.move(pdf_path, output_path)
 
@@ -1338,9 +1339,9 @@ def _generate_pdf(
     }
     lock_path = os.path.join(out_dir, "kae.lock")
     book_path = os.path.join(out_dir, "book.json")
-    with open(lock_path, "w") as f:
+    with open(lock_path, "w", encoding="utf-8") as f:
         json.dump(lock, f, indent=2)
-    with open(book_path, "w") as f:
+    with open(book_path, "w", encoding="utf-8") as f:
         json.dump({"title": doc.title, "target_lang": target_lang, "source_uri": doc.source_uri}, f, indent=2)
 
     # RFC 0013: content-addressed .kap bundle of the assembled artifacts, for
