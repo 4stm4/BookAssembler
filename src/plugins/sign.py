@@ -23,7 +23,10 @@ def cmd_generate_keys(args: argparse.Namespace) -> None:
     priv, pub = generate_keypair()
     priv_path = Path(f"{args.key_id}.key")
     pub_path = Path(f"{args.key_id}.pub")
-    priv_path.write_bytes(base64.b64encode(priv))
+    import os
+    priv_fd = os.open(priv_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(priv_fd, "wb") as fh:
+        fh.write(base64.b64encode(priv))
     pub_path.write_bytes(base64.b64encode(pub))
     print(f"Private key: {priv_path}")
     print(f"Public key:  {pub_path}")

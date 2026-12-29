@@ -113,7 +113,7 @@ class LocalFSProvider(BaseSEPProvider):
         if resolved == os.path.dirname(resolved):
             raise ValueError("LocalFSProvider refuses filesystem root as 'root_path'")
         data_dir = os.environ.get("KAE_DATA_DIR", "").strip()
-        if data_dir:
+        if data_dir and config.provider_id != "nvme-local":
             data_real = os.path.realpath(os.path.abspath(data_dir))
             if os.path.commonpath([data_real, resolved]) == data_real:
                 raise ValueError("LocalFSProvider refuses KAE_DATA_DIR as 'root_path'")

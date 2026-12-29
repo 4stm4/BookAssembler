@@ -124,18 +124,29 @@ def create_app(cfg: Optional[RunnerConfig] = None,
                 audit.runner_error(f"warmup {task}: {e}")
         state["ready"] = True
 
-        # Push discovery (RFC 0022 §5.2).
+        # Push discovery (RFC 0022 §5.2) and idle self-shutdown (RFC 0022 §9.4).
+        # Hold strong references so GC cannot cancel them and shut down cleanly.
+        bg_tasks: set[asyncio.Task[Any]] = set()
         if cfg.manager_url and cfg.public_url:
-            asyncio.create_task(announce_to_manager(
+            t_announce = asyncio.create_task(announce_to_manager(
                 cfg.manager_url, cfg.public_url, cfg.token))
+            bg_tasks.add(t_announce)
+            t_announce.add_done_callback(bg_tasks.discard)
 
-        # Idle self-shutdown (RFC 0022 §9.4).
-        asyncio.create_task(run_watchdog(
+        t_watch = asyncio.create_task(run_watchdog(
             cfg.idle_timeout,
             get_last_request_ts=lambda: state["last_request_at"],
             is_busy=lambda: state["in_flight"] > 0,
         ))
-        yield
+        bg_tasks.add(t_watch)
+        t_watch.add_done_callback(bg_tasks.discard)
+        try:
+            yield
+        finally:
+            for t in list(bg_tasks):
+                t.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
 
     app = FastAPI(title="KAE GPU Runner", version="0.1.0", lifespan=lifespan)
 
@@ -281,7 +292,7 @@ def create_app(cfg: Optional[RunnerConfig] = None,
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
         log.exception("unhandled: %s %s", request.method, request.url.path)
-        return JSONResponse(status_code=500, content={"detail": str(exc)})
+        return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
     app.state.cfg = cfg
     app.state.pool = pool

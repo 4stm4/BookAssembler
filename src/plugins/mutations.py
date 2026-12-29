@@ -63,10 +63,10 @@ class MutationDelta:
             if not isinstance(item, dict):
                 raise MutationRejectedError("Each mutation must be a JSON object")
             op = item.get("op")
-            if op not in _OP_PERMISSIONS:
+            if not isinstance(op, str) or op not in _OP_PERMISSIONS:
                 raise MutationRejectedError(f"Unknown mutation op: {op!r}")
             mutations.append(
-                Mutation(op=str(op), payload={k: v for k, v in item.items() if k != "op"})
+                Mutation(op=op, payload={k: v for k, v in item.items() if k != "op"})
             )
         return cls(plugin_id=str(raw.get("plugin_id", "")), mutations=mutations)
 

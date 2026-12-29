@@ -275,11 +275,13 @@ def _block_network() -> None:
         raise PermissionError("Plugin manifest does not grant network access")
 
     socket.socket = _denied  # type: ignore[misc,assignment]
+    socket.SocketType = _denied  # type: ignore[misc,assignment]
     socket.create_connection = _denied  # type: ignore[assignment]
-    if hasattr(socket, "fromfd"):
-        socket.fromfd = _denied  # type: ignore[misc,assignment]
-    if hasattr(socket, "socketpair"):
-        socket.socketpair = _denied  # type: ignore[misc,assignment]
+    for name in ("fromfd", "socketpair", "getaddrinfo", "gethostbyaddr", "gethostbyname", "create_server"):
+        if hasattr(socket, name):
+            setattr(socket, name, _denied)
     _low = sys.modules.get("_socket")
-    if _low is not None and hasattr(_low, "socket"):
-        _low.socket = _denied  # type: ignore[attr-defined]
+    if _low is not None:
+        for name in ("socket", "SocketType", "socketpair", "fromfd", "getaddrinfo", "gethostbyaddr", "gethostbyname"):
+            if hasattr(_low, name):
+                setattr(_low, name, _denied)

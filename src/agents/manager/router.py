@@ -112,12 +112,12 @@ def vision_generate(
         }).encode()
     headers: dict = {"Content-Type": "application/json"}
     token = _token_for_host(host)
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
         url, data=payload,
         headers=headers,
     )
+    if token:
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read())

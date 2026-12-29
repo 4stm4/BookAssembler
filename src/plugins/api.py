@@ -73,7 +73,7 @@ class PluginAPI:
 
     def get_entity_names(self) -> List[str]:
         self._require_kg(KGPermission.READ)
-        return [e.name for e in self._kg._entities.values()]
+        return [e.name for e in self._kg.iter_entities()]
 
     def add_entity(self, entity_id: str, name: str, entity_type: str) -> None:
         self._require_kg(KGPermission.MUTATE_ENTITIES)

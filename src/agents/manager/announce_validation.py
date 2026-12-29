@@ -36,7 +36,8 @@ def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None
 
 def _is_non_public(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return (
-        ip.is_loopback or ip.is_private or ip.is_link_local
+        not ip.is_global
+        or ip.is_loopback or ip.is_private or ip.is_link_local
         or ip.is_multicast or ip.is_reserved or ip.is_unspecified
     )
 
@@ -52,6 +53,13 @@ def validate_runner_url(url: str, *, allow_local: bool = False) -> str:
     if parsed.username is not None or parsed.password is not None:
         raise AnnounceUrlError("userinfo in runner URL is not allowed")
 
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise AnnounceUrlError(f"invalid port in url: {url!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise AnnounceUrlError(f"invalid port: {port}")
+
     host = parsed.hostname
     if not host:
         raise AnnounceUrlError("url has no host")
@@ -61,13 +69,13 @@ def validate_runner_url(url: str, *, allow_local: bool = False) -> str:
         if not allow_local and _is_non_public(ip):
             raise AnnounceUrlError(f"non-public host not allowed: {host}")
     else:
-        # Textual host — reject explicit localhost / .local unless allowed.
-        low = host.lower()
+        # Textual host — reject explicit localhost / .local (with or without trailing dot).
+        low = host.lower().rstrip(".")
         if not allow_local and (low == "localhost" or low.endswith(".local")):
             raise AnnounceUrlError(f"non-public host not allowed: {host}")
         if not allow_local:
             try:
-                infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+                infos = socket.getaddrinfo(host, port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
             except OSError:
                 infos = []
             for info in infos:
@@ -75,10 +83,7 @@ def validate_runner_url(url: str, *, allow_local: bool = False) -> str:
                 if resolved is not None and _is_non_public(resolved):
                     raise AnnounceUrlError(f"host resolves to non-public address: {host}")
 
-    if parsed.port is not None and not (1 <= parsed.port <= 65535):
-        raise AnnounceUrlError(f"invalid port: {parsed.port}")
-
     # Rebuild origin from validated hostname/port without userinfo, path, query, or fragment.
     host_fmt = f"[{host}]" if ":" in host else host
-    port_fmt = f":{parsed.port}" if parsed.port is not None else ""
+    port_fmt = f":{port}" if port is not None else ""
     return f"{parsed.scheme}://{host_fmt}{port_fmt}"

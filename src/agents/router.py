@@ -448,7 +448,11 @@ def _post_infer(
     attempts = attempts or INFER_ATTEMPTS
     for attempt in range(attempts):
         try:
-            req = urllib.request.Request(url, data=payload, headers=headers)
+            req_headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+            req = urllib.request.Request(url, data=payload, headers=req_headers)
+            for k, v in headers.items():
+                if k.lower() == "authorization":
+                    req.add_unredirected_header("Authorization", v)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read()).get("text", ""), None
         except Exception as exc:
@@ -606,10 +610,11 @@ def call_infer(
                                 timeout=timeout, attempts=attempts)
         if text is not None:
             return text
-        # A timeout says the agent is busy or wedged, not that the endpoint is
-        # wrong, so do not queue another generation behind it. Any other failure
-        # (e.g. 404 on /infer from a got-ocr agent) is worth the next path.
+        # Fall back only when the route itself is absent (404/405); never bypass
+        # 429 quota/queue rejection, 401/403 auth, or timeouts onto /ocr.
         if exc is not None and _is_timeout(exc):
+            break
+        if isinstance(exc, urllib.error.HTTPError) and exc.code not in (404, 405):
             break
     log.warning("agent inference failed at %s", host)
     return None

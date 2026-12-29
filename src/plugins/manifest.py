@@ -37,6 +37,11 @@ class PluginManifest:
 
     @classmethod
     def from_yaml(cls, yaml_text: str) -> "PluginManifest":
+        if len(yaml_text.encode("utf-8")) > 256 * 1024:
+            raise ValueError("plugin.yaml exceeds maximum manifest size")
+        for token in yaml.scan(yaml_text):
+            if isinstance(token, (yaml.AnchorToken, yaml.AliasToken)):
+                raise ValueError("YAML anchors/aliases are not allowed in plugin.yaml")
         data = yaml.safe_load(yaml_text) or {}
         if not isinstance(data, dict):
             raise ValueError("plugin.yaml must contain a YAML mapping")
@@ -49,11 +54,14 @@ class PluginManifest:
         raw_timeout = perms_data.get("timeout_seconds", 300)
         if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or raw_timeout <= 0:
             raise ValueError("plugin.yaml timeout_seconds must be a positive integer")
+        raw_allow_net = perms_data.get("allow_network", False)
+        if not isinstance(raw_allow_net, bool):
+            raise ValueError("plugin.yaml allow_network must be a boolean")
         perms = PluginPermissions(
             krm_permissions=perms_data.get("krm_permissions", []),
             rg_permissions=perms_data.get("rg_permissions", []),
             kg_permissions=perms_data.get("kg_permissions", []),
-            allow_network=bool(perms_data.get("allow_network", False)),
+            allow_network=raw_allow_net,
             max_memory_mb=raw_mem,
             timeout_seconds=raw_timeout,
         )
