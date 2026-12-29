@@ -279,8 +279,8 @@ def corpus_router(bridge, serialize):
             return {"inventory_id": key}
         config = record["config"]
         previous = config["previous_inventory_id"]
-        previous_body = store.get(previous, "inventory")["result"] if previous else None
         try:
+            previous_body = store.get(previous, "inventory")["result"] if previous else None
             async with worker_lock:
                 def report(count: int):
                     if count % 20 == 0:
@@ -474,12 +474,28 @@ def corpus_router(bridge, serialize):
                 raise Conflict("INVALID_RUN_TRANSITION")
 
         failed_pages = any(page["status"] == "failed" for _, _, page in store.pages(key)) if action == "resume" else False
+        previous_state: dict[str, Any] = {}
+
+        def tracked_transition(record):
+            previous_state["status"] = record["status"]
+            previous_state["quality"] = record.get("quality")
+            transition(record)
+
         try:
-            updated = store.update(key, "run", transition)
+            updated = store.update(key, "run", tracked_transition)
         except Conflict as exc:
             raise HTTPException(409, detail=str(exc)) from exc
         if action == "resume":
-            await enqueue(updated)
+            try:
+                await enqueue(updated)
+            except Exception:
+                def rollback(record):
+                    if record["status"] == "queued" and record["attempt"] == updated["attempt"]:
+                        record["status"] = previous_state["status"]
+                        if previous_state["quality"] is not None:
+                            record["quality"] = previous_state["quality"]
+                store.update(key, "run", rollback)
+                raise
         return {"run_id": key, "status": updated["status"]}
 
     @router.post("/runs/{key}/pause", status_code=202)

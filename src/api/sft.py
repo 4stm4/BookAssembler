@@ -125,10 +125,17 @@ def sft_router(bridge, get_document, get_chunks, open_pdf, list_imported, *, ena
         if semantic and not state["formal_evidence"]:
             raise HTTPException(422, "Selected material lacks verified facts about truth conditions and negation")
         try:
-            _, created = store.create(state)
+            _, created = await asyncio.to_thread(store.create, state)
             if request_id is not None:
-                bound = await asyncio.to_thread(store.bind_request, request_id, fingerprint, state["id"])
+                try:
+                    bound = await asyncio.to_thread(store.bind_request, request_id, fingerprint, state["id"])
+                except RunConflict:
+                    if created:
+                        await asyncio.to_thread(store.path(state["id"]).unlink, missing_ok=True)
+                    raise
                 if bound != state["id"]:
+                    if created:
+                        await asyncio.to_thread(store.path(state["id"]).unlink, missing_ok=True)
                     return (await enqueue(bound)) | {"reused": True}
         except RunConflict as exc:
             raise HTTPException(409, str(exc)) from exc

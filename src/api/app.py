@@ -1414,9 +1414,15 @@ def create_app() -> FastAPI:
             # The name it is saved under below: "../../x.pdf" stays x.pdf in
             # the job's directory, and the uri named the path, which
             # resolve_source_path then followed out of it.
+            max_upload = int(os.environ.get("KAE_MAX_UPLOAD_BYTES", str(256 * 1024 * 1024)))
             name = os.path.basename(file.filename.replace("\\", "/"))
             source_uri = f"upload://{name}"
-            raw_bytes = await file.read()
+            raw_bytes = await file.read(max_upload + 1)
+            if len(raw_bytes) > max_upload:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="Upload exceeds maximum allowed size",
+                )
         elif payload is not None and payload.source_uri:
             source_uri = payload.source_uri
 
@@ -1608,14 +1614,16 @@ def create_app() -> FastAPI:
             if doc is not None:
                 graph_rebuilding.add(job_id)
                 try:
+                    import copy as _copy
+                    doc_copy = _copy.deepcopy(doc)
                     rg = ReadingGraph()
                     kg = KnowledgeGraph()
                     await asyncio.get_running_loop().run_in_executor(
                         None,
-                        lambda: PipelineRunner(create_configured_pipeline()).execute(doc, rg, kg),
+                        lambda: PipelineRunner(create_configured_pipeline()).execute(doc_copy, rg, kg),
                     )
                     from src.assembler.diagram_reconstructor import sync_diagram_model_to_kg
-                    for diag_node in _collect_diagrams(doc):
+                    for diag_node in _collect_diagrams(doc_copy):
                         diag_model = (getattr(diag_node, "metadata", None) or {}).get("diagram_model")
                         if isinstance(diag_model, dict):
                             sync_diagram_model_to_kg(diag_node, diag_model, kg)
@@ -1988,16 +1996,22 @@ def create_app() -> FastAPI:
             return fitz.open(pdf_path)
 
         if source_uri.startswith("sep://"):
-            parts = source_uri.replace("sep://", "").split("/", 1)
+            parts = source_uri.removeprefix("sep://").split("/", 1)
             if len(parts) != 2:
                 raise HTTPException(status_code=400, detail="Invalid source_uri")
             provider_id, file_id = parts
+            max_pdf_bytes = int(os.environ.get("KAE_MAX_PDF_BYTES", str(512 * 1024 * 1024)))
             try:
                 sep_provider = _resolve_sep_provider(provider_id)
                 file_stream = await sep_provider.get_file_stream(file_id)
             except Exception:
                 raise HTTPException(status_code=404, detail="Cannot access source file")
-            pdf_bytes = file_stream.read()
+            try:
+                pdf_bytes = file_stream.read(max_pdf_bytes + 1)
+            finally:
+                file_stream.close()
+            if len(pdf_bytes) > max_pdf_bytes:
+                raise HTTPException(status_code=413, detail="PDF exceeds maximum allowed size")
             return fitz.open(stream=pdf_bytes, filetype="pdf")
 
         raise HTTPException(status_code=400, detail="Unsupported source URI scheme")
@@ -2368,8 +2382,28 @@ def create_app() -> FastAPI:
                 ip = ipaddress.IPv4Address(socket.inet_aton(hostname))
             except OSError:
                 ip = None
-        if ip is not None and (ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved):
-            raise HTTPException(400, f"Agent host address is not allowed: {hostname}")
+        def _bad_ip(addr: Any) -> bool:
+            return addr.is_link_local or addr.is_multicast or addr.is_unspecified or addr.is_reserved
+
+        if ip is not None:
+            if _bad_ip(ip):
+                raise HTTPException(400, f"Agent host address is not allowed: {hostname}")
+        else:
+            try:
+                infos = socket.getaddrinfo(
+                    hostname,
+                    parsed.port or (443 if parsed.scheme == "https" else 80),
+                    type=socket.SOCK_STREAM,
+                )
+            except OSError:
+                infos = []
+            for info in infos:
+                try:
+                    resolved = ipaddress.ip_address(str(info[4][0]))
+                except ValueError:
+                    continue
+                if _bad_ip(resolved):
+                    raise HTTPException(400, f"Agent host resolves to disallowed address: {hostname}")
         return host.strip().rstrip("/")
 
     def _no_redirect_open(req: Any, timeout: float):
@@ -2509,19 +2543,25 @@ def create_app() -> FastAPI:
 
     @app.delete("/api/v1/jobs/{job_id}")
     async def delete_job(job_id: str) -> Dict[str, Any]:
-        ssd_dir = _job_dir(job_id)
-        interrupted_imports.discard(job_id)
-        if job_id in docs_store:
-            del docs_store[job_id]
-        if job_id in graphs_store:
-            del graphs_store[job_id]
-        json_path = os.path.join(_docs_dir, f"{job_id}.json")
+        safe_job_id = os.path.basename(job_id)
+        if not safe_job_id or safe_job_id in (".", "..") or safe_job_id != job_id:
+            raise HTTPException(status_code=404, detail="Job not found")
+        ssd_dir = _job_dir(safe_job_id)
+        interrupted_imports.discard(safe_job_id)
+        stop = translation_runs.get(safe_job_id)
+        if stop is not None:
+            stop.set()
+        docs_store.pop(safe_job_id, None)
+        graphs_store.pop(safe_job_id, None)
+        progress_store.pop(safe_job_id, None)
+        job_manager._jobs.pop(safe_job_id, None)
+        json_path = os.path.join(_docs_dir, f"{safe_job_id}.json")
         if os.path.exists(json_path):
             os.remove(json_path)
         if os.path.isdir(ssd_dir):
             import shutil
             shutil.rmtree(ssd_dir, ignore_errors=True)
-        return {"status": "deleted", "job_id": job_id}
+        return {"status": "deleted", "job_id": safe_job_id}
 
     def _build_job_chunks(job_id: str, doc: KnowledgeDocument):
         graphs = graphs_store.get(job_id, {})
@@ -2865,14 +2905,24 @@ def create_app() -> FastAPI:
         _save_agents_config(defaults)
         return defaults
 
+    _agents_config_lock = threading.Lock()
+
     def _save_agents_config(agents: List[Dict[str, str]]) -> None:
-        os.makedirs(os.path.dirname(AGENTS_CONFIG_PATH) or ".", exist_ok=True)
-        tmp_path = f"{AGENTS_CONFIG_PATH}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(agents, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, AGENTS_CONFIG_PATH)
+        from tempfile import NamedTemporaryFile
+        parent = os.path.dirname(AGENTS_CONFIG_PATH) or "."
+        with _agents_config_lock:
+            os.makedirs(parent, exist_ok=True)
+            with NamedTemporaryFile("w", encoding="utf-8", dir=parent, prefix=".agents-", suffix=".tmp", delete=False) as f:
+                tmp_path = f.name
+                try:
+                    json.dump(agents, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                    os.replace(tmp_path, AGENTS_CONFIG_PATH)
+                except BaseException:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                    raise
 
     def _probe_ollama(host: str) -> tuple:
         import urllib.request
@@ -2956,9 +3006,7 @@ def create_app() -> FastAPI:
         pack = runner.packs.get(skill_name)
         if pack is None:
             return {"error": f"Skill pack '{skill_name}' not found"}
-        doc = docs_store.get(job_id)
-        if doc is None:
-            return {"error": f"Job '{job_id}' not found"}
+        doc = _settled_doc(job_id)
         active = doc.metadata.setdefault("active_skills", [])
         if skill_name not in active:
             active.append(skill_name)
@@ -3245,14 +3293,20 @@ def create_app() -> FastAPI:
                 pdf_path = _resolve_source_path(doc)
                 if pdf_path:
                     pdf = fitz.open(pdf_path)
-                    png = pdf[page].get_pixmap(dpi=100).tobytes("png")
-                    pdf.close()
-                    resp = await asyncio.to_thread(_call_agent, host_v, "vision", png, prompt)
+                    try:
+                        if 0 <= page < len(pdf):
+                            png = pdf[page].get_pixmap(dpi=100).tobytes("png")
+                        else:
+                            png = None
+                    finally:
+                        pdf.close()
+                    if png is not None:
+                        resp = await asyncio.to_thread(_call_agent, host_v, "vision", png, prompt)
             except Exception:
                 logging.getLogger(__name__).exception("vision refine-page failed; falling back")
         if not resp:
             host, model = _pick_agent()
-            resp = _call_ollama(prompt, host=host, model=model)
+            resp = await asyncio.to_thread(_call_ollama, prompt, host=host, model=model)
         if not resp:
             raise HTTPException(status_code=503, detail="Agent unavailable or timed out")
 

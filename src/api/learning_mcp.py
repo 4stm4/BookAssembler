@@ -208,14 +208,24 @@ def build_learning_mcp(*, store, corpus, imported, sections, prepare, status, ca
     def fact_claim_contract() -> dict[str, Any]:
         return describe_contract()
 
+    def _read_zip_bounded(path: Any) -> bytes:
+        max_bytes = int(os.environ.get("KAE_MAX_MCP_ZIP_BYTES", str(128 * 1024 * 1024)))
+        if path.stat().st_size > max_bytes:
+            raise HTTPException(413, "Archive exceeds MCP resource size limit")
+        with path.open("rb") as stream:
+            data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise HTTPException(413, "Archive exceeds MCP resource size limit")
+        return data
+
     @server.resource("bookassembler://learning/{dataset_id}/{dataset_version}/train.zip", mime_type="application/zip")
     async def train_zip(dataset_id: str, dataset_version: str) -> bytes:
         _, path = artifact(dataset_id, dataset_version)
-        return await asyncio.to_thread(path.read_bytes)
+        return await asyncio.to_thread(_read_zip_bounded, path)
 
     @server.resource("bookassembler://learning/{dataset_id}/{dataset_version}/messages.zip", mime_type="application/zip")
     async def messages_zip(dataset_id: str, dataset_version: str) -> bytes:
         _, path = artifact(dataset_id, dataset_version, messages=True)
-        return await asyncio.to_thread(path.read_bytes)
+        return await asyncio.to_thread(_read_zip_bounded, path)
 
     return server

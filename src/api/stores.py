@@ -32,6 +32,38 @@ class BoundedLRU(OrderedDict):
             while len(self) > self._max:
                 self.popitem(last=False)
 
+    def __getitem__(self, key: Any) -> Any:
+        with self._lock:
+            return super().__getitem__(key)
+
+    def __contains__(self, key: object) -> bool:
+        with self._lock:
+            return super().__contains__(key)
+
+    def __delitem__(self, key: Any) -> None:
+        with self._lock:
+            super().__delitem__(key)
+
+    def pop(self, key: Any, *args: Any) -> Any:
+        with self._lock:
+            return super().pop(key, *args)
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        with self._lock:
+            if key in self:
+                self.move_to_end(key)
+                return super().__getitem__(key)
+            super().__setitem__(key, default)
+            self.move_to_end(key)
+            while len(self) > self._max:
+                self.popitem(last=False)
+            return default
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        with self._lock:
+            for k, v in dict(*args, **kwargs).items():
+                self.__setitem__(k, v)
+
     def get(self, key: Any, default: Any = None) -> Any:
         with self._lock:
             if key in self:
@@ -54,6 +86,7 @@ class DocStore:
         self._max = max_resident
         self._resident: "OrderedDict[str, Any]" = OrderedDict()
         self._lock = threading.RLock()
+        self._versions: dict[str, int] = {}
 
     def _path(self, job_id: str) -> str:
         return os.path.join(self._dir, f"{os.path.basename(job_id)}.json")
@@ -70,6 +103,7 @@ class DocStore:
             if job_id in self._resident:
                 self._resident.move_to_end(job_id)
                 return self._resident[job_id]
+            ver = self._versions.get(job_id, 0)
         path = self._path(job_id)
         if not os.path.isfile(path):
             return default
@@ -79,11 +113,16 @@ class DocStore:
         except Exception:
             log.exception("Failed to load persisted document '%s'", job_id)
             return default
-        self._keep(job_id, doc)
-        return doc
+        with self._lock:
+            if self._versions.get(job_id, 0) != ver:
+                return self._resident.get(job_id, default)
+            self._keep(job_id, doc)
+            return self._resident[job_id]
 
     def __setitem__(self, job_id: str, doc: Any) -> None:
-        self._keep(job_id, doc)
+        with self._lock:
+            self._versions[job_id] = self._versions.get(job_id, 0) + 1
+            self._keep(job_id, doc)
 
     def __contains__(self, job_id: str) -> bool:
         with self._lock:
@@ -93,7 +132,13 @@ class DocStore:
 
     def __delitem__(self, job_id: str) -> None:
         with self._lock:
+            self._versions[job_id] = self._versions.get(job_id, 0) + 1
             self._resident.pop(job_id, None)
+
+    def pop(self, job_id: str, default: Any = None) -> Any:
+        with self._lock:
+            self._versions[job_id] = self._versions.get(job_id, 0) + 1
+            return self._resident.pop(job_id, default)
 
     def all_ids(self) -> List[str]:
         with self._lock:
