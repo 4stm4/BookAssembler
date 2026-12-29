@@ -37,9 +37,27 @@ app.use(cors());
 const AUTH_USER = process.env.KAE_AUTH_USER || 'admin';
 const AUTH_PASSWORD = process.env.KAE_AUTH_PASSWORD || '';
 const SESSION_COOKIE = 'kae_session';
-const SESSION = AUTH_PASSWORD
-  ? createHmac('sha256', AUTH_PASSWORD).update(`kae-session:${AUTH_USER}`).digest('hex')
-  : '';
+const SESSION_TTL_S = 7 * 24 * 60 * 60;
+
+function signSession(expiry: string): string {
+  return createHmac('sha256', AUTH_PASSWORD).update(`kae-session:${AUTH_USER}:${expiry}`).digest('hex');
+}
+
+function issueSession(): string {
+  const expiry = String(Math.floor(Date.now() / 1000) + SESSION_TTL_S);
+  return `${expiry}.${signSession(expiry)}`;
+}
+
+function validSession(value: string): boolean {
+  const dot = value.indexOf('.');
+  if (dot <= 0) return false;
+  const expiry = value.slice(0, dot);
+  const signature = value.slice(dot + 1);
+  if (!/^[0-9]+$/.test(expiry)) return false;
+  const expiresAt = Number(expiry);
+  if (!Number.isSafeInteger(expiresAt) || expiresAt <= Math.floor(Date.now() / 1000)) return false;
+  return same(signature, signSession(expiry));
+}
 
 function same(given: string, expected: string): boolean {
   const a = Buffer.from(given);
@@ -51,7 +69,7 @@ function same(given: string, expected: string): boolean {
 function login(req: IncomingMessage): 'basic' | 'cookie' | null {
   for (const part of (req.headers.cookie ?? '').split(';')) {
     const [name, value] = part.trim().split('=', 2);
-    if (name === SESSION_COOKIE && value && same(value, SESSION)) return 'cookie';
+    if (name === SESSION_COOKIE && value && validSession(value)) return 'cookie';
   }
   const header = req.headers.authorization ?? '';
   if (header.startsWith('Basic ')) {
@@ -85,7 +103,7 @@ if (AUTH_PASSWORD) {
       return;
     }
     if (how === 'basic') {
-      res.append('Set-Cookie', `${SESSION_COOKIE}=${SESSION}; Path=/; HttpOnly; SameSite=Strict`);
+      res.append('Set-Cookie', `${SESSION_COOKIE}=${issueSession()}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_S}`);
     }
     next();
   });

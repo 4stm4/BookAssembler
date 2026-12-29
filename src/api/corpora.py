@@ -185,8 +185,10 @@ def _parser_results(store: Store, run: dict, *, include_gold: bool = False):
 
 
 def _needs_image_review(unit: dict, verified_wraps=()) -> bool:
+    flags = unit.get("review_flags", ())
     return (unit["reason"] is None and unit["review_state"] != "image_verified"
-            and (unit["role"] in {"formula", "table", "exercise"} or "inline_math" in unit.get("review_flags", [])
+            and (unit["role"] in {"formula", "table", "exercise"}
+                 or "inline_math" in flags or "dictionary_resolved" in flags
                  or unit["text"].rstrip().endswith("-") and unit["unit_id"] not in verified_wraps))
 
 
@@ -700,9 +702,13 @@ def corpus_router(bridge, serialize):
 
     def prepared_run(run: dict, *, composed: list[dict] | None = None):
         config = run["config"]
-        units = list(_parser_results(store, run))
         pinned = store.split_bindings(config["selection"], config["pinned"])
-        rows = compose_pages(units) if composed is None else composed
+        if composed is None:
+            units = list(_parser_results(store, run))
+            rows = compose_pages(units)
+        else:
+            units = None
+            rows = composed
         return units, prepare(rows, profile=config["profile_id"], seed=config["seed"], window=config["window"],
                               pinned=pinned, targets=config["split_targets"],
                               vocabulary_size=config["vocabulary_size"], supplied_tokenizer=config["tokenizer"],
@@ -747,11 +753,12 @@ def corpus_router(bridge, serialize):
         }
         recipe_config = {key: value for key, value in run["config"].items()
                          if key not in {"request_id", "inventory_id"}}
+        dict_id = dictionary_identity()
         snapshot = digest(["publication.v1", recipe_config, run["revision"], pages,
                            [(unit["unit_id"], unit["reason"], unit.get("gold")) for unit in assessment_units],
-                           POLICY, build_revision, dictionary_identity()])
+                           POLICY, build_revision, dict_id])
         report = {"snapshot_id": snapshot, "policy_sha256": digest(POLICY), "revision": run["revision"],
-                  "build_revision": build_revision, "publication_contract": 1,
+                  "build_revision": build_revision, "dictionary_identity": dict_id, "publication_contract": 1,
                   "coverage": {"scheduled": len(expected), "completed": len(pages)}, "evidence": evidence,
                   "by_subject": {}, "by_grade": {}, "by_format": {},
                   "losses": dict(Counter(unit["reason"] for unit in units if unit["reason"])), "checks": {},
@@ -900,6 +907,7 @@ def corpus_router(bridge, serialize):
                     response.status_code = 200
                 else:
                     if (report.get("publication_contract") != 1 or report.get("build_revision") != build_revision
+                            or report.get("dictionary_identity") != dictionary_identity()
                             or not report.get("packages") or run["status"] != "ready"):
                         raise Conflict("REVALIDATE_BEFORE_PUBLICATION")
                     _, prepared = await asyncio.to_thread(prepared_run, run)

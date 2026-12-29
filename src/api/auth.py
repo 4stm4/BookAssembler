@@ -2,6 +2,7 @@
 
 import base64
 import hmac
+import time
 
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
@@ -13,12 +14,25 @@ class APIAuthMiddleware:
         self.app = app
         self.user = user.encode("utf-8")
         self.password = password.encode("utf-8")
-        # Match the existing web gateway session format in server.ts.
-        self.session = hmac.digest(self.password, b"kae-session:" + self.user, "sha256").hex().encode("ascii")
+
+    def _valid_session(self, cookie: str) -> bool:
+        expiry, sep, signature = cookie.partition(".")
+        if not sep or not expiry.isascii() or not expiry.isdigit():
+            return False
+        try:
+            expires_at = int(expiry)
+        except ValueError:
+            return False
+        if expires_at <= int(time.time()):
+            return False
+        # Match the expiring web gateway session format in server.ts.
+        expected = hmac.digest(
+            self.password, b"kae-session:" + self.user + b":" + expiry.encode("ascii"), "sha256"
+        ).hex()
+        return hmac.compare_digest(signature.encode("utf-8"), expected.encode("ascii"))
 
     def _authenticated(self, connection: HTTPConnection) -> bool:
-        cookie = connection.cookies.get("kae_session", "").encode("utf-8")
-        if hmac.compare_digest(cookie, self.session):
+        if self._valid_session(connection.cookies.get("kae_session", "")):
             return True
 
         scheme, _, credentials = connection.headers.get("authorization", "").partition(" ")
@@ -38,7 +52,11 @@ class APIAuthMiddleware:
             root = scope.get("root_path", "").rstrip("/")
             if root and path.startswith(root + "/"):
                 path = path[len(root):]
-            if (path == "/api/v1" or path.startswith("/api/v1/")) and not self._authenticated(HTTPConnection(scope)):
+            # Every route under /api/v1/corpora enforces its own scoped Bearer token.
+            is_corpus = path == "/api/v1/corpora" or path.startswith("/api/v1/corpora/")
+            if (path == "/api/v1" or path.startswith("/api/v1/")) and not is_corpus and not self._authenticated(
+                HTTPConnection(scope)
+            ):
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                 else:

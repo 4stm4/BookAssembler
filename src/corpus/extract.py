@@ -520,7 +520,10 @@ def _node_text(node) -> tuple[str, str]:
     if isinstance(node, FormulaBlock):
         return "formula", node.latex_expression
     if isinstance(node, TableBlock):
-        if (node.metadata or {}).get("extraction_method") == "scan_ruled_table":
+        if (node.metadata or {}).get("extraction_method") == "scan_ruled_table" and all(
+            isinstance(cell.metadata.get("grid_col"), int) and 0 <= cell.metadata["grid_col"] < node.column_count
+            for row in node.grid for cell in row
+        ):
             rows = []
             for row in node.grid:
                 columns = [""] * node.column_count

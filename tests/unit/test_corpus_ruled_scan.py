@@ -131,6 +131,37 @@ def test_single_roman_marker_requires_two_serifs_and_rejects_attached_marks():
     assert not ruled_scan._serif_i(right_bracket)
 
 
+def test_captioned_table_is_recovered_inside_nested_spread_flow():
+    gray = np.full((HEIGHT, WIDTH), 255, np.uint8)
+    for y in (172, 225, 275, 326, 378):
+        cv2.line(gray, (30, y), (470, y), 0, 2)
+    for x in (173, 322):
+        cv2.line(gray, (x, 225), (x, 378), 0, 2)
+    title = _block([(365, "Таблица 1")], 153)
+    header = _block([(150, "Группа"), (235, "готовых"), (313, "изделий")], 191)
+    body = [_block([(75, str(i)), (230, str(i + 10)), (380, str(i + 20))], 242 + 51 * (i - 1)) for i in range(1, 4)]
+    flow = ContainerUnit(metadata={"ocr_spread_flow": True}, children=[title, header, *body])
+    recover_captioned_tables(KnowledgeDocument(root_containers=[ContainerUnit(children=[flow])]), gray, (WIDTH, HEIGHT))
+    tables = [block for block in flow.children if isinstance(block, TableBlock)]
+    assert len(tables) == 1 and tables[0].row_count == 4 and tables[0].column_count == 3
+
+
+def test_grid_axes_rotates_horizontal_table_edges():
+    skewed = np.full((HEIGHT, WIDTH), 255, np.uint8)
+    cv2.line(skewed, (40, 100), (460, 113), 0, 2)
+    cv2.line(skewed, (40, 100), (34, 300), 0, 2)
+    cv2.line(skewed, (180, 104), (174, 304), 0, 2)
+    cv2.line(skewed, (320, 108), (314, 308), 0, 2)
+    cv2.line(skewed, (460, 113), (454, 313), 0, 2)
+    axes = ruled_scan._grid_axes((skewed < 165).astype(np.uint8), NormalizedRect(0.6, 0.1, 0.9, 0.13), 500)
+    assert axes is not None
+    _, transform, _, xs, _, _, _ = axes
+    rot_x0 = float((transform @ [40, 100, 1])[0])
+    rot_x1 = float((transform @ [460, 113, 1])[0])
+    assert abs(xs[0] - rot_x0) <= 2.0
+    assert abs(xs[-1] - rot_x1) <= 2.0
+
+
 def test_equation_retry_requires_agreement_on_the_isolated_word(monkeypatch):
     gray = np.zeros((100, 200), np.uint8)
     word = {"bbox": [.30, .30, .50, .50], "text": "ash"}

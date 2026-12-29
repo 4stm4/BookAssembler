@@ -122,8 +122,20 @@ def read_crop(gray, *, mode, language, whitelist=None):
         decoded = result.stdout.decode("utf-8")
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return "", 0
-    rows = [row for row in csv.DictReader(io.StringIO(decoded), delimiter="\t",
-                                         quoting=csv.QUOTE_NONE) if row["level"] == "5" and row["text"].strip()]
+    rows = []
+    scores = []
+    for row in csv.DictReader(io.StringIO(decoded), delimiter="\t", quoting=csv.QUOTE_NONE):
+        if row.get("level") != "5":
+            continue
+        token = (row.get("text") or "").strip()
+        if not token:
+            continue
+        try:
+            score = float(row["conf"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        rows.append(token)
+        scores.append(score)
     if not rows:
         return "", 0
-    return " ".join(row["text"].strip() for row in rows), median(float(row["conf"]) for row in rows)
+    return " ".join(rows), median(scores)

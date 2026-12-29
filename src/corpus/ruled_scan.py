@@ -14,7 +14,8 @@ from src.analyzers.access import positioned_text
 from src.analyzers.table.boxes import BoxCell, BoxGrid, _table_from_box_grid
 from src.corpus.local_ocr import read_crop as _read_crop
 from src.krm.identity import derive_composite_id
-from src.krm.models import NormalizedRect, UnknownBlock, VisualLayout
+from src.krm.models import ContainerUnit, NormalizedRect, UnknownBlock, VisualLayout
+from src.krm.traversal import walk
 
 
 _CAPTION = re.compile(r"(?:таблица\s+\d+[а-я]?|продолжение(?:\s+таблицы\s+\d+)?)\s*\.?$", re.I)
@@ -141,7 +142,11 @@ def _grid_axes(ink, caption, stop):
     angle = np.degrees(np.arctan2(y1 - y0, x1 - x0))
     transform = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1)
     straight = cv2.warpAffine(ink, transform, (width, height), flags=cv2.INTER_NEAREST)
-    top_y = round((transform @ [x0, start + y0, 1])[1])
+    left_pt = transform @ [x0, start + y0, 1]
+    right_pt = transform @ [x1, start + y1, 1]
+    top_y = round((left_pt[1] + right_pt[1]) / 2)
+    x0 = max(0, min(width - 1, round(left_pt[0])))
+    x1 = max(x0 + 1, min(width, round(right_pt[0])))
     if not 0 <= top_y < stop:
         return None
 
@@ -412,7 +417,7 @@ def recover_captioned_tables(doc, gray, page_size):
     """Recover grids below printed captions; leave unmatched OCR lines intact."""
     ink = (gray < 165).astype(np.uint8)
     height, width = ink.shape
-    for container in doc.root_containers:
+    for container in [node for node in walk(doc) if isinstance(node, ContainerUnit) and not node.is_tombstoned]:
         blocks = [node for node in container.children if isinstance(node, UnknownBlock) and not node.is_tombstoned]
         captions = sorted((inline.visual_layout.bounding_box for block in blocks for inline in block.inlines
                            if inline.visual_layout and inline.visual_layout.bounding_box and is_scan_table_caption(

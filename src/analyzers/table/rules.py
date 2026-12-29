@@ -1552,7 +1552,7 @@ def _split_cells_at_rules(page, table, scan_words=()) -> None:
             return
         words = [(x0 * pw, y0 * ph, x1 * pw, y1 * ph, *tail) for x0, y0, x1, y1, *tail in scan_words]
         # With OCR-only geometry preserve digits that may touch a rule.
-        rule_glyphs = "|"
+        rule_glyphs = {"|"}
 
     def column(w, cuts) -> int:
         centre = (w[0] + w[2]) / 2
@@ -1626,7 +1626,7 @@ def _split_cells_at_rules(page, table, scan_words=()) -> None:
                 _record_printed_width(page, part, ordered)
                 row.append(part)
             row.sort(key=_cell_x0)
-    table.column_count = max((len(row) for row in table.grid), default=0)
+    table.column_count = max((sum(cell.col_span for cell in row) for row in table.grid), default=0)
     table.span_map = _build_span_map(table.grid)
 
 
@@ -1979,7 +1979,7 @@ def _regrid_ruled_bands(page, table) -> None:
         for cell in row:
             cell.row_span = 1
     table.row_count = len(table.grid)
-    table.column_count = max((len(r) for r in table.grid), default=0)
+    table.column_count = max((sum(cell.col_span for cell in r) for r in table.grid), default=0)
     table.span_map = _build_span_map(table.grid)
 
 
@@ -2744,7 +2744,7 @@ def _drop_leaders(np, pymupdf, page, table) -> int:
                 holder.visual_layout.bounding_box = dataclass_replace(b, x0=moved.x0 / pw, x1=moved.x1 / pw)
                 changed += 1
     if changed:
-        table.column_count = max((len(r) for r in table.grid), default=0)
+        table.column_count = max((sum(cell.col_span for cell in r) for r in table.grid), default=0)
         _clip_row_spans(table.grid)
         table.span_map = _build_span_map(table.grid)
     return changed

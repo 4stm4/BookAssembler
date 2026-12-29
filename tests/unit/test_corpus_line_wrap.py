@@ -162,3 +162,33 @@ def test_russian_dictionary_rejects_calls_after_context_exit_and_reports_identit
         assert str(exc) == "DICTIONARY_CLOSED"
     else:
         raise AssertionError("Expected RuntimeError after dictionary context exit")
+
+
+def test_dictionary_single_glyph_resolution_is_flagged_for_review(monkeypatch):
+    from src.api.corpora import _needs_image_review
+
+    monkeypatch.setattr(line_wrap, "russian_dictionary", lambda: nullcontext({"перенос"}.__contains__))
+    gray = np.zeros((60, 120), np.uint8)
+    first = _row("Нужен пере-", [{"text": "пере-", "bbox": [.87, .40, .98, .42]}],
+                 [.06, .40, .98, .42], "first")
+    second = _row("ног.", [{"text": "ног.", "bbox": [.02, .421, .15, .44]}],
+                  [.02, .421, .40, .44], "second")
+    monkeypatch.setattr(line_wrap, "_ink_at", lambda _, box, **kwargs: (
+        gray, [(2, 8, 10, 24), (11, 8, 19, 24), (21, 14, 28, 18)]
+    ))
+    (joined,) = line_wrap.join_scan_wraps([first, second], gray, lambda *a, **kw: ("перенох.", 80))
+    assert joined["text"] == "Нужен перенос."
+    assert joined["transforms"][-1]["resolution"] == "dictionary_single_glyph"
+    assert joined["transforms"][-1]["expected"] == "переног"
+    assert joined["transforms"][-1]["observed"] == "перенох"
+    assert "dictionary_resolved" in joined["review_flags"]
+    assert _needs_image_review(joined)
+
+
+def test_read_crop_ignores_malformed_confidence_rows(monkeypatch):
+    from types import SimpleNamespace
+    from src.corpus import local_ocr
+
+    tsv = "level\tconf\ttext\n5\tnot-a-number\tbad\n5\t91.5\tword\n".encode("utf-8")
+    monkeypatch.setattr(local_ocr.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=tsv))
+    assert local_ocr.read_crop(np.full((20, 40), 255, np.uint8), mode=8, language="rus") == ("word", 91.5)

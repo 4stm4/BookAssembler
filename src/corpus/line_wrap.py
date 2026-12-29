@@ -96,14 +96,18 @@ def _verify(gray, candidate, read_crop, is_word):
             continue
         if known:
             if score >= 68:
-                return word + punctuation
+                return word + punctuation, {}
             continue
         if is_word and score >= 68:
             resolved = _resolve_disputed_letter(expected, word.casefold(), is_word)
             if resolved is not None:
                 cased = (resolved.upper() if stem.isupper() else
                          resolved.capitalize() if stem[0].isupper() else resolved)
-                return cased + punctuation
+                return cased + punctuation, {
+                    "resolution": "dictionary_single_glyph",
+                    "expected": expected,
+                    "observed": word.casefold(),
+                }
         if score < 91:
             continue
         with_dash, dashed_score = read_crop(_stitch(_tile(before, tail), right_tile), mode=8, language="rus")
@@ -114,7 +118,7 @@ def _verify(gray, candidate, read_crop, is_word):
             continue
         if "-" not in dashed_word and (dashed_score < 68 or edit_distance(dashed_word.casefold(), word.casefold()) > 1):
             continue
-        return word + punctuation
+        return word + punctuation, {}
     return None
 
 
@@ -132,10 +136,11 @@ def _join_scan_wraps(rows, gray, read_crop, is_word):
             output.append(right)
             continue
         left = output[-1]
-        word = _verify(gray, candidate, read_crop, is_word)
-        if word is None:
+        verified = _verify(gray, candidate, read_crop, is_word)
+        if verified is None:
             output.append(right)
             continue
+        word, resolution = verified
         tail, head = candidate[:2]
         text = left["text"][:-len(tail["text"])] + word + right["text"][len(head["text"]):]
         first, second = left["refs"][0], right["refs"][0]
@@ -146,8 +151,10 @@ def _join_scan_wraps(rows, gray, read_crop, is_word):
         ref = {**first, "bbox": [min(a, x), min(b, y), max(c, u), max(d, v)],
                "source_span": [0, len(value)], "output_span": [0, len(text)]}
         transform = {"rule": "ocr_line_wrap", "version": 1, "original_words": [tail["text"], head["text"]],
-                     "text": word, "word_boxes": [tail["bbox"], head["bbox"]], "next_source": second}
-        flags = sorted(set(left.get("review_flags", []) + right.get("review_flags", [])))
+                     "text": word, "word_boxes": [tail["bbox"], head["bbox"]], "next_source": second,
+                     **resolution}
+        extra_flags = ["dictionary_resolved"] if resolution else []
+        flags = sorted(set(left.get("review_flags", []) + right.get("review_flags", []) + extra_flags))
         merged = {**left, "refs": [ref], "text": text, "source_text": source, "krm_text": value,
                   "unit_id": digest(["kae.corpus.unit.v1", ref, value, text, "prose"]),
                   "line_geometry": left["line_geometry"] + right["line_geometry"],
