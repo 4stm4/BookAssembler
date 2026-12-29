@@ -224,6 +224,7 @@ def create_app(cfg: Optional[ManagerConfig] = None,
         # out stops translation and never OCR: a page with no text at all is
         # worse than a page left untranslated.
         if klass >= Priority.BULK and cfg.bulk_budget_minutes > 0:
+            metrics.roll_bulk_window()
             if metrics.bulk_seconds_used >= cfg.bulk_budget_minutes * 60:
                 metrics.bulk_rejected_total += 1
                 raise HTTPException(
@@ -275,6 +276,7 @@ def create_app(cfg: Optional[ManagerConfig] = None,
                 if infer_started is not None:
                     metrics.record_infer(task, duration, ok)
                     if klass >= Priority.BULK:
+                        metrics.roll_bulk_window()
                         metrics.bulk_seconds_used += duration
                 if ok:
                     audit.infer_completed(task,

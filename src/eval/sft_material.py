@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import re
 import unicodedata
 from pathlib import Path
@@ -71,8 +72,11 @@ def list_corpus(root: Path | None) -> list[dict]:
 
     descriptions = []
     for path in sorted(root.glob("*.pdf")):
-        with pymupdf.open(path) as pdf:
-            descriptions.append({**describe_pdf(pdf, path.stem), "file": path.name})
+        try:
+            with pymupdf.open(path) as pdf:
+                descriptions.append({**describe_pdf(pdf, path.stem), "file": path.name})
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Skipping unreadable corpus PDF %s: %s", path.name, exc)
     return descriptions
 
 

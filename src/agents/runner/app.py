@@ -18,6 +18,7 @@ Endpoints:
 import asyncio
 import base64
 import binascii
+from collections import deque
 import hmac
 import logging
 import os
@@ -80,6 +81,71 @@ class TextTaskRequest(BaseModel):
 
 
 _MAX_IMAGE_B64_BYTES = 32 * 1024 * 1024
+_DEFAULT_MAX_BODY_BYTES = 48 * 1024 * 1024
+
+
+def _max_body_bytes() -> int:
+    raw = os.environ.get("KAE_RUNNER_MAX_BODY_BYTES")
+    if raw is None or not raw.strip():
+        return _DEFAULT_MAX_BODY_BYTES
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_MAX_BODY_BYTES
+    return value if value > 0 else _DEFAULT_MAX_BODY_BYTES
+
+
+class _BodyLimitMiddleware:
+    """Reject oversized HTTP bodies before FastAPI buffers them into RAM."""
+
+    def __init__(self, app: Any, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("method") not in {"POST", "PUT", "PATCH"}:
+            await self.app(scope, receive, send)
+            return
+        for key, value in scope.get("headers") or ():
+            if key.lower() == b"content-length":
+                try:
+                    content_length = int(value.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    resp = JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)
+                    await resp(scope, receive, send)
+                    return
+                if content_length < 0:
+                    resp = JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)
+                    await resp(scope, receive, send)
+                    return
+                if content_length > self.max_bytes:
+                    resp = JSONResponse({"detail": "Request body exceeds maximum allowed size"}, status_code=413)
+                    await resp(scope, receive, send)
+                    return
+                break
+        buffered: deque[dict[str, Any]] = deque()
+        total = 0
+        while True:
+            message = await receive()
+            if message.get("type") != "http.request":
+                buffered.append(message)
+                break
+            body = message.get("body") or b""
+            total += len(body)
+            if total > self.max_bytes:
+                resp = JSONResponse({"detail": "Request body exceeds maximum allowed size"}, status_code=413)
+                await resp(scope, receive, send)
+                return
+            buffered.append(message)
+            if not message.get("more_body"):
+                break
+
+        async def replay() -> dict[str, Any]:
+            if buffered:
+                return buffered.popleft()
+            return await receive()
+
+        await self.app(scope, replay, send)
 
 
 def _decode_png(b64: str) -> bytes:
@@ -149,6 +215,7 @@ def create_app(cfg: Optional[RunnerConfig] = None,
                 await asyncio.gather(*bg_tasks, return_exceptions=True)
 
     app = FastAPI(title="KAE GPU Runner", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(_BodyLimitMiddleware, max_bytes=_max_body_bytes())
 
     def _require_token(authorization: Optional[str] = Header(default=None)) -> None:
         if not cfg.token:

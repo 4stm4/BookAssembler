@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import os
 import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Any, Literal
+
+log = logging.getLogger(__name__)
 
 import pymupdf as fitz
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
@@ -485,6 +488,14 @@ def corpus_router(bridge, serialize):
             updated = store.update(key, "run", tracked_transition)
         except Conflict as exc:
             raise HTTPException(409, detail=str(exc)) from exc
+        if action == "cancel" and hasattr(bridge, "pending_jobs") and hasattr(bridge, "cancel_job"):
+            try:
+                for task in await bridge.pending_jobs("corpus_run"):
+                    task_payload = task.get("payload") or {}
+                    if isinstance(task_payload, dict) and task_payload.get("job_id") == key:
+                        await bridge.cancel_job(str(task["id"]))
+            except Exception:
+                log.warning("Failed to cancel PyJobKit task for corpus run %s", key)
         if action == "resume":
             try:
                 await enqueue(updated)

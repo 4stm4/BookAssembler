@@ -27,7 +27,14 @@ class Metrics:
     queue_wait_sum: Dict[int, float] = field(default_factory=dict)
     queue_wait_count: Dict[int, int] = field(default_factory=dict)
     bulk_seconds_used: float = 0.0
+    bulk_window_start: float = field(default_factory=time.time)
     bulk_rejected_total: int = 0
+
+    def roll_bulk_window(self, window_seconds: float = 7 * 86400.0) -> None:
+        now = time.time()
+        if now - self.bulk_window_start >= window_seconds:
+            self.bulk_seconds_used = 0.0
+            self.bulk_window_start = now
 
     def record_infer(self, task: str, duration: float, ok: bool) -> None:
         self.infer_total += 1

@@ -1409,49 +1409,79 @@ def create_app() -> FastAPI:
             payload = await _json_payload(request)
         source_uri = "upload://file.txt"
         raw_bytes: Optional[bytes] = None
+        tmp_upload_path: Optional[str] = None
+        upload_size = 0
 
-        if file is not None and file.filename:
-            # The name it is saved under below: "../../x.pdf" stays x.pdf in
-            # the job's directory, and the uri named the path, which
-            # resolve_source_path then followed out of it.
-            max_upload = int(os.environ.get("KAE_MAX_UPLOAD_BYTES", str(256 * 1024 * 1024)))
-            name = os.path.basename(file.filename.replace("\\", "/"))
-            if "\x00" in name or not name or name in (".", ".."):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid upload filename",
+        try:
+            if file is not None and file.filename:
+                # The name it is saved under below: "../../x.pdf" stays x.pdf in
+                # the job's directory, and the uri named the path, which
+                # resolve_source_path then followed out of it.
+                import tempfile
+                max_upload = int(os.environ.get("KAE_MAX_UPLOAD_BYTES", str(256 * 1024 * 1024)))
+                name = os.path.basename(file.filename.replace("\\", "/"))
+                if "\x00" in name or not name or name in (".", ".."):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Invalid upload filename",
+                    )
+                source_uri = f"upload://{name}"
+                os.makedirs(kae_ssd_path, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    dir=kae_ssd_path, prefix=".upload-", suffix=".tmp", delete=False
+                ) as tmp_fh:
+                    tmp_upload_path = tmp_fh.name
+                    while True:
+                        chunk = await file.read(min(1024 * 1024, max_upload - upload_size + 1))
+                        if not chunk:
+                            break
+                        upload_size += len(chunk)
+                        if upload_size > max_upload:
+                            raise HTTPException(
+                                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                                detail="Upload exceeds maximum allowed size",
+                            )
+                        tmp_fh.write(chunk)
+            elif payload is not None and payload.source_uri:
+                source_uri = payload.source_uri
+
+            ext = ""
+            if "." in source_uri:
+                ext = source_uri.rsplit(".", 1)[1].lower()
+
+            if tmp_upload_path is not None and upload_size > 0 and ext and adapter_registry.get_adapter_for_extension(ext):
+                job = job_manager.create_job(source_uri=source_uri)
+                upload_dir = os.path.join(kae_ssd_path, job.job_id)
+                os.makedirs(upload_dir, exist_ok=True)
+                filename = os.path.basename(source_uri.replace("upload://", ""))
+                saved_path = os.path.join(upload_dir, filename)
+                os.replace(tmp_upload_path, saved_path)
+                tmp_upload_path = None
+                try:
+                    await _queue_import(job, "import_upload", file_path=saved_path, ext=ext)
+                except BaseException:
+                    import shutil
+                    job_manager._jobs.pop(job.job_id, None)
+                    shutil.rmtree(upload_dir, ignore_errors=True)
+                    raise
+
+                return DocumentUploadResponse(
+                    job_id=job.job_id,
+                    status="PROCESSING",
+                    source_uri=job.source_uri,
                 )
-            source_uri = f"upload://{name}"
-            raw_bytes = await file.read(max_upload + 1)
-            if len(raw_bytes) > max_upload:
-                raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail="Upload exceeds maximum allowed size",
-                )
-        elif payload is not None and payload.source_uri:
-            source_uri = payload.source_uri
+
+            if tmp_upload_path is not None and upload_size > 0:
+                with open(tmp_upload_path, "rb") as fh:
+                    raw_bytes = fh.read()
+        finally:
+            if tmp_upload_path is not None:
+                try:
+                    os.unlink(tmp_upload_path)
+                except OSError:
+                    pass
 
         job = job_manager.create_job(source_uri=source_uri)
-
-        ext = ""
-        if "." in source_uri:
-            ext = source_uri.rsplit(".", 1)[1].lower()
-
-        if raw_bytes and ext and adapter_registry.get_adapter_for_extension(ext):
-            upload_dir = os.path.join(kae_ssd_path, job.job_id)
-            os.makedirs(upload_dir, exist_ok=True)
-            filename = os.path.basename(source_uri.replace("upload://", ""))
-            saved_path = os.path.join(upload_dir, filename)
-            with open(saved_path, "wb") as f:
-                f.write(raw_bytes)
-
-            await _queue_import(job, "import_upload", file_path=saved_path, ext=ext)
-
-            return DocumentUploadResponse(
-                job_id=job.job_id,
-                status="PROCESSING",
-                source_uri=job.source_uri,
-            )
 
         doc = KnowledgeDocument(source_uri=source_uri)
         container = ContainerUnit(title="Root Section", level=1)
@@ -2450,6 +2480,15 @@ def create_app() -> FastAPI:
 
         return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
 
+    def _read_limited(resp: Any, limit: int) -> Optional[bytes]:
+        try:
+            raw = resp.read(limit + 1)
+        except TypeError:
+            raw = resp.read()
+        if len(raw) > limit:
+            return None
+        return raw
+
     def _call_infer(host: str, task: str, image_b64: str) -> Optional[str]:
         """POST an image region to a multimodel/got-ocr agent → recognized text."""
         import urllib.request
@@ -2460,8 +2499,8 @@ def create_app() -> FastAPI:
             req = urllib.request.Request(f"{safe_host}{endpoint}", data=body,
                                          headers={"Content-Type": "application/json"})
             with _no_redirect_open(req, timeout=180) as r:
-                raw = r.read(16 * 1024 * 1024 + 1)
-                if len(raw) > 16 * 1024 * 1024:
+                raw = _read_limited(r, 16 * 1024 * 1024)
+                if raw is None:
                     return None
                 return json.loads(raw).get("text", "")
         except Exception:
@@ -2470,8 +2509,8 @@ def create_app() -> FastAPI:
                 req = urllib.request.Request(f"{safe_host}/ocr", data=body,
                                              headers={"Content-Type": "application/json"})
                 with _no_redirect_open(req, timeout=180) as r:
-                    raw = r.read(16 * 1024 * 1024 + 1)
-                    if len(raw) > 16 * 1024 * 1024:
+                    raw = _read_limited(r, 16 * 1024 * 1024)
+                    if raw is None:
                         return None
                     return json.loads(raw).get("text", "")
             except Exception:
@@ -2594,6 +2633,16 @@ def create_app() -> FastAPI:
         stop = translation_runs.get(safe_job_id)
         if stop is not None:
             stop.set()
+        try:
+            pending = await pyjobkit_bridge.pending_jobs(
+                "import_upload", "import_sep", "translate", "reconstruct_diagrams", "assemble"
+            )
+            for task in pending:
+                task_payload = task.get("payload") or {}
+                if isinstance(task_payload, dict) and task_payload.get("job_id") == safe_job_id:
+                    await pyjobkit_bridge.cancel_job(str(task["id"]))
+        except Exception:
+            logging.getLogger(__name__).warning("Failed to cancel PyJobKit tasks for deleted job %s", safe_job_id)
         json_path = os.path.join(_docs_dir, f"{safe_job_id}.json")
         try:
             os.remove(json_path)
@@ -2662,6 +2711,7 @@ def create_app() -> FastAPI:
 
     # Running whole-document translations: job id → the event that stops one.
     translation_runs: Dict[str, threading.Event] = {}
+    assembly_runs: set[str] = set()
     translation_workers: set[str] = set()
 
     class TranslateRequest(BaseModel):
@@ -2700,12 +2750,38 @@ def create_app() -> FastAPI:
         def _one_file_name(cls, lang: str) -> str:
             # The language names the output file; "x/../../elsewhere" wrote
             # the book outside the job's directory.
-            if not lang or "/" in lang or "\\" in lang or "\x00" in lang:
+            if (
+                not lang
+                or len(lang) > 64
+                or lang.strip() != lang
+                or lang.startswith(".")
+                or lang.endswith(".")
+                or ".." in lang
+                or "/" in lang
+                or "\\" in lang
+                or any(ord(c) < 32 for c in lang)
+            ):
                 raise ValueError("target_lang must be a language name, without path separators")
             return lang
 
     class PreviewRequest(BaseModel):
         target_lang: str = ""
+
+        @field_validator("target_lang")
+        @classmethod
+        def _safe_preview_lang(cls, lang: str) -> str:
+            if not lang:
+                return lang
+            if (
+                len(lang) > 64
+                or lang.strip() != lang
+                or ".." in lang
+                or "/" in lang
+                or "\\" in lang
+                or any(ord(c) < 32 for c in lang)
+            ):
+                raise ValueError("target_lang must be a language name, without path separators")
+            return lang
 
     @app.post("/api/v1/jobs/{job_id}/assemble/preview")
     async def assemble_preview(job_id: str, body: PreviewRequest = PreviewRequest()) -> Dict[str, Any]:
@@ -2742,7 +2818,19 @@ def create_app() -> FastAPI:
         doc = _settled_doc(job_id)
         if job_id in translation_runs:
             raise HTTPException(status_code=409, detail="Translation is still running")
-        if not target_lang or "/" in target_lang or "\\" in target_lang or ".." in target_lang:
+        if job_id in assembly_runs:
+            raise HTTPException(status_code=409, detail="Assembly is already running")
+        if (
+            not target_lang
+            or len(target_lang) > 64
+            or target_lang.strip() != target_lang
+            or target_lang.startswith(".")
+            or target_lang.endswith(".")
+            or "/" in target_lang
+            or "\\" in target_lang
+            or ".." in target_lang
+            or any(ord(c) < 32 for c in target_lang)
+        ):
             raise HTTPException(status_code=400, detail="Invalid target_lang")
         from src.assembler.translator import assemble_book
         job_dir = os.path.realpath(_job_dir(job_id))
@@ -2750,12 +2838,16 @@ def create_app() -> FastAPI:
         if os.path.commonpath([job_dir, os.path.realpath(output_path)]) != job_dir:
             raise HTTPException(status_code=400, detail="Invalid target_lang")
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        if ctx is not None:
-            await ctx.set_progress(0.2, message="Сборка PDF (XeLaTeX)...")
-        counts = await asyncio.to_thread(assemble_book, doc, target_lang, output_path, job_id)
-        desynced = hitl_manager.flag_desynchronized_nodes(doc)
-        if ctx is not None:
-            await ctx.set_progress(1.0, message="PDF собран")
+        assembly_runs.add(job_id)
+        try:
+            if ctx is not None:
+                await ctx.set_progress(0.2, message="Сборка PDF (XeLaTeX)...")
+            counts = await asyncio.to_thread(assemble_book, doc, target_lang, output_path, job_id)
+            desynced = hitl_manager.flag_desynchronized_nodes(doc)
+            if ctx is not None:
+                await ctx.set_progress(1.0, message="PDF собран")
+        finally:
+            assembly_runs.discard(job_id)
         audit_logger.log("BOOK_ASSEMBLED", "api", {
             "job_id": job_id, "target_lang": target_lang, "output": output_path,
             "desynced_segments": len(desynced), **counts,
@@ -2979,8 +3071,8 @@ def create_app() -> FastAPI:
             safe_host = _validate_agent_host(host)
             req = urllib.request.Request(f"{safe_host}/api/tags")
             with _no_redirect_open(req, timeout=3) as resp:
-                raw = resp.read(8 * 1024 * 1024 + 1)
-                if len(raw) > 8 * 1024 * 1024:
+                raw = _read_limited(resp, 8 * 1024 * 1024)
+                if raw is None:
                     return False, []
                 data = json.loads(raw)
                 return True, [m["name"] for m in data.get("models", [])]
@@ -3005,8 +3097,8 @@ def create_app() -> FastAPI:
             try:
                 req = urllib.request.Request(f"{safe_host}/health")
                 with _no_redirect_open(req, timeout=5) as resp:
-                    raw = resp.read(8 * 1024 * 1024 + 1)
-                    if len(raw) > 8 * 1024 * 1024:
+                    raw = _read_limited(resp, 8 * 1024 * 1024)
+                    if raw is None:
                         return False, [], {}
                     data = json.loads(raw)
                     tasks = data.get("tasks") or [data.get("model", kind)]
