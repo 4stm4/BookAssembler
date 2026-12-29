@@ -15,7 +15,17 @@ from typing import Any, Dict, Optional
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
-from src.krm.models import ContainerUnit, KnowledgeDocument, ParagraphBlock, UnknownBlock
+from src.krm.models import (
+    CalloutBlock,
+    ContainerUnit,
+    KnowledgeDocument,
+    ListBlock,
+    ListItemBlock,
+    ParagraphBlock,
+    SidebarBlock,
+    TableBlock,
+    UnknownBlock,
+)
 
 
 class UnknownResolverAnalyzer(BaseAnalyzer):
@@ -43,28 +53,41 @@ class UnknownResolverAnalyzer(BaseAnalyzer):
             self._process_container(container)
 
     def _process_container(self, container: ContainerUnit) -> None:
-        for child in list(container.children):
+        if container.is_tombstoned:
+            return
+        self._resolve_list(container.children)
+
+    def _resolve_list(self, nodes: list) -> None:
+        replacements: Dict[int, ParagraphBlock] = {}
+        for idx, child in enumerate(nodes):
+            if getattr(child, "is_tombstoned", False):
+                continue
             if isinstance(child, ContainerUnit):
                 self._process_container(child)
+            elif isinstance(child, ListBlock):
+                for item in child.items:
+                    if not getattr(item, "is_tombstoned", False):
+                        self._resolve_list(item.content)
+            elif isinstance(child, (ListItemBlock, CalloutBlock, SidebarBlock)):
+                self._resolve_list(child.content)
+            elif isinstance(child, TableBlock):
+                for row in child.grid:
+                    for cell in row:
+                        if not getattr(cell, "is_tombstoned", False):
+                            self._resolve_list(cell.content)
+            elif isinstance(child, UnknownBlock):
+                resolved = ParagraphBlock(
+                    inlines=child.inlines,
+                    parent_container_id=child.parent_container_id,
+                    provenance_info=child.provenance_info,
+                    visual_layout=child.visual_layout,
+                    metadata=child.metadata,
+                    extraction_confidence=child.extraction_confidence,
+                    classification_confidence=child.classification_confidence,
+                    confidence_score=child.confidence_score,
+                )
+                resolved.id = child.id  # RFC 0001 §2.3: reclassification keeps identity
+                replacements[idx] = resolved
 
-        replacements: Dict[int, ParagraphBlock] = {}
-        for idx, child in enumerate(container.children):
-            if not isinstance(child, UnknownBlock) or child.is_tombstoned:
-                continue
-            resolved = ParagraphBlock(
-                inlines=child.inlines,
-                parent_container_id=child.parent_container_id,
-                provenance_info=child.provenance_info,
-                visual_layout=child.visual_layout,
-                metadata=child.metadata,
-                extraction_confidence=child.extraction_confidence,
-                classification_confidence=child.classification_confidence,
-                confidence_score=child.confidence_score,
-            )
-            resolved.id = child.id  # RFC 0001 §2.3: reclassification keeps identity
-            replacements[idx] = resolved
-
-        if not replacements:
-            return
         for idx, resolved in replacements.items():
-            container.children[idx] = resolved
+            nodes[idx] = resolved

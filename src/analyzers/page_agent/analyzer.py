@@ -69,6 +69,7 @@ class PageAgentAnalyzer(BaseAnalyzer):
         # Group non-tombstoned leaf blocks by page.
         pages: Dict[int, List[Tuple[Any, ContainerUnit]]] = {}
         table_pages: Set[int] = set()
+        non_table_pages: Set[int] = set()
 
         def walk(node: Any, parent: Optional[ContainerUnit]) -> None:
             if getattr(node, "is_tombstoned", False):
@@ -78,10 +79,15 @@ class PageAgentAnalyzer(BaseAnalyzer):
             if isinstance(node, TableBlock) and pg is not None:
                 table_pages.add(pg)
             if isinstance(node, ContainerUnit):
+                if parent is not None and pg is not None and (getattr(node, "title", "") or "").strip():
+                    non_table_pages.add(pg)
                 for ch in node.children:
                     walk(ch, node)
-            elif pg is not None and parent is not None and _text(node):
-                pages.setdefault(pg, []).append((node, parent))
+            elif pg is not None and parent is not None:
+                if type(node) not in (ParagraphBlock, UnknownBlock, TableBlock):
+                    non_table_pages.add(pg)
+                if _text(node):
+                    pages.setdefault(pg, []).append((node, parent))
 
         for c in doc.root_containers:
             walk(c, None)
@@ -120,6 +126,7 @@ class PageAgentAnalyzer(BaseAnalyzer):
                 res.role == "table"
                 and res.table_latex
                 and pg not in table_pages
+                and pg not in non_table_pages
                 and all(type(b) in (ParagraphBlock, UnknownBlock, TableBlock) for b, _ in blocks)
             ):
                 self._replace_with_table(blocks, res.table_latex, pg)
@@ -196,9 +203,9 @@ class PageAgentAnalyzer(BaseAnalyzer):
         # without restarting the whole extraction.
         fresh_host, fresh_model, fresh_kind = pick("vision")
         if fresh_host:
-            host, kind = fresh_host, fresh_kind
-            if fresh_model:
+            if fresh_host != host or fresh_kind != kind or fresh_model is not None:
                 model = fresh_model
+            host, kind = fresh_host, fresh_kind
 
         if not classify_mode:
             latex = self._recognize_table(
@@ -277,12 +284,17 @@ class PageAgentAnalyzer(BaseAnalyzer):
                 raw_role = str(data.get("role", "text")).lower().strip()
                 role = raw_role if raw_role in _ALLOWED_PAGE_ROLES else "text"
                 for item in data.get("blocks", []):
+                    if not isinstance(item, dict):
+                        continue
                     raw_n = item.get("n", 0)
                     if isinstance(raw_n, bool):
                         continue
-                    idx = int(raw_n) - 1
+                    try:
+                        idx = int(raw_n) - 1
+                    except (TypeError, ValueError):
+                        continue
                     t = str(item.get("type", "")).lower().strip()
-                    if 0 <= idx < len(blocks) and t:
+                    if 0 <= idx < len(sample) and t:
                         types[idx] = t
                 latex = _clean_tabular(data.get("table"))
             except Exception:

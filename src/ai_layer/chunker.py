@@ -61,8 +61,13 @@ def _extract_text_from_node(node: BaseKRMNode) -> str:
     if isinstance(node, ParagraphBlock):
         lines: List[str] = []
         for inline in node.inlines:
+            if getattr(inline, "is_tombstoned", False):
+                continue
             if isinstance(inline, TextLineInline):
-                line_str = "".join(span.text for span in inline.spans)
+                line_str = "".join(
+                    span.text for span in inline.spans
+                    if not getattr(span, "is_tombstoned", False)
+                )
                 if line_str:
                     lines.append(line_str)
             elif isinstance(inline, MathInline):
@@ -78,8 +83,12 @@ def _extract_text_from_node(node: BaseKRMNode) -> str:
         for row in node.grid:
             cell_strings: List[str] = []
             for cell in row:
+                if getattr(cell, "is_tombstoned", False):
+                    continue
                 cell_texts: List[str] = []
                 for unit in cell.content:
+                    if getattr(unit, "is_tombstoned", False):
+                        continue
                     cell_texts.append(_extract_text_from_node(unit))
                 cell_strings.append(" ".join(cell_texts).strip())
             row_strings.append(" | ".join(cell_strings))
@@ -132,6 +141,8 @@ def _extract_text_from_node(node: BaseKRMNode) -> str:
         label = node.label or node.kind.title()
         parts: List[str] = []
         for child in node.content:
+            if getattr(child, "is_tombstoned", False):
+                continue
             child_text = _extract_text_from_node(child)
             if child_text:
                 parts.append(child_text)
@@ -148,6 +159,8 @@ def _extract_text_from_node(node: BaseKRMNode) -> str:
             marker = f"{idx}." if ordered else "-"
             item_text_parts: List[str] = []
             for child in item.content:
+                if getattr(child, "is_tombstoned", False):
+                    continue
                 child_text = _extract_text_from_node(child)
                 if child_text:
                     item_text_parts.append(child_text)
@@ -172,6 +185,8 @@ def _extract_text_from_node(node: BaseKRMNode) -> str:
     elif isinstance(node, SidebarBlock):
         parts: List[str] = []
         for child in node.content:
+            if getattr(child, "is_tombstoned", False):
+                continue
             child_text = _extract_text_from_node(child)
             if child_text:
                 parts.append(child_text)

@@ -34,7 +34,7 @@ def continues(prev: Any, nxt: Any) -> bool:
     prev's column, its first line not indented, a line's pitch under prev's
     last line, which runs to the column's right edge."""
     a, b = line_boxes(prev), line_boxes(nxt)
-    if not a or not b:
+    if not a or not b or prev.visual_layout is None or nxt.visual_layout is None:
         return False
     if prev.visual_layout.page_or_screen_index != nxt.visual_layout.page_or_screen_index:
         return False
@@ -78,7 +78,7 @@ def continues_across(prev: Any, nxt: Any) -> bool:
     line running to its column's edge and ending no sentence; nxt's first
     unindented and in lower case."""
     a, b = lines_of(prev), lines_of(nxt)
-    if not a or not b:
+    if not a or not b or prev.visual_layout is None or nxt.visual_layout is None:
         return False
     pa, pb = prev.visual_layout.page_or_screen_index, nxt.visual_layout.page_or_screen_index
     if pa == pb:

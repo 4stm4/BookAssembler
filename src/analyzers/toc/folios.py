@@ -169,4 +169,5 @@ class PageMap:
         below = [pt for pt in pts if pt[0] < n]
         above = [pt for pt in pts if pt[0] > n]
         ref = max(below) if below else min(above)
-        return n + (ref[1] - ref[0])
+        resolved = n + (ref[1] - ref[0])
+        return resolved if resolved >= 0 else None

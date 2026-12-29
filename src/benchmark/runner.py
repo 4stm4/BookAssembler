@@ -65,8 +65,13 @@ def _extract_text_from_krm_node(node: BaseKRMNode) -> str:
     if isinstance(node, ParagraphBlock):
         lines: List[str] = []
         for inline in node.inlines:
+            if getattr(inline, "is_tombstoned", False):
+                continue
             if isinstance(inline, TextLineInline):
-                line_str = "".join(span.text for span in inline.spans)
+                line_str = "".join(
+                    span.text for span in inline.spans
+                    if not getattr(span, "is_tombstoned", False)
+                )
                 if line_str:
                     lines.append(line_str)
             elif isinstance(inline, MathInline):
@@ -82,8 +87,12 @@ def _extract_text_from_krm_node(node: BaseKRMNode) -> str:
         for row in node.grid:
             cell_strings: List[str] = []
             for cell in row:
+                if getattr(cell, "is_tombstoned", False):
+                    continue
                 cell_texts: List[str] = []
                 for unit in cell.content:
+                    if getattr(unit, "is_tombstoned", False):
+                        continue
                     cell_texts.append(_extract_text_from_krm_node(unit))
                 cell_strings.append(" ".join(cell_texts).strip())
             row_strings.append(" | ".join(cell_strings))
@@ -157,8 +166,12 @@ def _collect_container_tables(container: ContainerUnit) -> List[Dict[str, Any]]:
             for row in child.grid:
                 row_data: List[str] = []
                 for cell in row:
+                    if getattr(cell, "is_tombstoned", False):
+                        continue
                     cell_texts: List[str] = []
                     for u in cell.content:
+                        if getattr(u, "is_tombstoned", False):
+                            continue
                         txt = _extract_text_from_krm_node(u)
                         if txt:
                             cell_texts.append(txt)

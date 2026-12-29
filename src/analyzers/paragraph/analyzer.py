@@ -142,14 +142,31 @@ def _split_misread(container: ContainerUnit) -> None:
         if head == foot or (head == 0 and foot == len(lines)):
             out.append(child)
             continue
-        before = [_formula(child, lines[:head], printed, "head")] if head else []
-        after = [_formula(child, lines[foot:], printed, "foot")] if foot < len(lines) else []
+        if child.visual_layout is None:
+            out.append(child)
+            continue
         kept = lines[head:foot]
-        moved = {id(il) for il in lines[:head] + lines[foot:]}
+        boxes = [
+            il.visual_layout.bounding_box for il in kept
+            if getattr(il, "visual_layout", None) is not None and il.visual_layout.bounding_box is not None
+        ]
+        head_lines = [
+            il for il in lines[:head]
+            if getattr(il, "visual_layout", None) is not None and il.visual_layout.bounding_box is not None
+        ]
+        foot_lines = [
+            il for il in lines[foot:]
+            if getattr(il, "visual_layout", None) is not None and il.visual_layout.bounding_box is not None
+        ]
+        if not boxes or (not head_lines and not foot_lines):
+            out.append(child)
+            continue
+        before = [_formula(child, head_lines, printed, "head")] if head_lines else []
+        after = [_formula(child, foot_lines, printed, "foot")] if foot_lines else []
+        moved = {id(il) for il in head_lines + foot_lines}
         child.inlines = [il for il in child.inlines if id(il) not in moved]
-        texts = {" ".join(getattr(s, "text", "") for s in il.spans).strip() for il in kept}
-        child.metadata = {**child.metadata, "printed_lines": [pl for pl in printed if pl.get("text") in texts]}
-        boxes = [il.visual_layout.bounding_box for il in kept]
+        texts = {" ".join(getattr(s, "text", "") for s in getattr(il, "spans", []) or []).strip() for il in kept}
+        child.metadata = {**(child.metadata or {}), "printed_lines": [pl for pl in printed if pl.get("text") in texts]}
         child.visual_layout.bounding_box = NormalizedRect(
             min(b.x0 for b in boxes), min(b.y0 for b in boxes), max(b.x1 for b in boxes), max(b.y1 for b in boxes))
         out.extend(before + [child] + after)
@@ -159,12 +176,16 @@ def _split_misread(container: ContainerUnit) -> None:
 def _same_row(a: Any, b: Any) -> bool:
     """Whether two lines stand on one printed row: each over half the
     other's height."""
-    p, q = a.visual_layout.bounding_box, b.visual_layout.bounding_box
+    avl, bvl = getattr(a, "visual_layout", None), getattr(b, "visual_layout", None)
+    p = avl.bounding_box if avl is not None else None
+    q = bvl.bounding_box if bvl is not None else None
+    if p is None or q is None:
+        return False
     return min(p.y1, q.y1) - max(p.y0, q.y0) > 0.5 * min(p.y1 - p.y0, q.y1 - q.y0)
 
 
 def _formula(paragraph: ParagraphBlock, lines: List[Any], printed: List[Dict[str, Any]], where: str) -> FormulaBlock:
-    texts = [" ".join(getattr(s, "text", "") for s in il.spans).strip() for il in lines]
+    texts = [" ".join(getattr(s, "text", "") for s in getattr(il, "spans", []) or []).strip() for il in lines]
     boxes = [il.visual_layout.bounding_box for il in lines]
     formula = FormulaBlock(
         id=derive_composite_id("formula", paragraph.id, where),
@@ -174,7 +195,7 @@ def _formula(paragraph: ParagraphBlock, lines: List[Any], printed: List[Dict[str
         visual_layout=VisualLayout(
             bounding_box=NormalizedRect(min(b.x0 for b in boxes), min(b.y0 for b in boxes),
                                         max(b.x1 for b in boxes), max(b.y1 for b in boxes)),
-            page_or_screen_index=paragraph.visual_layout.page_or_screen_index,
+            page_or_screen_index=paragraph.visual_layout.page_or_screen_index if paragraph.visual_layout is not None else 0,
         ),
         extraction_confidence=paragraph.extraction_confidence,
         classification_confidence=0.6,

@@ -111,7 +111,15 @@ class RegisterAnalyzer(BaseAnalyzer):
             cell.size = _ink_size(np, dark, cell, ZOOM, (register.tick + 0.5) * ZOOM)
             cells.append(cell)
         table = _table_from_box_grid(BoxGrid(register.cuts, [register.y0, register.y1], cells), page_index, pw, ph)
-        table.id = derive_composite_id("register", *[b.id for _, b, _ in touched])
+        table.id = derive_composite_id(
+            "register",
+            str(page_index),
+            f"{register.x0:.1f}",
+            f"{register.y0:.1f}",
+            f"{register.x1:.1f}",
+            f"{register.y1:.1f}",
+            *[b.id for _, b, _ in touched],
+        )
         table.parent_container_id = container.id
         table.provenance_info = touched[0][1].provenance_info
         table.metadata["register"] = True

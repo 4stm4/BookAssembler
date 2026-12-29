@@ -78,6 +78,8 @@ class TocLinkAnalyzer(BaseAnalyzer):
 
         def walk(nodes: List[Any]) -> None:
             for n in nodes:
+                if getattr(n, "is_tombstoned", False):
+                    continue
                 if isinstance(n, ContainerUnit):
                     if n.semantic_type == "toc":
                         tocs.append(n)
@@ -90,7 +92,10 @@ class TocLinkAnalyzer(BaseAnalyzer):
             return
         folios = _page_map(doc.root_containers)
         for toc in tocs:
-            entries = [e for e in toc.children if isinstance(e, TocEntryBlock)]
+            entries = [
+                e for e in toc.children
+                if isinstance(e, TocEntryBlock) and not getattr(e, "is_tombstoned", False)
+            ]
             after = _page(toc)
             # A heading before the contents (the title page) is not what an
             # entry points to.

@@ -10,6 +10,7 @@ from src.analyzers.base import (
 )
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
+from src.krm.identity import derive_composite_id
 from src.krm.models import (
     ContainerUnit,
     ExampleSpec,
@@ -87,6 +88,7 @@ class TheoremDetectorAnalyzer(BaseAnalyzer):
                 kw = m.group("keyword").lower()
                 stype = _THEOREM_TYPES.get(kw, "theorem")
                 spec = TheoremSpec(
+                    id=derive_composite_id("theorem", child.id, stype),
                     target_block_id=child.id,
                     statement_type=stype,
                     name=m.group("name") or "",
@@ -108,6 +110,7 @@ class TheoremDetectorAnalyzer(BaseAnalyzer):
             m = _PROOF_RE.match(text)
             if m:
                 spec = ProofSpec(
+                    id=derive_composite_id("proof", child.id),
                     target_block_id=child.id,
                     proved_statement_id=last_theorem_id,
                 )
@@ -121,6 +124,7 @@ class TheoremDetectorAnalyzer(BaseAnalyzer):
             m = _EXAMPLE_RE.match(text)
             if m:
                 spec = ExampleSpec(
+                    id=derive_composite_id("example", child.id),
                     target_block_id=child.id,
                     name=m.group("name") or "",
                     number=m.group("number") or "",
@@ -135,6 +139,7 @@ class TheoremDetectorAnalyzer(BaseAnalyzer):
             m = _REMARK_RE.match(text)
             if m:
                 spec = RemarkSpec(
+                    id=derive_composite_id("remark", child.id),
                     target_block_id=child.id,
                     name=m.group("name") or "",
                     number=m.group("number") or "",

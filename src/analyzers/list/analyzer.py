@@ -75,10 +75,10 @@ class ListDetectorAnalyzer(BaseAnalyzer):
         def flush() -> None:
             if len(buffer) >= 2:
                 items: List[ListItemBlock] = []
-                styles = {s for _, _, s, _ in buffer}
-                # Mixed styles → pick the majority; keeps mixed lists as one block
-                style = buffer[0][2] if len(styles) == 1 else max(
-                    styles, key=lambda s: sum(1 for _, _, x, _ in buffer if x == s)
+                ordered_styles = list(dict.fromkeys(s for _, _, s, _ in buffer))
+                # Mixed styles → pick the majority; first-seen order breaks ties deterministically
+                style = ordered_styles[0] if len(ordered_styles) == 1 else max(
+                    ordered_styles, key=lambda s: sum(1 for _, _, x, _ in buffer if x == s)
                 )
                 for para, marker, _, remainder in buffer:
                     _strip_marker(para, remainder)

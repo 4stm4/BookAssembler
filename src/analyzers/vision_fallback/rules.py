@@ -4,6 +4,7 @@ from src.analyzers.vision_fallback.signals import _TYPE_MAP, log
 from src.analyzers.source_io import pixmap_to_jpeg, resolve_source_path
 import base64
 import logging
+import math
 import os
 from typing import Any, Dict, List, Optional, Tuple
 from src.krm.models import (
@@ -80,8 +81,9 @@ def _parse_classify_response(text: Optional[str]) -> Tuple[Optional[str], float]
     confidence = 0.7
     if len(lines) > 1:
         try:
-            confidence = float(lines[1].strip())
-            confidence = max(0.3, min(0.95, confidence))
+            parsed = float(lines[1].strip())
+            if math.isfinite(parsed):
+                confidence = max(0.3, min(0.95, parsed))
         except ValueError:
             pass
     return mapped, confidence

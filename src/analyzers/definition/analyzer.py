@@ -10,6 +10,7 @@ from src.analyzers.base import (
 )
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
+from src.krm.identity import derive_composite_id
 from src.krm.models import (
     ContainerUnit,
     DefinitionSpec,
@@ -71,6 +72,7 @@ class DefinitionDetectorAnalyzer(BaseAnalyzer):
                 rest = m.group("rest") or ""
                 term, defn = self._split_term_def(rest)
                 spec = DefinitionSpec(
+                    id=derive_composite_id("definition", child.id),
                     target_block_id=child.id,
                     term=term,
                     definition_text=defn,
@@ -83,6 +85,7 @@ class DefinitionDetectorAnalyzer(BaseAnalyzer):
             m = _DEFINITION_PATTERN_RE.match(text)
             if m:
                 spec = DefinitionSpec(
+                    id=derive_composite_id("definition", child.id),
                     target_block_id=child.id,
                     term=m.group("term").strip(),
                     definition_text=m.group("def").strip(),

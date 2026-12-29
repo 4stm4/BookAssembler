@@ -11,6 +11,7 @@ Guarantees:
 
 from dataclasses import dataclass, field
 from enum import Enum
+import math
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
@@ -158,46 +159,67 @@ class HITLManager:
         # Validate scalar field updates up front so a bad type never leaves the
         # node partially mutated. Reject dangerous metadata keys that bypass
         # extraction/sanitization pipelines.
+        is_rejected = bool(correction_payload.get("rejected", False))
         _FORBIDDEN_METADATA_KEYS = frozenset({"latex", "tikz", "translations", "printed_ink"})
+        _CONFIDENCE_FIELDS = frozenset({"confidence_score", "extraction_confidence", "classification_confidence"})
         prepared_attrs: Dict[str, Any] = {}
         prepared_meta: Dict[str, Any] = {}
-        for key, value in correction_payload.items():
-            if key == "rejected":
-                continue
-            if key == "metadata" and isinstance(value, dict):
-                bad_keys = sorted(k for k in value if str(k) in _FORBIDDEN_METADATA_KEYS)
-                if bad_keys:
-                    raise ValueError(f"HITL correction cannot overwrite protected metadata keys: {bad_keys}")
-                prepared_meta.update(value)
-                continue
-            if key in _CORRECTABLE_FIELDS and hasattr(node, key):
-                current = getattr(node, key)
-                if isinstance(current, bool):
-                    value = bool(value)
-                elif isinstance(current, (int, float)) and isinstance(value, (int, float)):
-                    value = type(current)(value)
-                elif current is not None and not isinstance(value, type(current)):
-                    raise ValueError(
-                        f"HITL correction for '{key}' expects "
-                        f"{type(current).__name__}, got {type(value).__name__}"
-                    )
-                prepared_attrs[key] = value
-            else:
-                if str(key) in _FORBIDDEN_METADATA_KEYS:
-                    raise ValueError(f"HITL correction cannot overwrite protected metadata key: {key!r}")
-                prepared_meta[str(key)] = value
+        if not is_rejected:
+            for key, value in correction_payload.items():
+                if key == "rejected":
+                    continue
+                if key == "metadata" and isinstance(value, dict):
+                    bad_keys = sorted((k for k in value if str(k) in _FORBIDDEN_METADATA_KEYS), key=str)
+                    if bad_keys:
+                        raise ValueError(f"HITL correction cannot overwrite protected metadata keys: {bad_keys}")
+                    prepared_meta.update(value)
+                    continue
+                if key in _CORRECTABLE_FIELDS and hasattr(node, key):
+                    current = getattr(node, key)
+                    if isinstance(current, bool):
+                        if not isinstance(value, bool):
+                            raise ValueError(
+                                f"HITL correction for '{key}' expects bool, got {type(value).__name__}"
+                            )
+                    elif isinstance(current, (int, float)):
+                        if isinstance(value, bool) or not isinstance(value, (int, float)):
+                            raise ValueError(
+                                f"HITL correction for '{key}' expects "
+                                f"{type(current).__name__}, got {type(value).__name__}"
+                            )
+                        fval = float(value)
+                        if not math.isfinite(fval):
+                            raise ValueError(f"HITL correction for '{key}' must be finite")
+                        if key in _CONFIDENCE_FIELDS and not (0.0 <= fval <= 1.0):
+                            raise ValueError(f"HITL correction for '{key}' must be in [0.0, 1.0]")
+                        value = type(current)(value)
+                    elif current is not None and not isinstance(value, type(current)):
+                        raise ValueError(
+                            f"HITL correction for '{key}' expects "
+                            f"{type(current).__name__}, got {type(value).__name__}"
+                        )
+                    prepared_attrs[key] = value
+                else:
+                    if str(key) in _FORBIDDEN_METADATA_KEYS:
+                        raise ValueError(f"HITL correction cannot overwrite protected metadata key: {key!r}")
+                    prepared_meta[str(key)] = value
 
-        for key, value in prepared_attrs.items():
-            setattr(node, key, value)
-        if prepared_meta:
-            node.metadata.update(prepared_meta)
+            for key, value in prepared_attrs.items():
+                setattr(node, key, value)
+            if prepared_meta:
+                if node.metadata is None:
+                    node.metadata = {}
+                node.metadata.update(prepared_meta)
 
         # Update task status; only approved human corrections boost confidence.
-        is_rejected = bool(correction_payload.get("rejected", False))
         if is_rejected:
             task.status = CorrectionStatus.REJECTED_BY_HUMAN
         else:
             node.confidence_score = 1.0
+            if "extraction_confidence" not in prepared_attrs and hasattr(node, "extraction_confidence"):
+                node.extraction_confidence = 1.0
+            if "classification_confidence" not in prepared_attrs and hasattr(node, "classification_confidence"):
+                node.classification_confidence = 1.0
             task.status = CorrectionStatus.APPROVED_BY_HUMAN
         task.reviewer_id = reviewer_id
 

@@ -85,14 +85,17 @@ class TitlePageAnalyzer(BaseAnalyzer):
                 # page number "2" or a footnote marker at the foot of a page of
                 # text was relabelled BlankPageBlock and its text discarded —
                 # MetaPost lost the folio of nearly every page that way.
-                if len(text) <= 2 and page_of(child) not in self._text_pages:
-                    page = page_of(child)
+                page = page_of(child)
+                if len(text) <= 2 and page is not None and page not in self._text_pages:
                     if page == 0:
                         # First page with no extractable text = scanned cover image.
                         cover = TitlePageBlock()
                         cover.id = child.id
                         cover.visual_layout = child.visual_layout
                         cover.inlines = child.inlines
+                        cover.parent_container_id = child.parent_container_id
+                        cover.provenance_info = child.provenance_info
+                        cover.metadata = dict(child.metadata) if child.metadata else {}
                         cover.page_role = "cover"
                         cover.extraction_confidence = 1.0
                         cover.classification_confidence = 1.0
@@ -101,6 +104,9 @@ class TitlePageAnalyzer(BaseAnalyzer):
                         bp = BlankPageBlock()
                         bp.id = child.id
                         bp.visual_layout = child.visual_layout
+                        bp.parent_container_id = child.parent_container_id
+                        bp.provenance_info = child.provenance_info
+                        bp.metadata = dict(child.metadata) if child.metadata else {}
                         bp.extraction_confidence = 1.0
                         bp.classification_confidence = 1.0
                         container.children[i] = bp

@@ -63,7 +63,7 @@ class KAEGenericExecutor(Executor):
     async def run(self, *, job_id: UUID, payload: dict[str, Any], ctx: ExecContext) -> dict[str, Any]:
         str_id = str(job_id)
         doc_job_id = str(payload.get("job_id") or str_id)
-        self.bridge._mark_active(str_id, self.kind, doc_job_id)
+        token = self.bridge._mark_active(str_id, self.kind, doc_job_id)
         self.bridge._subscribe_progress(str_id, self.kind, doc_job_id, payload)
 
         try:
@@ -117,8 +117,8 @@ class KAEGenericExecutor(Executor):
             })
             raise
         finally:
-            self.bridge._clear_active(str_id)
-            self.bridge._drop_job_subscription(str_id)
+            if self.bridge._clear_active(str_id, token):
+                self.bridge._drop_job_subscription(str_id)
 
 
 class PyJobKitBridge:
@@ -207,8 +207,10 @@ class PyJobKitBridge:
                 worker_kwargs[key] = val
         self.worker = Worker(self.engine, **worker_kwargs)
         self._worker_task: Optional[asyncio.Task[None]] = None
+        self._init_lock = asyncio.Lock()
         self._handlers: Dict[str, JobHandlerCallable] = {}
         self._active_tasks: Dict[str, Dict[str, Any]] = {}
+        self._active_tokens: Dict[str, object] = {}
 
         # Event queues for global stream (SSE) and specific job streams (WS)
         self._global_listeners: Set[asyncio.Queue[Dict[str, Any]]] = set()
@@ -216,20 +218,25 @@ class PyJobKitBridge:
 
     async def init(self) -> None:
         """Initialize persistent SQLite schema and reap expired leases on startup."""
-        if self._sql_engine is not None and not self._schema_ready:
-            from pyjobkit.backends.sql import metadata as sql_metadata
+        if self._schema_ready:
+            return
+        async with self._init_lock:
+            if self._schema_ready:
+                return
+            if self._sql_engine is not None:
+                from pyjobkit.backends.sql import metadata as sql_metadata
 
-            async with self._sql_engine.begin() as conn:
-                await conn.run_sync(sql_metadata.create_all)
-            self._schema_ready = True
-            try:
-                reaped = await self.engine.reap_expired()
-                if reaped:
-                    log.info("PyJobKit reaped %s expired lease(s) on startup", reaped)
-            except Exception:
-                log.debug("PyJobKit startup reap_expired skipped", exc_info=True)
-        else:
-            self._schema_ready = True
+                async with self._sql_engine.begin() as conn:
+                    await conn.run_sync(sql_metadata.create_all)
+                self._schema_ready = True
+                try:
+                    reaped = await self.engine.reap_expired()
+                    if reaped:
+                        log.info("PyJobKit reaped %s expired lease(s) on startup", reaped)
+                except Exception:
+                    log.debug("PyJobKit startup reap_expired skipped", exc_info=True)
+            else:
+                self._schema_ready = True
 
     def start_worker(self) -> None:
         """Start background PyJobKit worker if not already running."""
@@ -269,16 +276,23 @@ class PyJobKitBridge:
     def get_handler(self, job_type: str) -> Optional[JobHandlerCallable]:
         return self._handlers.get(job_type)
 
-    def _mark_active(self, task_id: str, kind: str, doc_job_id: str) -> None:
+    def _mark_active(self, task_id: str, kind: str, doc_job_id: str) -> object:
+        token = object()
+        self._active_tokens[task_id] = token
         self._active_tasks[task_id] = {
             "task_id": task_id,
             "kind": kind,
             "doc_job_id": doc_job_id,
             "started_at": datetime.now(timezone.utc).isoformat(),
         }
+        return token
 
-    def _clear_active(self, task_id: str) -> None:
+    def _clear_active(self, task_id: str, token: Optional[object] = None) -> bool:
+        if token is not None and self._active_tokens.get(task_id) is not token:
+            return False
+        self._active_tokens.pop(task_id, None)
         self._active_tasks.pop(task_id, None)
+        return True
 
     async def submit_kae_job(
         self,
@@ -294,10 +308,11 @@ class PyJobKitBridge:
     ) -> str:
         """Enqueue a job into PyJobKit engine and return its assigned task UUID."""
         await self.init()
-        self.start_worker()
 
         if self.engine.executor_for(job_type) is None:
             self.engine.register_executor(KAEGenericExecutor(kind_name=job_type, bridge=self))
+
+        self.start_worker()
 
         job_uuid = await self.engine.enqueue(
             kind=job_type,
