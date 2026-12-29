@@ -282,16 +282,24 @@ def display_equal_sign(gray):
     return pairs[0] if len(pairs) == 1 else None
 
 
-def bevelled_fraction_crops(gray):
+@dataclass(frozen=True)
+class BevelledFraction:
+    numerator: np.ndarray
+    denominator: np.ndarray
+    left: int
+    right: int
+
+
+def bevelled_fraction_crops(gray, contrast=9):
     """Use the printed diagonal slash to separate the tiny numerator and denominator."""
     height, width = gray.shape
     if min(height, width) < 12:
         return None
-    ink = cv2.adaptiveThreshold(gray, 1, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 9)
+    ink = cv2.adaptiveThreshold(gray, 1, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, contrast)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
     candidates = []
     for label, (x, y, w, h, area) in enumerate(stats[1:], 1):
-        if (not .25 * height <= h <= .85 * height or not .28 <= w / h <= 1.20
+        if (not .25 * height <= h <= height or not .23 <= w / h <= 1.20
                 or not .21 * width <= x + w / 2 <= .79 * width or not .11 <= area / (w * h) <= .65):
             continue
         iy, ix = np.nonzero(labels[y:y + h, x:x + w] == label)
@@ -304,7 +312,7 @@ def bevelled_fraction_crops(gray):
     left, right = [], []
     for k, (a, b, aw, bh, area) in enumerate(stats[1:], 1):
         if (k == label or not .14 * height <= bh <= .67 * height or
-                not .16 <= aw / bh <= 1.1 or area < 4):
+                not .16 <= aw / bh <= 1.65 or area < 4):
             continue
         if a + aw / 2 < x + .5 * w and b + bh <= y + .68 * h:
             left.append(k)
@@ -312,12 +320,82 @@ def bevelled_fraction_crops(gray):
             right.append(k)
     if not (1 <= len(left) <= 3 and 1 <= len(right) <= 3):
         return None
-    images = []
+    images, crop_boxes = [], []
     for indices in (left, right):
         keep = np.isin(labels, indices)
         ys, xs = np.nonzero(keep)
-        images.append(255 - 255 * keep[ys.min():ys.max() + 1, xs.min():xs.max() + 1].astype(np.uint8))
-    return images
+        # Keep the grey levels inside the glyphs. Rendering the threshold
+        # mask as text can close the open curl of a small serif digit.
+        padding = max(1, round(.10 * (ys.max() - ys.min() + 1)))
+        allowed = cv2.dilate(keep.astype(np.uint8), np.ones((2 * padding + 1, 2 * padding + 1), np.uint8)) > 0
+        x0, y0 = max(0, xs.min() - padding), max(0, ys.min() - padding)
+        x1, y1 = xs.max() + padding + 1, ys.max() + padding + 1
+        images.append(np.where(allowed[y0:y1, x0:x1], gray[y0:y1, x0:x1], 255).astype(np.uint8))
+        crop_boxes.append((int(xs.min()), int(xs.max()) + 1))
+    return BevelledFraction(*images, min(x[0] for x in crop_boxes), max(x[1] for x in crop_boxes))
+
+
+_LETTER_INDEX = re.compile(r"[A-ZАВСЕНКМОРТХУ]")
+_SUBSCRIPT = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
+_POINT_LETTERS = str.maketrans("АВСЕНКМОРТХУ", "ABCEHKMOPTXY")
+
+
+def _triangle_shape(gray):
+    if min(gray.shape) < 7:
+        return False
+    _, ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    y, x = np.nonzero(ink)
+    if x.size == 0:
+        return False
+    glyph = ink[y.min():y.max() + 1, x.min():x.max() + 1]
+    height, width = glyph.shape
+    if height < 8 or not .70 <= width / height <= 1.5:
+        return False
+    # Unlike the letter A, the outlined triangle has a stroke along the
+    # foot and an empty interior all the way down to that stroke.
+    run = max(1, round(.20 * height))
+    base = glyph[-run:].mean(axis=1).max()
+    inside = glyph[round(.34 * height):round(.77 * height), round(.37 * width):round(.63 * width)]
+    tip = glyph[:run, :].any(axis=0).mean()
+    return base >= .79 and inside.size and inside.mean() <= .18 and tip <= .48
+
+
+def reread_display_symbols(gray, line, read):
+    """Recover printed triangle symbols and visibly lowered digits in display equations."""
+    changes = {}
+    for glyph in line.glyphs:
+        x, y, right, bottom = glyph.box
+        if glyph.text in {"A", "А", "Д", "Δ", "∆"} and _triangle_shape(gray[max(0, y):bottom, max(0, x):right]):
+            changes[glyph.at] = "△"
+    for letter, mark in zip(line.glyphs, line.glyphs[1:]):
+        if (not _LETTER_INDEX.fullmatch(letter.text) or mark.at != letter.at + 1
+                or mark.text not in "0123456789,.'’l"):
+            continue
+        a, b, c, d = letter.box
+        x, y, right, bottom = mark.box
+        height = d - b
+        if (height < 9 or not -.20 * height <= x - c <= .33 * height
+                or not .37 * height <= bottom - y <= .86 * height
+                or y < b + .38 * height or bottom < d + .10 * height):
+            continue
+        pad = max(1, round(.06 * height))
+        tile = gray[max(0, y - pad):bottom + pad, max(0, x - pad):right + pad]
+        digit = read(tile)
+        if len(digit) == 1 and digit.isdecimal():
+            changes[mark.at] = digit.translate(_SUBSCRIPT)
+    if not changes:
+        return line
+    words = []
+    at = 0
+    for word, box in line.words:
+        words.append(("".join(changes.get(at + i, char) for i, char in enumerate(word)), box))
+        at += len(word) + 1
+    for i, (word, box) in enumerate(words):
+        if word == "△" and i + 1 < len(words):
+            label, label_box = words[i + 1]
+            if re.fullmatch(r"[A-ZАВСЕНКМОРТХУ₀-₉]{2,9}[.,;]?", label):
+                words[i + 1] = label.translate(_POINT_LETTERS), label_box
+    return replace(line, text=" ".join(value for value, _ in words), words=words)
 
 
 def _usable_display(text):

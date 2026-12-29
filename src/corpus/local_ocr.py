@@ -13,6 +13,7 @@ from statistics import median
 import subprocess
 
 import cv2
+import numpy as np
 
 _DATAPATH_CACHE: dict[tuple[str | None, str | None], tuple[str | None, str | None]] = {}
 _FILE_HASH_CACHE: dict[tuple[str, int, int], str] = {}
@@ -142,3 +143,45 @@ def read_crop(gray, *, mode, language, whitelist=None):
     if not rows:
         return "", 0
     return " ".join(rows), median(scores)
+
+
+def read_digit_group(gray):
+    """Cross-check a tiny run of digits with independently segmented characters."""
+    if min(gray.shape) < 5:
+        return ""
+    _, ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    ys, xs = np.nonzero(ink)
+    if xs.size == 0:
+        return ""
+    region = np.s_[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    gray, ink = gray[region], ink[region]
+    projection = ink.sum(axis=0)
+    breaks = np.flatnonzero(np.diff(np.r_[False, projection > 0, False]))
+    spans = list(zip(breaks[::2], breaks[1::2], strict=True))
+    height = gray.shape[0]
+    if len(spans) == 1 and spans[0][1] - spans[0][0] >= 1.09 * height:
+        left, right = spans[0]
+        minimum = max(2, round(.33 * height))
+        candidates = range(left + minimum, right - minimum + 1)
+        cut = min(candidates, key=lambda x: (projection[x], abs((left + right) / 2 - x)))
+        if projection[cut] <= max(2, .64 * min(projection[left:cut].max(), projection[cut:right].max())):
+            spans = [(left, cut), (cut, right)]
+    if not 1 <= len(spans) <= 3:
+        return ""
+    if any(np.count_nonzero(ink[:, a:b].any(axis=1)) < .56 * gray.shape[0] for a, b in spans):
+        return ""
+    whitelist = "0123456789"
+    whole, confidence = read_crop(gray, mode=8, language="eng", whitelist=whitelist)
+    if len(spans) == 1:
+        if (len(whole) == 2 and whole.isdecimal() and gray.shape[1] >= 1.09 * height and confidence >= 75):
+            return whole
+        if len(whole) == 1 and whole.isdecimal() and confidence >= 65:
+            return whole
+        isolated, score = read_crop(gray, mode=10, language="eng", whitelist=whitelist)
+        return isolated if len(isolated) == 1 and isolated.isdecimal() and score >= 68 else ""
+    digits = [read_crop(gray[:, a:b], mode=10, language="eng", whitelist=whitelist) for a, b in spans]
+    if all(len(digit) == 1 and digit.isdecimal() and score >= 51 for digit, score in digits):
+        exact = "".join(digit for digit, _ in digits)
+        if exact == whole or len(whole) != len(exact) or min(score for _, score in digits) >= 78:
+            return exact
+    return whole if len(whole) == len(spans) and whole.isdecimal() and confidence >= 75 else ""

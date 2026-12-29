@@ -1,10 +1,10 @@
 import cv2
 import numpy as np
 
+from src.corpus import local_ocr
 from src.corpus.math_ocr import (Glyph, Line, _centered_stack, _numeric_marks, _printed_wrap, display_equal_sign,
-                                 has_math_layout, hocr_lines,
-                                 math_repairs, merge_math_lines, positioned_math_words, reread_display_groups,
-                                 reread_equations)
+                                 has_math_layout, hocr_lines, math_repairs, merge_math_lines, positioned_math_words,
+                                 reread_display_groups, reread_display_symbols, reread_equations)
 
 
 def test_display_group_retries_local_rows_with_source_geometry():
@@ -32,6 +32,41 @@ def test_local_equals_requires_two_isolated_overlapping_bars():
     cv2.line(gray, (124, 31), (140, 31), 0, 2)
     box = display_equal_sign(gray)
     assert box is not None and box[0] <= 124 and box[1] <= 23 and box[2] > 140 and box[3] > 31
+
+
+def test_tiny_digit_group_recognizes_each_physically_separated_digit(monkeypatch):
+    gray = np.full((23, 36), 255, np.uint8)
+    gray[4:21, 3:10] = 0
+    gray[3:20, 20:30] = 0
+    replies = iter([("95", 72), ("2", 87), ("5", 89)])
+    monkeypatch.setattr(local_ocr, "read_crop", lambda *args, **kwargs: next(replies))
+    assert local_ocr.read_digit_group(gray) == "25"
+    gray[13, 9:21] = 0
+    replies = iter([("95", 72), ("2", 87), ("5", 89)])
+    assert local_ocr.read_digit_group(gray) == "25"
+
+
+def test_display_indices_require_a_lowered_glyph_after_a_point_name():
+    gray = np.full((70, 100), 240, np.uint8)
+    box = (9, 11, 44, 39)
+    chars = [Glyph("A", (9, 11, 22, 33), 0, 91), Glyph(",", (22, 26, 27, 38), 1, 65),
+             Glyph("C", (29, 11, 41, 32), 2, 89), Glyph(",", (42, 29, 44, 34), 3, 78)]
+    line = Line("A,C,", box, chars, [("A,C,", box)])
+    corrected = reread_display_symbols(gray, line, lambda tile: "1")
+    assert corrected.text == "A₁C,"
+    assert corrected.words == [("A₁C,", box)]
+
+
+def test_display_distinguishes_an_outline_triangle_from_the_letter_a():
+    gray = np.full((45, 80), 255, np.uint8)
+    points = np.array([[14, 9], [4, 30], [24, 30]])
+    cv2.polylines(gray, [points], True, 0, 2)
+    cv2.polylines(gray, [points + [37, 0]], False, 0, 2)
+    cv2.line(gray, (46, 21), (57, 21), 0, 2)
+    triangle, letter = (3, 8, 26, 33), (40, 8, 63, 33)
+    glyphs = [Glyph("A", triangle, 0, 75), Glyph("A", letter, 2, 90)]
+    line = Line("A A", (3, 8, 63, 33), glyphs, [("A", triangle), ("A", letter)])
+    assert reread_display_symbols(gray, line, lambda tile: "").text == "△ A"
 
 
 def test_hocr_keeps_word_spacing_and_symbol_offsets():

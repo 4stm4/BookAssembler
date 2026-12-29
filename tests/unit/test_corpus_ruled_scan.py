@@ -196,3 +196,15 @@ def test_uncaptioned_numeric_grid_keeps_rows_and_isolated_cell_boxes(monkeypatch
     assert [block_text(cell.content[0]) for cell in table.grid[1]][1:4] == ["−2°", "3°", "−½°"]
     assert table.grid[0][1].visual_layout.bounding_box.y1 <= table.grid[1][1].visual_layout.bounding_box.y0
     assert label.is_tombstoned and not after.is_tombstoned
+
+
+def test_temperature_sign_is_recognized_from_the_ink_before_the_digit():
+    ink = np.zeros((44, 70), np.uint8)
+    ink[24:27, 12:31] = 1
+    ink[13:37, 38:45] = 1
+    assert numeric_grid._printed_sign(ink, 24) == ("−", 31)
+    ink[17:33, 20:23] = 1
+    assert numeric_grid._printed_sign(ink, 24) == ("+", 31)
+    assert numeric_grid._select_cell_number("42°", "+2°", True) == "+2°"
+    assert numeric_grid._select_cell_number("42°", "+2°", False) == "42°"
+    assert numeric_grid._select_cell_number("−8°", "8", False) == "−8°"

@@ -32,11 +32,11 @@ from src.analyzers.pipeline import PipelineRunner
 from src.analyzers.source_io import bound_page_source, resolve_source_path
 from src.corpus.inventory import digest
 from src.corpus.line_wrap import join_scan_wraps
-from src.corpus.local_ocr import read_crop
+from src.corpus.local_ocr import read_crop, read_digit_group
 from src.corpus.math_layout import exercise_text, mark_exercise_lines, remove_edge_strokes
 from src.corpus.math_ocr import (bevelled_fraction_crops, display_equal_sign, display_row_bands, has_math_layout,
                                 hocr_lines, math_repairs, merge_math_lines, positioned_math_words,
-                                reread_display_groups, reread_equations)
+                                reread_display_groups, reread_display_symbols, reread_equations)
 from src.corpus.numeric_grid import recover_numeric_grids
 from src.corpus.ocr_layout import shadowed_binding, spread_gutter, spread_regions
 from src.corpus.printed_math import (locate_unread_indices, restore_printed_math, restore_scan_indices,
@@ -178,22 +178,41 @@ def _read_display(gray):
         equals_glyph = next((glyph.box for glyph in line.glyphs
                              if glyph.text == "=" and eq_box[0] <= glyph.box[0] < eq_box[2]), None)
         if equals_glyph is None and marker.strip("="):
+            measured = display_equal_sign(gray[top:bottom])
+            if measured is None:
+                return line
+            x0, y0, x1, y1 = measured
+            if not eq_box[0] - .15 * (bottom - top) <= x0 <= eq_box[2]:
+                return line
+            equals_glyph = x0, y0 + top, x1, y1 + top
+        mark_box = equals_glyph or eq_box
+        spacing = max(2, round(.10 * (bottom - top)))
+        left, right = mark_box[2], line.words[after][1][0]
+        readings = defaultdict(list)
+        for margin, contrast in ((spacing, 9), (0, 14), (2 * spacing, 6)):
+            origin = max(0, left - margin)
+            crop = gray[top:bottom, origin:right + margin]
+            operand = bevelled_fraction_crops(crop, contrast)
+            if operand:
+                if operand.left == 0 or operand.right >= crop.shape[1]:
+                    continue
+                numerator = read_digit_group(operand.numerator)
+                denominator = read_digit_group(operand.denominator)
+                if numerator and denominator:
+                    readings[f"{numerator}/{denominator}"].append((origin + operand.left, origin + operand.right))
+        if not readings:
             return line
-        left = (equals_glyph or eq_box)[2]
-        right = line.words[after][1][0]
-        operand = bevelled_fraction_crops(gray[top:bottom, max(0, left):right])
-        if not operand:
+        fraction, positions = max(readings.items(), key=lambda reading: len(reading[1]))
+        if len(readings) > 1 and len(positions) < 2:
             return line
-        values = [read_crop(image, mode=8, language="eng", whitelist="0123456789") for image in operand]
-        if not all(value.isdecimal() and 1 <= len(value) <= 3 and confidence >= 65 for value, confidence in values):
-            return line
-        fraction = "/".join(value for value, _ in values)
-        words = [*line.words[:equals], ("=", (eq_box[0], eq_box[1], left, eq_box[3])),
-                 (fraction, (left, top, right, bottom)), *line.words[after:]]
+        start, end = positions[0]
+        words = [*line.words[:equals], ("=", mark_box),
+                 (fraction, (start, top, end, bottom)), *line.words[after:]]
         return replace(line, text=" ".join(value for value, _ in words), words=words)
 
     def read_row(top, bottom):
-        baseline = [reread_fraction(line, top, bottom) for line in read(top, bottom, "7")]
+        baseline = [reread_fraction(reread_display_symbols(gray, line, read_digit_group), top, bottom)
+                    for line in read(top, bottom, "7")]
         if any(line.text.count("=") == 1 for line in baseline):
             return baseline
         sign = display_equal_sign(gray[top:bottom])
@@ -204,7 +223,7 @@ def _read_display(gray):
         after = read(top, bottom, "7", left=x1)
         if len(before) != 1 or len(after) != 1:
             return baseline
-        left, right = before[0], after[0]
+        left, right = [reread_display_symbols(gray, line, read_digit_group) for line in (before[0], after[0])]
         joined = replace(left, text=f"{left.text} = {right.text}", glyphs=[],
                          box=(left.box[0], min(left.box[1], top + y0, right.box[1]),
                               right.box[2], max(left.box[3], top + y1, right.box[3])),

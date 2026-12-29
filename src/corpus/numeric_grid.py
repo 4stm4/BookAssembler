@@ -129,7 +129,8 @@ def _cell_crops(grid, shape):
         yield row
 
 
-_NUMBER = re.compile(r"[+−-]?(?:\d{1,4}(?:[.,/]\d+)?|\d{0,4}½)°?")
+_NUMBER = re.compile(r"[+−]?(?:[0-9]{1,4}(?:[.,/][0-9]+)?|[0-9]{0,4}½)°?")
+_NUMERIC_GLYPHS = str.maketrans("–—-º⁄₀₁₂₃₄₅₆₇₈₉", "−−−°/0123456789")
 
 
 def _isolate_ink(tile, *, darker=False):
@@ -153,8 +154,142 @@ def _isolate_ink(tile, *, darker=False):
 
 
 def _numeric_value(text):
-    value = re.sub(r"\s+", "", text).translate(str.maketrans({"-": "−", "–": "−", "—": "−", "º": "°"}))
+    value = re.sub(r"\s+", "", text).translate(_NUMERIC_GLYPHS)
+    value = re.sub(r"¹/2(?=°?$)", "½", value)
+    value = re.sub(r"^([+−]?)1/2(°?)$", r"\1½\2", value)
     return value if _NUMBER.fullmatch(value) else ""
+
+
+def _numeric_ink(tile, *, dark=False):
+    """Find the row of ink within a cell, filtering residual printed rules."""
+    if min(tile.shape) < 8:
+        return None
+    threshold, _ = cv2.threshold(tile, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    ink = (tile < threshold * (.89 if dark else .97)).astype(np.uint8)
+    height, width = ink.shape
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
+    usable = [(i, a, b, w, h, area) for i, (a, b, w, h, area) in enumerate(stats[1:], 1)
+              if area >= 4 and not (w >= .60 * width and h < .12 * height)
+              and not (h >= .63 * height and w <= .14 * width)
+              and not (h <= .09 * height and (b <= 1 or b + h >= height - 1))]
+    main = [item for item in usable if .10 * height <= item[4] <= .67 * height]
+    if not main:
+        return None
+    # A table-rule fragment may extend through the crop. Require a compact
+    # band of glyphs and leave marks immediately above and below the digit.
+    core = max(main, key=lambda item: (
+        sum(other[5] for other in main if abs(other[2] + other[4] / 2 - item[2] - item[4] / 2)
+            <= .38 * max(other[4], item[4])),
+        item[5],
+    ))
+    _, _, y, _, h, _ = core
+    keep = [i for i, _, b, _, bh, _ in usable if b + bh >= y - .28 * h and b <= y + 1.24 * h]
+    return np.isin(labels, keep).astype(np.uint8)
+
+
+def _ink_image(ink):
+    y, x = np.nonzero(ink)
+    if not len(x):
+        return None
+    return 255 - 255 * ink[y.min():y.max() + 1, x.min():x.max() + 1]
+
+
+def _printed_sign(ink, height):
+    bars = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(5, round(.66 * height) | 1)), np.uint8))
+    glyphs = _glyph_boxes(ink)
+    if not glyphs:
+        return "", 0
+    left, top = min(box[0] for box in glyphs), min(box[1] for box in glyphs)
+    right = max(box[2] for box in glyphs)
+    candidates = [(a, b, c, d) for a, b, c, d in _glyph_boxes(bars)
+                  if a <= left + .21 * height and c <= right - .20 * height
+                  and top + .27 * height <= (b + d) / 2 <= top + .85 * height
+                  and d - b <= .30 * height and c - a >= 2.2 * (d - b)]
+    if len(candidates) != 1:
+        return "", 0
+    a, b, c, d = candidates[0]
+    middle = ink[:, a + (c - a) // 3:a + 2 * (c - a) // 3 + 1]
+    above = middle[max(0, b - round(.48 * height)):b].sum(axis=0)
+    below = middle[d:d + round(.48 * height)].sum(axis=0)
+    return ("+" if np.max(np.minimum(above, below), initial=0) >= .21 * height else "−"), c
+
+
+def _printed_degree(ink, height):
+    """Find a small raised ring, including one touching the preceding digit."""
+    boxes = _glyph_boxes(ink)
+    if not boxes:
+        return 0
+    a, b, c, d = boxes[-1]
+    top = min(box[1] for box in boxes)
+    left = min(box[0] for box in boxes)
+    if b <= top + .24 * height and _degree_ring(ink, boxes[-1], height):
+        return a
+    # The loop of a normal digit has ink under it. A degree mark sits
+    # to its right, without any descender in the same columns.
+    contours, tree = cv2.findContours(ink, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if tree is None:
+        return 0
+    for contour, (_, _, _, parent) in reversed(list(zip(contours, tree[0], strict=True))):
+        x, y, w, h = cv2.boundingRect(contour)
+        if (parent < 0 or not .12 * height <= h <= .53 * height or not .52 <= w / h <= 1.6
+                or y > top + .26 * height or c - (x + w) > .26 * height or x < left + .53 * height
+                or np.count_nonzero(ink[y + h + round(.17 * height):, x:x + w]) > .13 * height * w):
+            continue
+        return x
+    return 0
+
+
+def _read_cell_parts(tile, digits):
+    """Read the baseline digits separately from an independently measured sign or degree."""
+    for dark in (True, False):
+        ink = _numeric_ink(tile, dark=dark)
+        if ink is None:
+            continue
+        boxes = _glyph_boxes(ink)
+        height = max((d - b for _, b, _, d in boxes), default=0)
+        if height < 8:
+            continue
+        sign, start = _printed_sign(ink, height)
+        end = _printed_degree(ink, height)
+        text = _ink_image(ink[:, start:end or None])
+        if text is None:
+            continue
+        raw, confidence = read_crop(text, mode=8, language="eng")
+        value = _numeric_value(raw)
+        if value and confidence >= 40 and (sign or end):
+            normalized = value if not sign else sign + value.lstrip("+−")
+            return normalized.rstrip("°") + ("°" if end or value.endswith("°") else ""), bool(sign)
+        # A digit touching a degree or sign can leave a little projecting
+        # stroke. The roomier unsegmented pass below still sees that ink.
+        full = _ink_image(ink)
+        raw, confidence = read_crop(full, mode=7, language="eng")
+        value = _numeric_value(raw)
+        if value and confidence >= 50:
+            normalized = value if not sign else sign + value.lstrip("+−")
+            return normalized.rstrip("°") + ("°" if end or value.endswith("°") else ""), bool(sign)
+        if digits:
+            measured = _read_printed_number(tile, digits, darker=dark)
+            if measured:
+                return (measured if not sign else sign + measured.lstrip("+−")), bool(sign)
+    return "", False
+
+
+def _select_cell_number(value, detailed, measured_sign):
+    if not detailed:
+        return value
+    if not value:
+        return detailed
+    before = re.sub(r"[^0-9½]", "", value)
+    after = re.sub(r"[^0-9½]", "", detailed)
+    if before == after:
+        sign = detailed[:1] if measured_sign else value[:1] if value[:1] in "+−" else detailed[:1]
+        unit = "°" if value.endswith("°") or detailed.endswith("°") else ""
+        return (sign if sign in "+−" else "") + detailed.lstrip("+−").rstrip("°") + unit
+    if detailed.endswith("°") and not value.endswith("°"):
+        return detailed
+    if measured_sign and value[0] not in "+−" and before[1:] == after:
+        return detailed
+    return value
 
 
 def _read_number(tile, header):
@@ -178,6 +313,8 @@ def _read_number(tile, header):
 
 
 def _glyph_boxes(ink):
+    if not ink.size:
+        return []
     _, _, stats, _ = cv2.connectedComponentsWithStats(ink)
     return sorted((int(x), int(y), int(x + w), int(y + h)) for x, y, w, h, area in stats[1:] if area >= 4)
 
@@ -280,11 +417,8 @@ def _read_grid(gray, grid, audit):
                 value = _read_number(tile, index == 0)
                 if index == 0 and value:
                     _numeric_examples(tile, value, digits)
-                elif index == 1 and len(digits) >= 5:
-                    measured = _read_printed_number(tile, digits) or _read_printed_number(tile, digits, darker=True)
-                    if measured and (not value or abs(len(value) - len(measured)) <= 2):
-                        if not value or re.sub(r"[^0-9]", "", value) == re.sub(r"[^0-9]", "", measured):
-                            value = measured if len(measured) >= len(value) else value
+                elif index == 1:
+                    value = _select_cell_number(value, *_read_cell_parts(tile, digits))
                 values.append(value)
         result.append(values)
         audit.append({"recognized": sum(bool(value) for value in values), "cells": len(row)})
