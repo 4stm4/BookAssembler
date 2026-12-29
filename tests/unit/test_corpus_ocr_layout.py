@@ -1,12 +1,13 @@
 import numpy as np
 
 from src.analyzers.reading_order import ReadingOrderAnalyzer
-from src.corpus.extract import (CorpusOCR, _accept_spread_page, _keep_uncovered_folios, _math_spread,
+from src.corpus.extract import (CorpusFigureCaptions, CorpusOCR, _accept_spread_page, _keep_uncovered_folios, _math_spread,
                                 _reading_nodes, _requires_figure, _spread_angle)
+from src.corpus import extract
 from src.corpus.ocr_layout import shadowed_binding, spread_gutter, spread_regions
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
-from src.krm.models import (ContainerUnit, KnowledgeDocument, ListBlock, ListItemBlock, NormalizedRect,
+from src.krm.models import (CaptionBlock, ContainerUnit, FigureBlock, KnowledgeDocument, ListBlock, ListItemBlock, NormalizedRect,
                             ParagraphBlock, UnknownBlock, VisualLayout)
 
 
@@ -155,3 +156,21 @@ def test_spread_retry_keeps_the_folio_it_missed_without_duplicating_a_folio():
     detailed_folio = _line("— 147 —", 676, 41, 744, 61)
     assert _keep_uncovered_folios([folio, label, body], [body]) == [folio, body]
     assert _keep_uncovered_folios([folio, label, body], [detailed_folio, body]) == [detailed_folio, body]
+
+
+def test_under_figure_ocr_preserves_each_number_and_target(monkeypatch):
+    diagram = FigureBlock(visual_layout=VisualLayout(NormalizedRect(.09, .2, .45, .34)))
+    known = CaptionBlock(caption_text="Рис. 81.", visual_layout=VisualLayout(NormalizedRect(.12, .35, .17, .36)))
+    container = ContainerUnit(children=[diagram, known])
+    doc = KnowledgeDocument(root_containers=[container], metadata={"corpus_ocr_attempts": [{"raw_lines": [{}]}]})
+    repeated, second = NormalizedRect(.12, .35, .17, .36), NormalizedRect(.3, .35, .35, .36)
+    monkeypatch.setattr(extract, "resolve_source_path", lambda d: "source.pdf")
+    monkeypatch.setattr(extract, "_caption_lines", lambda path, box: [
+        ("Рис. 81.", "81", repeated), ("Рис. 82.", "82", second),
+    ])
+    CorpusFigureCaptions().run(doc, None, None)
+    extra = container.children[1]
+    assert extra.caption_text == "Рис. 82."
+    assert extra.target_block_id == diagram.id and diagram.caption_id == extra.id
+    assert extra.visual_layout.bounding_box == second
+    assert container.children[2] is known

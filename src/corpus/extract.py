@@ -11,6 +11,7 @@ import re
 import subprocess
 from collections import defaultdict
 from copy import copy
+from dataclasses import replace
 from pathlib import Path
 from statistics import median
 from xml.etree.ElementTree import ParseError
@@ -33,8 +34,10 @@ from src.corpus.inventory import digest
 from src.corpus.line_wrap import join_scan_wraps
 from src.corpus.local_ocr import read_crop
 from src.corpus.math_layout import exercise_text, mark_exercise_lines, remove_edge_strokes
-from src.corpus.math_ocr import (has_math_layout, hocr_lines, math_repairs, merge_math_lines,
-                                positioned_math_words, reread_equations)
+from src.corpus.math_ocr import (bevelled_fraction_crops, display_equal_sign, display_row_bands, has_math_layout,
+                                hocr_lines, math_repairs, merge_math_lines, positioned_math_words,
+                                reread_display_groups, reread_equations)
+from src.corpus.numeric_grid import recover_numeric_grids
 from src.corpus.ocr_layout import shadowed_binding, spread_gutter, spread_regions
 from src.corpus.printed_math import (locate_unread_indices, restore_printed_math, restore_scan_indices,
                                      restore_scan_symbols)
@@ -63,6 +66,7 @@ _FIGURE_ASIDE = re.compile(
 _INLINE_ASSIGNMENT = re.compile(r"(?<!\w)[a-zа-яα-ω][0-9₀-₉]{0,2}[*′']?\s*[=≈≥≤<>]\s*[+−-]?\s*\d", re.I)
 _STANDARD_HEADER = re.compile(r"^(?:государственный|межгосударственный|национальный) стандарт\b", re.I)
 _FRAMED_FOLIO = re.compile(r"[-–—]\s*\d{1,4}\s*[-–—]")
+_FIGURE_NUMBER = re.compile(r"(?:[РP][иuи][сc]|Fig)\.\s*(\d{1,4}(?:[.-]\d{1,3})?)\s*\.?", re.I)
 
 
 def _standard_masthead(lines: list[dict]) -> tuple[int, int] | None:
@@ -138,6 +142,79 @@ def _read_equation(gray):
     except (OSError, subprocess.SubprocessError, ParseError):
         return None
     return result[0] if len(result) == 1 else None
+
+
+def _read_display(gray):
+    def read(top, bottom, mode, left=0, right=None):
+        tile = cv2.copyMakeBorder(gray[top:bottom, left:right], 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
+        encoded, png = cv2.imencode(".png", tile)
+        if not encoded:
+            return []
+        try:
+            result = _tesseract_hocr(png.tobytes(), "rus+eng", mode, 8)
+        except (OSError, subprocess.SubprocessError, ParseError):
+            return []
+
+        def unpad(box):
+            x0, y0, x1, y1 = box
+            return x0 - 12 + left, y0 - 12 + top, x1 - 12 + left, y1 - 12 + top
+
+        return [replace(line, box=unpad(line.box), words=[(value, unpad(box)) for value, box in line.words],
+                        glyphs=[replace(glyph, box=unpad(glyph.box)) for glyph in line.glyphs])
+                for line in result]
+
+    def reread_fraction(line, top, bottom):
+        equals = next((i for i, (word, _) in enumerate(line.words) if "=" in word), None)
+        if equals is None:
+            return line
+        # Read only the isolated operand before the next prose or unit word.
+        after = next((i for i in range(equals + 1, len(line.words))
+                      if re.match(r"[a-zа-яё]{2,}\.", line.words[i][0], re.I)), None)
+        if after is None:
+            return line
+        marker, eq_box = line.words[equals]
+        if not marker.startswith("=") or not re.search(r"\d|[/⁄]", " ".join(w for w, _ in line.words[equals:after])):
+            return line
+        equals_glyph = next((glyph.box for glyph in line.glyphs
+                             if glyph.text == "=" and eq_box[0] <= glyph.box[0] < eq_box[2]), None)
+        if equals_glyph is None and marker.strip("="):
+            return line
+        left = (equals_glyph or eq_box)[2]
+        right = line.words[after][1][0]
+        operand = bevelled_fraction_crops(gray[top:bottom, max(0, left):right])
+        if not operand:
+            return line
+        values = [read_crop(image, mode=8, language="eng", whitelist="0123456789") for image in operand]
+        if not all(value.isdecimal() and 1 <= len(value) <= 3 and confidence >= 65 for value, confidence in values):
+            return line
+        fraction = "/".join(value for value, _ in values)
+        words = [*line.words[:equals], ("=", (eq_box[0], eq_box[1], left, eq_box[3])),
+                 (fraction, (left, top, right, bottom)), *line.words[after:]]
+        return replace(line, text=" ".join(value for value, _ in words), words=words)
+
+    def read_row(top, bottom):
+        baseline = [reread_fraction(line, top, bottom) for line in read(top, bottom, "7")]
+        if any(line.text.count("=") == 1 for line in baseline):
+            return baseline
+        sign = display_equal_sign(gray[top:bottom])
+        if sign is None:
+            return baseline
+        x0, y0, x1, y1 = sign
+        before = read(top, bottom, "7", right=x0)
+        after = read(top, bottom, "7", left=x1)
+        if len(before) != 1 or len(after) != 1:
+            return baseline
+        left, right = before[0], after[0]
+        joined = replace(left, text=f"{left.text} = {right.text}", glyphs=[],
+                         box=(left.box[0], min(left.box[1], top + y0, right.box[1]),
+                              right.box[2], max(left.box[3], top + y1, right.box[3])),
+                         words=[*left.words, ("=", (x0, top + y0, x1, top + y1)), *right.words])
+        return [reread_fraction(joined, top, bottom)]
+
+    block = read(0, gray.shape[0], "6")
+    isolated = [line for top, bottom in display_row_bands(gray) for line in read_row(top, bottom)]
+    return max((isolated, block), key=lambda rows: (
+        sum("=" in line.text for line in rows), -sum("=" not in line.text for line in rows)))
 
 
 def _read_raised_digit(ink):
@@ -416,6 +493,11 @@ def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None 
         details["verified_indices"] = repaired
     if unread := locate_unread_indices(gray, recognized, _read_raised_digit, render_detail=render_symbol_detail):
         details["unread_indices"] = unread
+    if any("=" in line["text"] for line in recognized):
+        attempts = []
+        recognized = reread_display_groups(render_symbol_detail, recognized, cut, _read_display, attempts)
+        if attempts:
+            details["display_ocr_attempts"] = attempts
     details["status"] = "recognized" if recognized else "unreadable"
     details["raw_lines"] = recognized
     return "\n".join(json.dumps(line, ensure_ascii=False) for line in recognized), details
@@ -468,9 +550,11 @@ class CorpusOCR(OCRAnalyzer):
         by_line = {(line["text"], coords(_rect_from(line["bbox"], region))): line for line in lines}
         masthead = _standard_masthead(lines)
         for block in parent.children[at:parent.children.index(node)]:
+            display = []
             for inline in block.inlines:
                 box = inline.visual_layout.bounding_box
                 line = by_line.get((inline.spans[0].text, coords(box)), {})
+                display.append(line.get("isolated_display", False))
                 words = line.get("source_words", [])
                 if words:
                     positioned = []
@@ -487,6 +571,8 @@ class CorpusOCR(OCRAnalyzer):
                     inline.metadata["exercise_layout"] = True
                 if masthead and line and masthead[0] <= line["bbox"][1] < masthead[1]:
                     block.metadata["scan_masthead"] = True
+            if display and all(display):
+                block.metadata["scan_display_math"] = True
         return True
 
     def _replace_spread(self, node, parent, regions, uri: str) -> bool:
@@ -514,24 +600,113 @@ class CorpusOCR(OCRAnalyzer):
 class CorpusCaptionedTables(BaseAnalyzer):
     def __init__(self):
         super().__init__(AnalyzerManifest(
-            name="CorpusCaptionedTables", version="1.0.0", description="Recover captioned scan grids",
+            name="CorpusCaptionedTables", version="1.0.0", description="Recover ruled scan grids",
             depends_on=["OCRAnalyzer"],
             krm_permissions={KRMPermission.READ, KRMPermission.INSERT,
                              KRMPermission.MUTATE_ATTRIBUTES, KRMPermission.TOMBSTONE},
         ))
 
     def run(self, doc, rg, kg, context=None):
-        if not any(is_scan_table_caption(line["text"]) for attempt in doc.metadata.get("corpus_ocr_attempts", [])
-                   for line in attempt.get("raw_lines", [])):
+        attempts = [attempt for attempt in doc.metadata.get("corpus_ocr_attempts", []) if attempt.get("raw_lines")]
+        if not attempts:
             return
         path = resolve_source_path(doc)
         if not path:
             return
-        raster = _ocr_image(path, 0, None, 1080, 3)
-        gray = np.frombuffer(raster.samples, dtype=np.uint8).reshape(raster.height, raster.width)
         with fitz.open(path) as source:
             size = source[0].rect.width, source[0].rect.height
-        recover_captioned_tables(doc, gray, size)
+        captioned = any(is_scan_table_caption(line["text"]) for attempt in attempts for line in attempt["raw_lines"])
+        if captioned:
+            raster = _ocr_image(path, 0, None, 1080, 3)
+            gray = np.frombuffer(raster.samples, dtype=np.uint8).reshape(raster.height, raster.width)
+            recover_captioned_tables(doc, gray, size)
+        else:
+            raster = _ocr_image(path, 0, None, 3000, 5)
+            gray = np.frombuffer(raster.samples, dtype=np.uint8).reshape(raster.height, raster.width)
+            binding = next((attempt["binding_cut"] for attempt in attempts if attempt.get("binding_cut")), None)
+            attempts[0]["numeric_grids"] = recover_numeric_grids(doc, gray, size, binding)
+
+
+def _caption_lines(path, region):
+    raster = _ocr_image(path, 0, region, 1600, 8, scale_to_clip=True)
+    try:
+        lines = _tesseract_hocr(raster.tobytes("png"), "rus+eng", "11", 8)
+    except (OSError, subprocess.SubprocessError, ParseError):
+        return []
+    captions = []
+    for line in lines:
+        text = " ".join(value for value, _ in line.words)
+        end = 0
+        offsets = []
+        for word, box in line.words:
+            offsets.append((end, end + len(word), box))
+            end += len(word) + 1
+        for match in _FIGURE_NUMBER.finditer(text):
+            boxes = [box for start, stop, box in offsets if start < match.end() and stop > match.start()]
+            if not boxes or (match.start() and text[match.start() - 1].isalnum()):
+                continue
+            left, top = min(b[0] for b in boxes), min(b[1] for b in boxes)
+            right, bottom = max(b[2] for b in boxes), max(b[3] for b in boxes)
+            rect = _rect_from(_ocr_box((left, top, right, bottom), raster.width, raster.height), region)
+            captions.append((match[0], match[1], rect))
+    return sorted(captions, key=lambda item: item[2].x0)
+
+
+class CorpusFigureCaptions(BaseAnalyzer):
+    """Read omitted figure numbers in the narrow band below a scanned diagram."""
+
+    def __init__(self):
+        super().__init__(AnalyzerManifest(
+            name="CorpusFigureCaptions", version="1.0.0", description="Read scan figure captions",
+            depends_on=["DiagramDetectorAnalyzer"],
+            krm_permissions={KRMPermission.READ, KRMPermission.INSERT, KRMPermission.MUTATE_ATTRIBUTES},
+        ))
+
+    def run(self, doc, rg, kg, context=None):
+        if not any(attempt.get("raw_lines") for attempt in doc.metadata.get("corpus_ocr_attempts", [])):
+            return
+        path = resolve_source_path(doc)
+        if not path:
+            return
+        for container in [node for node in walk(doc) if isinstance(node, ContainerUnit) and not node.is_tombstoned]:
+            for figure in list(container.children):
+                if (not isinstance(figure, FigureBlock) or figure.is_tombstoned or figure.caption_id
+                        or not figure.visual_layout or not (box := figure.visual_layout.bounding_box)
+                        or box.x1 - box.x0 < .085 or box.y1 >= .96):
+                    continue
+                top = max(box.y0, box.y1 - .005)
+                bottom = min(.995, box.y1 + .057)
+                left, right = max(0, box.x0 - .012), min(1, box.x1 + .012)
+                existing = [child for child in container.children if isinstance(child, (ParagraphBlock, UnknownBlock,
+                                                                                            CaptionBlock))
+                            and not child.is_tombstoned and child.visual_layout
+                            and (other := child.visual_layout.bounding_box)
+                            and left < other.x1 and right > other.x0 and top < other.y1 and bottom > other.y0]
+                known = {match[1] for node in existing
+                         for match in _FIGURE_NUMBER.finditer(block_text(node) or getattr(node, "caption_text", ""))}
+                # Captions must sit outside body text below the diagram.
+                bottom = min([bottom, *(node.visual_layout.bounding_box.y0 for node in existing
+                                        if node.visual_layout.bounding_box.y0 > top
+                                        and len(block_text(node)) > 23
+                                        and not _FIGURE_NUMBER.search(block_text(node)))])
+                if bottom - top < .013:
+                    continue
+                at = container.children.index(figure) + 1
+                for value, number, rect in _caption_lines(path, NormalizedRect(left, top, right, bottom)):
+                    if number in known:
+                        continue
+                    caption = CaptionBlock(
+                        id=derive_composite_id("scan-figure-caption", figure.id, number),
+                        parent_container_id=container.id, caption_text=value, label_number=number,
+                        target_block_id=figure.id, target_type="figure",
+                        provenance_info=figure.provenance_info, visual_layout=VisualLayout(rect, page_or_screen_index=0),
+                        metadata={"extraction_method": "scan_caption_ocr"},
+                    )
+                    container.children.insert(at, caption)
+                    if figure.caption_id is None:
+                        figure.caption_id = caption.id
+                    known.add(number)
+                    at += 1
 
 
 class CorpusRuledTables(BaseAnalyzer):
@@ -658,7 +833,8 @@ def _table_cell(cell):
     metadata = cell.metadata or {}
     return {"row_span": cell.row_span, "column_span": cell.col_span,
             "text": " ".join(block_text(part) for part in cell.content), "bbox": _source_bbox(cell),
-            **{key: metadata[key] for key in ("grid_row", "grid_col", "ocr_reread", "ocr_lines") if key in metadata}}
+            **{key: metadata[key] for key in ("grid_row", "grid_col", "ocr_reread", "ocr_lines", "ocr_unread")
+               if key in metadata}}
 
 
 def _reading_nodes(doc, graph):
@@ -718,6 +894,8 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
                  for analyzer in create_default_pipeline() if analyzer.manifest.name not in LOCAL_ANALYZERS_EXCLUDED]
     ocr = next(i for i, analyzer in enumerate(analyzers) if isinstance(analyzer, CorpusOCR))
     analyzers.insert(ocr + 1, CorpusCaptionedTables())
+    diagram = next(i for i, analyzer in enumerate(analyzers) if analyzer.manifest.name == "DiagramDetectorAnalyzer")
+    analyzers.insert(diagram + 1, CorpusFigureCaptions())
     if fmt == "pdf":
         analyzers.insert(-1, CorpusRuledTables())
         order = next(i for i, analyzer in enumerate(analyzers) if analyzer.manifest.name == "PageOrderAnalyzer")

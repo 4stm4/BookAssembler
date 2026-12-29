@@ -210,6 +210,173 @@ def reread_equations(gray: np.ndarray, lines: list[Line], read) -> list[Line]:
     return output
 
 
+def _display_groups(lines, left, right):
+    width = right - left
+    candidates = [line for line in lines if left + .10 * width <= line["bbox"][0]
+                  and line["bbox"][2] <= right - .06 * width
+                  and .10 * width <= line["bbox"][2] - line["bbox"][0] <= .65 * width
+                  and not _DISPLAY_PROSE.search(line["text"])
+                  and len(line["text"]) <= 80]
+    groups = []
+    for line in sorted(candidates, key=lambda item: item["bbox"][1]):
+        previous = groups[-1][-1]["bbox"] if groups else None
+        x0, y0, x1, y1 = line["bbox"]
+        if (previous and y0 - previous[3] <= 10 and y1 - y0 <= 55
+                and abs(x0 - previous[0]) <= .07 * width and abs(x1 - previous[2]) <= .07 * width):
+            groups[-1].append(line)
+        else:
+            groups.append([line])
+    return [group for group in groups if 2 <= len(group) <= 5
+            and sum("=" in line["text"] for line in group) >= 2]
+
+
+def _straighten_display(gray):
+    """Choose the rotation whose ink best separates into printed rows."""
+    height, width = gray.shape
+    ink = cv2.adaptiveThreshold(gray, 1, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 11)
+    def projection(angle):
+        matrix = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1)
+        aligned = cv2.warpAffine(ink, matrix, (width, height))
+        return np.square(aligned.sum(axis=1)).sum(), matrix
+
+    _, transform = max((projection(angle) for angle in range(-4, 5)), key=lambda candidate: candidate[0])
+    straight = cv2.warpAffine(gray, transform, (width, height), borderValue=255)
+    return straight, cv2.invertAffineTransform(transform)
+
+
+def display_row_bands(gray):
+    """Isolate rows with a visible, nearly empty strip between them."""
+    ink = cv2.adaptiveThreshold(gray, 1, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 11)
+    height, width = ink.shape
+    dark = (ink.sum(axis=1) >= max(4, .022 * width)).astype(np.uint8)[:, None]
+    dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((max(3, round(.022 * height)) | 1, 1), np.uint8))[:, 0]
+    edges = np.flatnonzero(np.diff(np.r_[False, dark > 0, False]))
+    pieces = [(int(top), int(bottom)) for top, bottom in zip(edges[::2], edges[1::2], strict=True)
+              if bottom - top >= .065 * height]
+    if not 2 <= len(pieces) <= 5:
+        return []
+    margins = [max(0, pieces[0][0] - 6),
+               *((a[1] + b[0]) // 2 for a, b in zip(pieces, pieces[1:])),
+               min(height, pieces[-1][1] + 6)]
+    return list(zip(margins, margins[1:]))
+
+
+def display_equal_sign(gray):
+    """Find two isolated horizontal strokes at the same x on a display row."""
+    height, width = gray.shape
+    ink = cv2.adaptiveThreshold(gray, 1, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 12)
+    kernel = np.ones((1, max(5, round(.021 * width))), np.uint8)
+    strokes = cv2.morphologyEx(ink, cv2.MORPH_OPEN, kernel)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(strokes)
+    bars = sorted((int(x), int(y), int(x + w), int(y + h)) for x, y, w, h, _ in stats[1:]
+                  if h <= .16 * height and w >= 3 * h and w <= .125 * width
+                  and .24 * width <= x + w / 2 <= .76 * width)
+    pairs = []
+    for index, (a, b, c, d) in enumerate(bars):
+        for x0, y0, x1, y1 in bars[index + 1:]:
+            gap = max(b, y0) - min(d, y1)
+            overlap = min(c, x1) - max(a, x0)
+            if (max(1, .025 * height) <= gap <= .22 * height
+                    and overlap >= .70 * max(c - a, x1 - x0)):
+                pairs.append((min(a, x0), min(b, y0), max(c, x1), max(d, y1)))
+    return pairs[0] if len(pairs) == 1 else None
+
+
+def bevelled_fraction_crops(gray):
+    """Use the printed diagonal slash to separate the tiny numerator and denominator."""
+    height, width = gray.shape
+    if min(height, width) < 12:
+        return None
+    ink = cv2.adaptiveThreshold(gray, 1, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 25, 9)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
+    candidates = []
+    for label, (x, y, w, h, area) in enumerate(stats[1:], 1):
+        if (not .25 * height <= h <= .85 * height or not .28 <= w / h <= 1.20
+                or not .21 * width <= x + w / 2 <= .79 * width or not .11 <= area / (w * h) <= .65):
+            continue
+        iy, ix = np.nonzero(labels[y:y + h, x:x + w] == label)
+        correlation = np.corrcoef(ix, iy)[0, 1]
+        if correlation <= -.82:
+            candidates.append((label, x, y, w, h))
+    if len(candidates) != 1:
+        return None
+    label, x, y, w, h = candidates[0]
+    left, right = [], []
+    for k, (a, b, aw, bh, area) in enumerate(stats[1:], 1):
+        if (k == label or not .14 * height <= bh <= .67 * height or
+                not .16 <= aw / bh <= 1.1 or area < 4):
+            continue
+        if a + aw / 2 < x + .5 * w and b + bh <= y + .68 * h:
+            left.append(k)
+        if a + aw / 2 > x + .5 * w and b >= y + .27 * h:
+            right.append(k)
+    if not (1 <= len(left) <= 3 and 1 <= len(right) <= 3):
+        return None
+    images = []
+    for indices in (left, right):
+        keep = np.isin(labels, indices)
+        ys, xs = np.nonzero(keep)
+        images.append(255 - 255 * keep[ys.min():ys.max() + 1, xs.min():xs.max() + 1].astype(np.uint8))
+    return images
+
+
+def _usable_display(text):
+    sides = re.split(r"={1,2}", text)
+    return (len(sides) == 2 and all(any(c.isalnum() for c in part) for part in sides)
+            and not _DISPLAY_PROSE.search(text))
+
+
+def _display_reading_score(text):
+    return _equation_score(text) + 3 * len(re.findall(r"\d+\s*/\s*\d+", text))
+
+
+def reread_display_groups(render, lines, cut, read, audit=None):
+    """Give adjacent display equations one local segmentation pass."""
+    replacements = {}
+    discarded = set()
+    sides = ((0, cut), (cut, 1000)) if cut else ((0, 1000),)
+    groups = [group for left, right in sides for group in _display_groups(lines, left, right)]
+    if not groups:
+        return lines
+    gray = render()
+    height, width = gray.shape
+    for group in groups:
+        x0 = max(0, min(line["bbox"][0] for line in group) - 8)
+        y0 = max(0, min(line["bbox"][1] for line in group) - 5)
+        x1 = min(1000, max(line["bbox"][2] for line in group) + 8)
+        y1 = min(1000, max(line["bbox"][3] for line in group) + 3)
+        left, top, right, bottom = [round(n * d / 1000) for n, d in zip(
+            (x0, y0, x1, y1), (width, height, width, height), strict=True)]
+        if min(right - left, bottom - top) < 32:
+            continue
+        crop, inverse = _straighten_display(gray[top:bottom, left:right])
+        candidate = read(crop)
+        clean = [line for line in candidate if _usable_display(line.text)]
+        original = [line["text"] for line in group if _usable_display(line["text"])]
+        if audit is not None:
+            audit.append({"region": [x0, y0, x1, y1], "lines": [line.text for line in candidate]})
+        if len(clean) != len(candidate) or len(clean) < len(group):
+            continue
+        if (len(clean) == len(original)
+                and sum(_display_reading_score(line.text) for line in clean)
+                <= sum(map(_display_reading_score, original))):
+            continue
+
+        def page_box(box):
+            a, b, c, d = box
+            corners = np.array([inverse @ [x, y, 1] for x in (a, c) for y in (b, d)])
+            lo, hi = corners.min(axis=0) + (left, top), corners.max(axis=0) + (left, top)
+            return [round(1000 * n / size) for n, size in zip((*lo, *hi), (width, height) * 2, strict=True)]
+
+        replacements[id(group[0])] = [
+            {"text": line.text, "bbox": page_box(line.box), "isolated_display": True,
+             "source_words": [{"text": word, "bbox": page_box(box)} for word, box in line.words]}
+            for line in clean
+        ]
+        discarded.update(id(line) for line in group[1:])
+    return [part for line in lines if id(line) not in discarded for part in replacements.get(id(line), [line])]
+
+
 def _shape(ink: np.ndarray, box: Box) -> np.ndarray:
     h, w = ink.shape[:2]
     x0, y0, x1, y1 = max(0, int(box[0])), max(0, int(box[1])), min(w, int(box[2])), min(h, int(box[3]))

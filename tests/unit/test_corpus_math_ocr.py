@@ -1,8 +1,37 @@
 import cv2
 import numpy as np
 
-from src.corpus.math_ocr import (Glyph, Line, _centered_stack, _numeric_marks, _printed_wrap, has_math_layout, hocr_lines,
-                                 math_repairs, merge_math_lines, positioned_math_words, reread_equations)
+from src.corpus.math_ocr import (Glyph, Line, _centered_stack, _numeric_marks, _printed_wrap, display_equal_sign,
+                                 has_math_layout, hocr_lines,
+                                 math_repairs, merge_math_lines, positioned_math_words, reread_display_groups,
+                                 reread_equations)
+
+
+def test_display_group_retries_local_rows_with_source_geometry():
+    source = [
+        {"text": "Результаты предыдущего опыта", "bbox": [540, 570, 790, 600]},
+        {"text": "A = 5/g", "bbox": [650, 609, 840, 644]},
+        {"text": "B = g/g", "bbox": [652, 625, 849, 658]},
+        {"text": "C b/h", "bbox": [646, 650, 848, 686]},
+        {"text": "Площадь всего многоугольника", "bbox": [556, 695, 865, 727]},
+    ]
+    image = np.full((1000, 1000), 255, np.uint8)
+    rows = [Line(value, (4, top, 175, top + 14), [], [(value, (4, top, 175, top + 14))])
+            for value, top in (("A = 5/9", 7), ("B = 8/9", 25), ("C = 6/9", 43))]
+    result = reread_display_groups(lambda: image, source, 500, lambda crop: rows)
+    assert [line["text"] for line in result[1:4]] == ["A = 5/9", "B = 8/9", "C = 6/9"]
+    assert result[0] is source[0] and result[-1] is source[-1]
+    assert 630 < result[1]["source_words"][0]["bbox"][0] < 660
+    assert reread_display_groups(lambda: image, source, 500, lambda crop: rows[:2]) == source
+
+
+def test_local_equals_requires_two_isolated_overlapping_bars():
+    gray = np.full((60, 300), 255, np.uint8)
+    cv2.line(gray, (124, 23), (140, 23), 0, 2)
+    assert display_equal_sign(gray) is None
+    cv2.line(gray, (124, 31), (140, 31), 0, 2)
+    box = display_equal_sign(gray)
+    assert box is not None and box[0] <= 124 and box[1] <= 23 and box[2] > 140 and box[3] > 31
 
 
 def test_hocr_keeps_word_spacing_and_symbol_offsets():

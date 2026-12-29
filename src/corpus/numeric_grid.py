@@ -1,0 +1,386 @@
+"""Recover compact printed tables whose rows share regularly spaced numeric columns."""
+
+from dataclasses import dataclass
+import re
+from statistics import median
+
+import cv2
+import numpy as np
+
+from src.analyzers.table.boxes import BoxCell, BoxGrid, _table_from_box_grid
+from src.corpus.local_ocr import read_crop
+from src.corpus.math_ocr import _read_digit, _shape
+from src.krm.identity import derive_composite_id
+from src.krm.models import ContainerUnit, NormalizedRect, UnknownBlock
+from src.krm.traversal import walk
+
+
+@dataclass(frozen=True)
+class NumericGrid:
+    columns: list[int]
+    edges: list[int]
+    horizontal: np.ndarray
+
+
+def _runs(mask):
+    ends = np.flatnonzero(np.diff(np.r_[False, mask, False]))
+    return list(zip(ends[::2], ends[1::2], strict=True))
+
+
+def _rule_rows(horizontal, left, right, start, stop, minimum=.48):
+    start = max(0, start)
+    values = horizontal[start:stop, left:right].mean(axis=1)
+    return [start + int(a + values[a:b].argmax()) for a, b in _runs(values >= minimum)]
+
+
+def _grids(gray):
+    height, width = gray.shape
+    ink = (gray < 178).astype(np.uint8)
+    vertical = cv2.morphologyEx(cv2.dilate(ink, np.ones((1, 5), np.uint8)), cv2.MORPH_OPEN,
+                                np.ones((max(9, round(.032 * height)), 1), np.uint8))
+    horizontal = cv2.morphologyEx(cv2.dilate(ink, np.ones((5, 1), np.uint8)), cv2.MORPH_OPEN,
+                                  np.ones((1, max(18, round(.064 * width))), np.uint8))
+    support = cv2.dilate(horizontal, np.ones((max(5, round(.018 * height)) | 1, 1), np.uint8))
+    dense = np.array([sum(2 <= b - a < .032 * width for a, b in _runs(row)) >= 5 for row in vertical])
+    dense = cv2.morphologyEx(dense.astype(np.uint8)[:, None], cv2.MORPH_CLOSE,
+                            np.ones((max(3, round(.019 * height)) | 1, 1), np.uint8))[:, 0]
+    for top, bottom in _runs(dense):
+        if not .03 * height <= bottom - top <= .19 * height:
+            continue
+        rails = [int((a + b) // 2) for a, b in _runs(vertical[top:bottom].mean(axis=0) >= .15)
+                 if .018 * width <= (a + b) / 2 <= .99 * width and b - a < .036 * width]
+        if len(rails) < 6:
+            continue
+        gaps = np.diff(rails)
+        possible_steps = [gap for gap in gaps if .036 * width <= gap <= .13 * width]
+        if not possible_steps:
+            continue
+        typical = max(possible_steps, key=lambda size: sum(abs(g - size) <= .16 * size for g in possible_steps))
+        step = median(g for g in possible_steps if abs(g - typical) <= .16 * typical)
+        # One wider label column is common. Use only the regularly spaced
+        # runs to establish the numeric part of the table.
+        regular = []
+        for i, gap in enumerate(gaps):
+            count = round(gap / step)
+            if 1 <= count <= 3 and abs(gap - count * step) <= .18 * step:
+                regular.append((i, count))
+        solid = [i for i, count in regular if count == 1]
+        if len(solid) < 3 or len(regular) < .62 * len(gaps):
+            continue
+        first, last = rails[solid[0]], rails[regular[-1][0] + 1]
+        top_rows = _rule_rows(support, first, last, top - round(.075 * height), top + 8)
+        bottom_rows = _rule_rows(support, first, last, bottom - 8, bottom + round(.05 * height))
+        if not top_rows or not bottom_rows:
+            continue
+        start, stop = top_rows[-1], bottom_rows[0]
+        if not .045 * height <= stop - start <= .19 * height:
+            continue
+        radius = max(5, round(.025 * height))
+        edge_ink = np.maximum(horizontal[max(0, start - radius):start + radius].max(axis=0),
+                              horizontal[max(0, stop - radius):stop + radius].max(axis=0))
+        edges = np.flatnonzero(edge_ink)
+        if not edges.size:
+            continue
+        left, right = int(edges[0]), int(edges[-1])
+        if not left < first < last <= right + 3:
+            continue
+        columns = [x for x in rails if left + .28 * step < x < right - .28 * step]
+        # Missing ink may hide individual rails between measured ones.
+        for i, count in regular:
+            a, b = rails[i:i + 2]
+            if first <= a < b <= last:
+                columns.extend(round(a + j * (b - a) / count) for j in range(1, count))
+        columns = [left, *sorted(columns), right]
+        middle_start = start + round(.23 * (stop - start))
+        middle_stop = start + round(.73 * (stop - start))
+        divider = _rule_rows(support, first, last, middle_start, middle_stop)
+        if not divider:
+            divider = _rule_rows(support, first, last, middle_start, middle_stop, minimum=.26)
+        if not divider and middle_start <= top < middle_stop:
+            # Faint prints may retain the body rails but lose the horizontal
+            # stroke. The shared start of the rails separates the bands.
+            divider = [top]
+        if len(divider) != 1:
+            continue
+        yield NumericGrid(columns, [start, divider[0], stop], horizontal)
+
+
+def _cell_crops(grid, shape):
+    height, width = shape
+    gh, gw = grid.horizontal.shape
+    for top, bottom in zip(grid.edges, grid.edges[1:]):
+        row = []
+        for left, right in zip(grid.columns, grid.columns[1:]):
+            pad = max(2, round(.09 * (right - left)))
+            inner = grid.horizontal[:, left + pad:right - pad]
+            edges = []
+            for guess in (top, bottom):
+                reach = max(6, round(.024 * gh))
+                low = max(0, guess - reach)
+                scores = inner[low:guess + reach + 1].mean(axis=1)
+                hits = np.flatnonzero(scores >= .72)
+                selected = min(hits, key=lambda i: abs(low + i - guess)) if len(hits) else guess - low
+                edges.append(low + selected)
+            a, b = edges
+            if b - a < 8:
+                a, b = top, bottom
+            row.append((round(left * width / gw), round(a * height / gh),
+                        round(right * width / gw), round(b * height / gh)))
+        yield row
+
+
+_NUMBER = re.compile(r"[+−-]?(?:\d{1,4}(?:[.,/]\d+)?|\d{0,4}½)°?")
+
+
+def _isolate_ink(tile, *, darker=False):
+    if min(tile.shape) < 5:
+        return tile
+    threshold, ink = cv2.threshold(tile, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    if darker:
+        ink = (tile < .90 * threshold).astype(np.uint8)
+    height, width = ink.shape
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
+    keep = np.zeros(len(stats), dtype=np.uint8)
+    for label, (x, y, w, h, area) in enumerate(stats[1:], 1):
+        border = (x <= .07 * width or x + w >= .93 * width) and h >= .55 * height
+        border |= w >= .58 * width and (h < .12 * height or y <= 1 or y + h >= height - 1)
+        keep[label] = not border and area >= 3
+    mask = keep[labels]
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        return tile
+    return 255 - 255 * mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+
+
+def _numeric_value(text):
+    value = re.sub(r"\s+", "", text).translate(str.maketrans({"-": "−", "–": "−", "—": "−", "º": "°"}))
+    return value if _NUMBER.fullmatch(value) else ""
+
+
+def _read_number(tile, header):
+    allowed = "0123456789" if header else "0123456789+−-.°/,½"
+    valid = str.isdecimal if header else bool
+    value, confidence = read_crop(tile, mode=7, language="eng", whitelist=allowed)
+    first = _numeric_value(value)
+    if valid(first) and confidence >= (25 if header else 56):
+        return first
+    clean = _isolate_ink(tile)
+    other, score = read_crop(clean, mode=8, language="eng", whitelist=allowed)
+    second = _numeric_value(other)
+    if valid(second) and (score >= 36 or second == first):
+        return second
+    if not header:
+        third, score = read_crop(clean, mode=10, language="eng")
+        third = _numeric_value(third)
+        if third and (score >= 48 or third in {first, second}):
+            return third
+    return first if valid(first) and confidence >= 25 else ""
+
+
+def _glyph_boxes(ink):
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink)
+    return sorted((int(x), int(y), int(x + w), int(y + h)) for x, y, w, h, area in stats[1:] if area >= 4)
+
+
+def _numeric_examples(tile, value, digits):
+    for darker in (False, True):
+        ink = (_isolate_ink(tile, darker=darker) < 128).astype(np.uint8)
+        boxes = _glyph_boxes(ink)
+        if not boxes:
+            continue
+        height = max(y1 - y0 for _, y0, _, y1 in boxes)
+        boxes = [box for box in boxes if box[3] - box[1] >= .6 * height]
+        if len(boxes) == len(value):
+            for char, box in zip(value, boxes, strict=True):
+                x0, y0, x1, y1 = box
+                if y1 - y0 >= 8 and .19 <= (x1 - x0) / (y1 - y0) <= 1.05:
+                    digits.setdefault(char, []).append((_shape(ink, box), (x1 - x0) / (y1 - y0)))
+
+
+def _leading_sign(ink, box, normal_height):
+    x0, y0, x1, y1 = box
+    h, w = y1 - y0, x1 - x0
+    if h <= .24 * normal_height and w >= 2.1 * h:
+        return "−"
+    if .45 * normal_height <= h <= 1.15 * normal_height and .7 <= w / h <= 1.4:
+        glyph = ink[y0:y1, x0:x1]
+        if (glyph[h // 3:2 * h // 3].mean(axis=1).max() >= .72
+                and glyph[:, w // 3:2 * w // 3].mean(axis=0).max() >= .72
+                and glyph.mean() < .57):
+            return "+"
+    return ""
+
+
+def _degree_ring(ink, box, normal_height):
+    x0, y0, x1, y1 = box
+    h, w = y1 - y0, x1 - x0
+    if not .16 * normal_height <= h <= .57 * normal_height or not .55 <= w / h <= 1.65:
+        return False
+    background = 1 - np.pad(ink[y0:y1, x0:x1], 1)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(background, connectivity=4)
+    return count == 3 and stats[2][-1] >= 2
+
+
+def _slash(ink, box):
+    x0, y0, x1, y1 = box
+    glyph = ink[y0:y1, x0:x1]
+    ys, xs = np.nonzero(glyph)
+    return (x1 - x0 >= 3 and y1 - y0 >= 5 and glyph.mean() < .65
+            and np.corrcoef(xs, ys)[0, 1] < -.72)
+
+
+def _read_printed_number(tile, digits, *, darker=False):
+    """Read large digits and separately printed signs, halves and degree marks."""
+    ink = (_isolate_ink(tile, darker=darker) < 128).astype(np.uint8)
+    boxes = _glyph_boxes(ink)
+    if not boxes:
+        return ""
+    height = max(y1 - y0 for _, y0, _, y1 in boxes)
+    if height < 8:
+        return ""
+    sign = _leading_sign(ink, boxes[0], height) if len(boxes) >= 2 else ""
+    if sign:
+        boxes = boxes[1:]
+    degree = len(boxes) >= 2 and _degree_ring(ink, boxes[-1], height)
+    if degree:
+        boxes = boxes[:-1]
+    if len(boxes) >= 3 and _slash(ink, boxes[-2]):
+        upper, lower = boxes[-3], boxes[-1]
+        if (upper[1] + upper[3] < lower[1] + lower[3] - .42 * height
+                and _read_digit(ink, upper, digits) == "1" and _read_digit(ink, lower, digits) == "2"):
+            fraction = "½"
+            boxes = boxes[:-3]
+        else:
+            return ""
+    else:
+        fraction = ""
+    body = [_read_digit(ink, box, digits) if box[3] - box[1] >= .65 * height else "" for box in boxes]
+    if not all(body) or not (body or fraction):
+        return ""
+    return sign + "".join(body) + fraction + ("°" if degree else "")
+
+
+def _read_grid(gray, grid, audit):
+    boxes = list(_cell_crops(grid, gray.shape))
+    result = []
+    digits = {}
+    for index, row in enumerate(boxes):
+        values = []
+        for column, (x0, y0, x1, y1) in enumerate(row):
+            wide = column == 0
+            px = max(2, round(.11 * (x1 - x0)))
+            py = max(2, round(.10 * (y1 - y0)))
+            tile = gray[y0 + py:y1 - py, x0 + px:x1 - px]
+            if wide:
+                value, confidence = read_crop(tile, mode=6, language="rus")
+                value = value.strip(" |")
+                value = re.sub(r"(?<=[а-яёА-ЯЁ])-\s+(?=[а-яё])", "", value)
+                values.append(value.rstrip(" .") + "." if value and confidence >= 25 else "")
+            else:
+                value = _read_number(tile, index == 0)
+                if index == 0 and value:
+                    _numeric_examples(tile, value, digits)
+                elif index == 1 and len(digits) >= 5:
+                    measured = _read_printed_number(tile, digits) or _read_printed_number(tile, digits, darker=True)
+                    if measured and (not value or abs(len(value) - len(measured)) <= 2):
+                        if not value or re.sub(r"[^0-9]", "", value) == re.sub(r"[^0-9]", "", measured):
+                            value = measured if len(measured) >= len(value) else value
+                values.append(value)
+        result.append(values)
+        audit.append({"recognized": sum(bool(value) for value in values), "cells": len(row)})
+        if index == 0:
+            numbers = [(i, int(value)) for i, value in enumerate(values[1:]) if value.isdecimal()]
+            # A row of consecutively printed identifiers independently
+            # confirms the image geometry. Never fill unread cells from it.
+            offsets = [number - i for i, number in numbers]
+            sequence = max(offsets, key=offsets.count, default=None)
+            if len(numbers) < .6 * (len(row) - 1) or offsets.count(sequence) < .7 * len(numbers):
+                return None
+            for column, number in numbers:
+                if number - column != sequence:
+                    values[column + 1] = ""
+    if sum(bool(value) for value in result[1][1:]) < max(2, .20 * (len(boxes[1]) - 1)):
+        return None
+    return boxes, result
+
+
+def _insert_grid(container, gray, page_width, offset, boxes, values, page_size):
+    height = gray.shape[0]
+
+    def source_rect(box):
+        x0, y0, x1, y1 = box
+        return NormalizedRect((x0 + offset) / page_width, y0 / height, (x1 + offset) / page_width, y1 / height)
+
+    rect = source_rect((boxes[0][0][0], min(b[1] for b in boxes[0]), boxes[0][-1][2],
+                        max(b[3] for b in boxes[-1])))
+    covered = {}
+    for block in container.children:
+        if not isinstance(block, UnknownBlock) or block.is_tombstoned:
+            continue
+        matched = []
+        for line in block.inlines:
+            if not line.visual_layout or not (box := line.visual_layout.bounding_box):
+                continue
+            if (rect.x0 - .004 <= box.x0 and box.x1 <= rect.x1 + .004
+                    and rect.y0 <= (box.y0 + box.y1) / 2 <= rect.y1):
+                matched.append(id(line))
+        if matched:
+            covered[id(block)] = matched
+    if not covered:
+        return False
+
+    xs = [box[0] for box in boxes[0]] + [boxes[0][-1][2]]
+    ys = [min(box[1] for box in row) for row in boxes] + [max(box[3] for box in boxes[-1])]
+    cells = [BoxCell(r, c, 1, 1, box, None, (True, True, True, True))
+             for r, row in enumerate(boxes) for c, box in enumerate(row)]
+    table = _table_from_box_grid(BoxGrid(xs, ys, cells), 0, page_width, height)
+    table.visual_layout.bounding_box = rect
+    table.metadata.update(page_pt=list(page_size), extraction_method="scan_ruled_table")
+    for r, row in enumerate(table.grid):
+        for c, cell in enumerate(row):
+            cell.visual_layout.bounding_box = source_rect(boxes[r][c])
+            cell.content[0].inlines[0].spans[0].text = values[r][c]
+            if not values[r][c]:
+                cell.metadata["ocr_unread"] = True
+    first = next(block for block in container.children if id(block) in covered)
+    table.id = derive_composite_id("numeric-scan-table", first.id, str(rect.y0))
+    table.parent_container_id = container.id
+    table.provenance_info = first.provenance_info
+    container.children.insert(container.children.index(first), table)
+    for block in container.children:
+        if id(block) not in covered:
+            continue
+        rest = [line for line in block.inlines if id(line) not in covered[id(block)]]
+        if rest:
+            block.inlines = rest
+            rects = [line.visual_layout.bounding_box for line in rest if line.visual_layout]
+            if rects and block.visual_layout:
+                block.visual_layout.bounding_box = NormalizedRect(min(b.x0 for b in rects), min(b.y0 for b in rects),
+                                                                max(b.x1 for b in rects), max(b.y1 for b in rects))
+        else:
+            block.is_tombstoned = True
+            block.metadata["tombstone_reason"] = "merged_into_scan_ruled_table"
+    return True
+
+
+def recover_numeric_grids(doc, gray, page_size, binding_cut=None):
+    height, width = gray.shape
+    cut = round(width * binding_cut / 1000) if binding_cut else None
+    spans = [(0, cut), (cut, width)] if cut else [(0, width)]
+    containers = [node for node in walk(doc) if isinstance(node, ContainerUnit) and not node.is_tombstoned]
+    audit = []
+    for offset, end in spans:
+        side = gray[:, offset:end]
+        size = min(1, 850 / height)
+        preview = cv2.resize(side, None, fx=size, fy=size, interpolation=cv2.INTER_AREA)
+        for grid in _grids(preview):
+            candidate = {"rows": [], "inserted": False}
+            audit.append(candidate)
+            reading = _read_grid(side, grid, candidate["rows"])
+            if reading is None:
+                continue
+            for container in containers:
+                if _insert_grid(container, side, width, offset, *reading, page_size):
+                    candidate["inserted"] = True
+                    break
+    return audit

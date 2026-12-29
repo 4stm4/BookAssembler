@@ -3,7 +3,7 @@ import numpy as np
 
 from src.analyzers.access import block_text
 from src.corpus.extract import _table_cell
-from src.corpus import ruled_scan
+from src.corpus import numeric_grid, ruled_scan
 from src.corpus.ruled_scan import recover_captioned_tables
 from src.krm.models import (ContainerUnit, KnowledgeDocument, NormalizedRect, StyledTextSpan,
                             TableBlock, TextLineInline, UnknownBlock, VisualLayout)
@@ -171,3 +171,28 @@ def test_equation_retry_requires_agreement_on_the_isolated_word(monkeypatch):
     assert ruled_scan._confirm_word_equation(word, gray, transform) == "a=h"
     replies = iter([("a=h", 69), ("a=2h", 82)])
     assert ruled_scan._confirm_word_equation(word, gray, transform) is None
+
+
+def test_uncaptioned_numeric_grid_keeps_rows_and_isolated_cell_boxes(monkeypatch):
+    gray = np.full((HEIGHT, WIDTH), 255, np.uint8)
+    for y in (170, 212, 273):
+        cv2.line(gray, (25, y), (470, y + 6), 0, 2)
+    for x in (25, 100, 160, 222, 284, 346, 408, 470):
+        slope = round(6 * (x - 25) / 445)
+        cv2.line(gray, (x, 170 + slope), (x, 273 + slope), 0, 2)
+    label = _block([(36, "Значения"), (110, "| 3 4 5")], 234)
+    after = _block([(32, "Следующий абзац")], 304)
+    root = ContainerUnit(children=[label, after])
+    answers = iter(["Номер", "4", "5", "", "", "7", "8", "9", "Значение", "-2°", "3°", "-½°", "0°", "4°", "-11°"])
+    monkeypatch.setattr(numeric_grid, "read_crop", lambda *a, **kw: (next(answers), 88))
+
+    audit = numeric_grid.recover_numeric_grids(KnowledgeDocument(root_containers=[root]), gray, (WIDTH, HEIGHT))
+
+    table, = [node for node in root.children if isinstance(node, TableBlock)]
+    assert audit[0]["inserted"]
+    assert (table.row_count, table.column_count) == (2, 7)
+    assert [block_text(cell.content[0]) for cell in table.grid[0]] == ["Номер.", "4", "5", "", "7", "8", "9"]
+    assert _table_cell(table.grid[0][3])["ocr_unread"] is True
+    assert [block_text(cell.content[0]) for cell in table.grid[1]][1:4] == ["−2°", "3°", "−½°"]
+    assert table.grid[0][1].visual_layout.bounding_box.y1 <= table.grid[1][1].visual_layout.bounding_box.y0
+    assert label.is_tombstoned and not after.is_tombstoned
