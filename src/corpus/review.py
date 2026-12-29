@@ -275,25 +275,27 @@ def _positioned_region_lines(unit: dict, region: list[int]) -> list[_RegionLine]
             if len(box) != 4 or intersection(box, region) * 10 < area(box) * 9:
                 continue
             positioned = [{"text": line["text"], "bbox": line["bbox"]}]
-        # Decide once for the whole line. A cut may leave the tails of
-        # the preceding line visible or clip the descenders of this one.
-        upper = median((3 * w["bbox"][1] + w["bbox"][3]) / 4 for w in positioned) * 1_000_000
-        if not region[1] <= upper < region[3]:
-            continue
         words = []
         for word in positioned:
             left = round(word["bbox"][0] * 1_000_000)
             right = round(word["bbox"][2] * 1_000_000)
-            if 2 * region[0] <= left + right < 2 * region[2]:
+            if (2 * region[0] <= left + right < 2 * region[2]
+                    and 2 * (region[2] - region[0]) >= right - left):
                 words.append(word)
         if words:
+            # Decide where this line starts using only its words inside
+            # the horizontal crop. On a sloping scan a short region near
+            # either end can sit above or below the rest of the line.
+            upper = median((3 * w["bbox"][1] + w["bbox"][3]) / 4 for w in words) * 1_000_000
+            if not region[1] <= upper < region[3]:
+                continue
             end = words[-1]["text"].rstrip("»”\"')]")
             out.append(_RegionLine(
                 positioned_text(words),
                 min(word["bbox"][0] for word in words) * 1_000_000,
-                median(word["bbox"][1] for word in positioned) * 1_000_000,
+                median(word["bbox"][1] for word in words) * 1_000_000,
                 max(word["bbox"][2] for word in words) * 1_000_000,
-                median(word["bbox"][3] for word in positioned) * 1_000_000,
+                median(word["bbox"][3] for word in words) * 1_000_000,
                 words[-1] is positioned[-1] and end.endswith((".", ";", "?", "!", "…")),
             ))
     return out

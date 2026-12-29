@@ -62,6 +62,7 @@ _FIGURE_ASIDE = re.compile(
 )
 _INLINE_ASSIGNMENT = re.compile(r"(?<!\w)[a-zа-яα-ω][0-9₀-₉]{0,2}[*′']?\s*[=≈≥≤<>]\s*[+−-]?\s*\d", re.I)
 _STANDARD_HEADER = re.compile(r"^(?:государственный|межгосударственный|национальный) стандарт\b", re.I)
+_FRAMED_FOLIO = re.compile(r"[-–—]\s*\d{1,4}\s*[-–—]")
 
 
 def _standard_masthead(lines: list[dict]) -> tuple[int, int] | None:
@@ -245,6 +246,17 @@ def _accept_spread_page(side, detail):
     return len(before) < 5 or len(before & _exercise_numbers(detail)) >= .96 * len(before)
 
 
+def _keep_uncovered_folios(side, detail):
+    top, bottom = [], []
+    for line in side:
+        x0, y0, x1, y1 = line["bbox"]
+        if (x1 - x0 <= 160 and y1 - y0 <= 40 and (y1 <= 90 or y0 >= 910)
+                and _FRAMED_FOLIO.fullmatch(line["text"].strip())
+                and not _covered_ocr_lines([line], detail)):
+            (top if y1 <= 90 else bottom).append(line)
+    return [*top, *detail, *bottom]
+
+
 def _spread_angle(lines, height, width):
     slopes = []
     for line in lines:
@@ -282,7 +294,7 @@ def _math_spread(path, page, region, lines, cut, *, equations=True, image_shape=
         if angle and not _accept_spread_page(side, detail):
             detail = _remap_ocr_lines(_try_math_ocr(image, side, equations=equations), start, end)
         if _accept_spread_page(side, detail):
-            recognized.extend(detail)
+            recognized.extend(_keep_uncovered_folios(side, detail))
             improved += 1
         else:
             recognized.extend(side)

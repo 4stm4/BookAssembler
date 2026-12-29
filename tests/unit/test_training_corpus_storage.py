@@ -112,6 +112,22 @@ def test_reprocessed_region_compares_only_words_inside_its_original_rectangle():
     assert other["text"] == "outside"
 
 
+def test_reprocessed_region_uses_the_local_position_on_a_sloping_line():
+    unit = positioned_unit("slope", "first second third word", .396, .464, left=.1, right=.85)
+    unit["line_geometry"][0]["source_words"] = [
+        {"text": text, "bbox": [x, top, x + .08, top + .018]}
+        for text, x, top in (("first", .1, .446), ("second", .3, .430),
+                             ("third", .5, .414), ("word", .75, .396))
+    ]
+    neighbor = positioned_unit("neighbor", "unrelated", .374, .392, left=.75, right=.83)
+    broad = positioned_unit("broad", "stray", .396, .414, left=.61, right=.94)
+    anchor = {"unit_id": "saved", "refs": [{"bbox": [730_000, 395_000, 850_000, 410_000]}],
+              "gold": {"text": "word", "reviewer": "independent"}}
+    evidence, = reprocessed_evidence({"units": [broad, neighbor, unit], "reprocessed_gold": [anchor]})
+    assert evidence["text"] == "word"
+    assert evidence["reprocessed_unit_ids"] == ["slope"]
+
+
 def test_reprocessed_figure_exercise_keeps_the_exclusion_reason():
     anchor = {"unit_id": "saved", "refs": [{"bbox": [0, 0, 800_000, 300_000]}],
               "gold": {"text": "Read the graph.", "reviewer": "independent"}}

@@ -1,7 +1,8 @@
 import numpy as np
 
 from src.analyzers.reading_order import ReadingOrderAnalyzer
-from src.corpus.extract import CorpusOCR, _accept_spread_page, _math_spread, _reading_nodes, _requires_figure, _spread_angle
+from src.corpus.extract import (CorpusOCR, _accept_spread_page, _keep_uncovered_folios, _math_spread,
+                                _reading_nodes, _requires_figure, _spread_angle)
 from src.corpus.ocr_layout import shadowed_binding, spread_gutter, spread_regions
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
@@ -145,3 +146,12 @@ def test_figure_aside_does_not_quarantine_a_textual_explanation():
     assert not _requires_figure(aside)
     assert _requires_figure("По рисунку определите угол.")
     assert _requires_figure(aside + " Отметьте ответ на рисунке.")
+
+
+def test_spread_retry_keeps_the_folio_it_missed_without_duplicating_a_folio():
+    folio = _line("— 147 —", 675, 41, 740, 61)
+    body = _line("Printed text at the top of the leaf", 530, 115, 922, 133)
+    label = _line("123", 720, 70, 756, 88)
+    detailed_folio = _line("— 147 —", 676, 41, 744, 61)
+    assert _keep_uncovered_folios([folio, label, body], [body]) == [folio, body]
+    assert _keep_uncovered_folios([folio, label, body], [detailed_folio, body]) == [detailed_folio, body]
