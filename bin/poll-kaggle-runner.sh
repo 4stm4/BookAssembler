@@ -26,15 +26,26 @@ else
   KAG="$REPO_ROOT/.scratchpad/kag-venv/bin/kaggle"
 fi
 
+err_file="$(mktemp)"
+trap 'rm -f "$err_file"' EXIT
+
 DEADLINE=$(( $(date +%s) + TIMEOUT_SEC ))
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-  status_line="$("$KAG" kernels status "$KERNEL_ID" 2>&1 || true)"
-  echo "$(date -u +%H:%M:%S) $status_line"
-  case "$status_line" in
-    *RUNNING*) exit 0 ;;
-    *COMPLETE*) exit 0 ;;
-    *ERROR*|*CANCEL*) exit 1 ;;
-  esac
+  status_err=""
+  : > "$err_file"
+  if status_line="$("$KAG" kernels status "$KERNEL_ID" 2>"$err_file")"; then
+    echo "$(date -u +%H:%M:%S) $status_line"
+    if printf '%s\n' "$status_line" | grep -Eqi '(has status "|status:[[:space:]]*"?)(KernelWorkerStatus\.)?(RUNNING|COMPLETE)("|$|[[:space:]])'; then
+      if ! printf '%s\n' "$status_line" | grep -Eqi '\b(INCOMPLETE|NOT RUNNING|NOT COMPLETE)\b'; then
+        exit 0
+      fi
+    elif printf '%s\n' "$status_line" | grep -Eqi '(has status "|status:[[:space:]]*"?)(KernelWorkerStatus\.)?(ERROR|CANCEL)'; then
+      exit 1
+    fi
+  else
+    status_err="$(cat "$err_file" 2>/dev/null || true)"
+    echo "$(date -u +%H:%M:%S) poll retry: ${status_err:-command failed}"
+  fi
   sleep "$INTERVAL"
 done
 echo "timeout waiting for $KERNEL_ID"

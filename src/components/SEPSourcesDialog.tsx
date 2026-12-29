@@ -68,28 +68,41 @@ export const SEPSourcesDialog: React.FC<SEPSourcesDialogProps> = ({
     }
   }, [selectedProvider, currentFolderPath, view]);
 
+  const providersReqRef = React.useRef(0);
+  const filesReqRef = React.useRef(0);
+  const isOpenRef = React.useRef(isOpen);
+  isOpenRef.current = isOpen;
+
   const loadProviders = async () => {
+    const seq = ++providersReqRef.current;
     setIsLoadingProviders(true);
     try {
       const data = await kaeApi.getSEPProviders();
-      setProviders(data);
+      if (seq === providersReqRef.current) setProviders(data);
     } catch (err: any) {
+      if (seq === providersReqRef.current) {
+        setFeedbackMsg({ type: 'error', text: err?.message || 'Не удалось загрузить провайдеры' });
+      }
       console.error('Failed to load SEP providers:', err);
     } finally {
-      setIsLoadingProviders(false);
+      if (seq === providersReqRef.current) setIsLoadingProviders(false);
     }
   };
 
   const loadFiles = async (providerId: string, path: string) => {
+    const seq = ++filesReqRef.current;
     setIsLoadingFiles(true);
     try {
       const items = await kaeApi.browseSEPProvider(providerId, path);
-      setFiles(items);
+      if (seq === filesReqRef.current) setFiles(items);
     } catch (err: any) {
+      if (seq === filesReqRef.current) {
+        setFiles([]);
+        setFeedbackMsg({ type: 'error', text: err?.message || 'Не удалось прочитать каталог' });
+      }
       console.error('Failed to browse folder:', err);
-      setFiles([]);
     } finally {
-      setIsLoadingFiles(false);
+      if (seq === filesReqRef.current) setIsLoadingFiles(false);
     }
   };
 
@@ -101,22 +114,26 @@ export const SEPSourcesDialog: React.FC<SEPSourcesDialogProps> = ({
 
   const handleImportFile = async (fileItem: SEPRemoteFile) => {
     if (!selectedProvider) return;
+    const providerId = selectedProvider.provider_id;
     setIsImporting(true);
     setFeedbackMsg(null);
     setConfirmImport(null);
     try {
-      const res = await kaeApi.importFromSEP(selectedProvider.provider_id, fileItem.file_id);
+      const res = await kaeApi.importFromSEP(providerId, fileItem.file_id);
+      if (!isOpenRef.current) return;
       if (onImportSuccess) {
         onImportSuccess(res.job_id, res.source_uri);
       }
       onClose();
     } catch (err: any) {
-      setFeedbackMsg({
-        type: 'error',
-        text: err.message || 'Ошибка импорта',
-      });
+      if (isOpenRef.current) {
+        setFeedbackMsg({
+          type: 'error',
+          text: err.message || 'Ошибка импорта',
+        });
+      }
     } finally {
-      setIsImporting(false);
+      if (isOpenRef.current) setIsImporting(false);
     }
   };
 
@@ -186,10 +203,10 @@ export const SEPSourcesDialog: React.FC<SEPSourcesDialogProps> = ({
   };
 
   const formatBytes = (bytes: number) => {
-    if (bytes === 0) return '0 B';
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
     const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
   };
 

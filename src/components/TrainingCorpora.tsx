@@ -128,6 +128,8 @@ export function TrainingCorpora() {
   const [scan, setScan] = useState('');
   const [examples, setExamples] = useState<unknown[]>([]);
   const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const issuesSeqRef = useRef(0);
 
   const api = useCallback(async <T,>(path: string, body?: unknown): Promise<T> => {
     const response = await fetch('/api/v1/corpora' + path, {
@@ -160,15 +162,19 @@ export function TrainingCorpora() {
   }, [auth]);
 
   const work = (operation: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
     setMessage('');
-    void operation().catch(error => setMessage(String(error.message ?? error)));
+    void operation()
+      .catch(error => setMessage(String(error.message ?? error)))
+      .finally(() => setBusy(false));
   };
 
   const refresh = useCallback(async () => {
     if (!auth) return;
     setRuns(await api<RunListItem[]>('/runs'));
-    if (runId) setCurrentRun(await api<Run>('/runs/' + runId));
-    if (inventoryId) setInventory(await api<Inventory>('/inventories/' + inventoryId));
+    if (runId) setCurrentRun(await api<Run>('/runs/' + encodeURIComponent(runId)));
+    if (inventoryId) setInventory(await api<Inventory>('/inventories/' + encodeURIComponent(inventoryId)));
   }, [auth, api, inventoryId, runId]);
 
   useEffect(() => {
@@ -189,7 +195,10 @@ export function TrainingCorpora() {
         await refresh();
       } catch (error) {
         if (!disposed) setMessage(String(error));
-        if (typeof error === 'object' && error !== null && 'status' in error && (error as { status?: number }).status === 401) {
+        const status = typeof error === 'object' && error !== null && 'status' in error
+          ? (error as { status?: number }).status
+          : undefined;
+        if (status === 401 || status === 404) {
           stop = true;
         }
       } finally {
@@ -206,7 +215,7 @@ export function TrainingCorpora() {
     const ref = unit.refs[0];
     let url = '';
     setScan('');
-    fetch('/api/v1/corpora/runs/' + runId + '/pages/' + ref.source_sha256 + '/' + ref.page_index,
+    fetch('/api/v1/corpora/runs/' + encodeURIComponent(runId) + '/pages/' + encodeURIComponent(ref.source_sha256) + '/' + encodeURIComponent(String(ref.page_index)),
       { headers: { 'X-KAE-Corpus-Token': auth }, signal: controller.signal })
       .then(response => {
         if (!response.ok) throw new Error('Не удалось загрузить скан');
@@ -244,7 +253,17 @@ export function TrainingCorpora() {
     setCriticalOnly(false);
   };
   const readIssues = async (at: number, onlyCritical = criticalOnly) => {
-    setIssues(await api('/runs/' + runId + '/issues?limit=30&offset=' + at + '&critical_only=' + onlyCritical));
+    const seq = ++issuesSeqRef.current;
+    const data = await api<{items: Unit[]; total: number; revision: number}>(
+      '/runs/' + encodeURIComponent(runId) + '/issues?limit=30&offset=' + at + '&critical_only=' + onlyCritical,
+    );
+    if (seq !== issuesSeqRef.current) return;
+    setPages(undefined);
+    setGold(undefined);
+    setExamples([]);
+    setUnit(undefined);
+    setPageIssue(undefined);
+    setIssues(data);
     setOffset(at);
     setCriticalOnly(onlyCritical);
   };
@@ -272,7 +291,7 @@ export function TrainingCorpora() {
   const canCorrect = Boolean(reviewer.trim() && reason.trim() && imageChecked && reviewText.trim() &&
     !drawingReviewBox && (!changedBox || (changedBox[0] < changedBox[2] && changedBox[1] < changedBox[3])));
   const download = async (release: string) => {
-    const response = await fetch('/api/v1/corpora/releases/' + release + '/download?scope=train-only',
+    const response = await fetch('/api/v1/corpora/releases/' + encodeURIComponent(release) + '/download?scope=train-only',
       { headers: { 'X-KAE-Corpus-Token': auth } });
     if (!response.ok) throw new Error('Пакет недоступен');
     const out = URL.createObjectURL(await response.blob());
@@ -415,7 +434,7 @@ export function TrainingCorpora() {
             </select>
             {run && <>
               <div className="my-4 grid grid-cols-2 gap-3 text-sm md:grid-cols-4">
-                {[['Этап', statuses[run.status]], ['Семейства / указанные издания', run.counts.works + ' / ' + run.counts.editions],
+                {[['Этап', statuses[run.status] ?? run.status], ['Семейства / указанные издания', run.counts.works + ' / ' + run.counts.editions],
                   ['Обработано листов', run.counts.processed_pages], ['Осталось листов', run.counts.remaining_pages],
                   ['Извлечено слов', run.counts.words], ['Исключено блоков', run.counts.excluded],
                   ['Ожидают сверки', run.counts.pending], ['Токены train', run.quality?.packages?.['train-only']?.tokens],
@@ -426,32 +445,43 @@ export function TrainingCorpora() {
               </div>
               <div className="flex flex-wrap gap-2">
                 <button className={button} onClick={() => work(refresh)}><RefreshCw className="inline h-4 w-4" /> Обновить</button>
-                {['queued', 'running'].includes(run.status) && <button className={button}
-                  onClick={() => work(async () => { await api('/runs/' + runId + '/pause', {}); await refresh(); })}><Pause className="inline h-4 w-4" /> Пауза</button>}
+                {['queued', 'running'].includes(run.status) && <button className={button} disabled={busy}
+                  onClick={() => work(async () => { await api('/runs/' + encodeURIComponent(runId) + '/pause', {}); await refresh(); })}><Pause className="inline h-4 w-4" /> Пауза</button>}
                 {(['paused', 'failed'].includes(run.status) ||
                   (['reviewing', 'blocked'].includes(run.status) && Boolean(run.counts.page_status.failed))) &&
-                  <button className={button}
-                  onClick={() => work(async () => { await api('/runs/' + runId + '/resume', {}); await refresh(); })}><Play className="inline h-4 w-4" /> Продолжить</button>}
-                <button className={button} onClick={() => work(() => readIssues(0, false))}><FileSearch className="inline h-4 w-4" /> Сверить блоки</button>
-                <button className={button} onClick={() => work(() => readIssues(0, true))}>Критические блоки для выпуска</button>
-                <button className={button} onClick={() => work(async () => {
-                  setPages(await api('/runs/' + runId + '/pages?status=failed'));
-                })}>Листы с ошибками</button>
-                <button className={button} onClick={() => work(async () => {
+                  <button className={button} disabled={busy}
+                  onClick={() => work(async () => { await api('/runs/' + encodeURIComponent(runId) + '/resume', {}); await refresh(); })}><Play className="inline h-4 w-4" /> Продолжить</button>}
+                <button className={button} disabled={busy} onClick={() => work(() => readIssues(0, false))}><FileSearch className="inline h-4 w-4" /> Сверить блоки</button>
+                <button className={button} disabled={busy} onClick={() => work(() => readIssues(0, true))}>Критические блоки для выпуска</button>
+                <button className={button} disabled={busy} onClick={() => work(async () => {
                   setIssues(undefined);
+                  setGold(undefined);
                   setExamples([]);
                   setUnit(undefined);
                   setPageIssue(undefined);
-                  setGold(await api('/runs/' + runId + '/assessment'));
+                  setPages(await api('/runs/' + encodeURIComponent(runId) + '/pages?status=failed'));
+                })}>Листы с ошибками</button>
+                <button className={button} disabled={busy} onClick={() => work(async () => {
+                  setIssues(undefined);
+                  setPages(undefined);
+                  setExamples([]);
+                  setUnit(undefined);
+                  setPageIssue(undefined);
+                  setGold(await api('/runs/' + encodeURIComponent(runId) + '/assessment'));
                 })}>Независимая сверка</button>
-                <button className={button} onClick={() => work(async () => {
-                  setExamples((await api<{items: unknown[]}>('/runs/' + runId + '/examples')).items);
+                <button className={button} disabled={busy} onClick={() => work(async () => {
+                  setIssues(undefined);
+                  setPages(undefined);
+                  setGold(undefined);
+                  setUnit(undefined);
+                  setPageIssue(undefined);
+                  setExamples((await api<{items: unknown[]}>('/runs/' + encodeURIComponent(runId) + '/examples')).items);
                 })}>Обучающие примеры</button>
-                {['reviewing', 'blocked', 'ready'].includes(run.status) && <button className={primary} onClick={() => work(async () => {
-                  await api('/runs/' + runId + '/validate', {}); await refresh();
+                {['reviewing', 'blocked', 'ready'].includes(run.status) && <button className={primary} disabled={busy} onClick={() => work(async () => {
+                  await api('/runs/' + encodeURIComponent(runId) + '/validate', {}); await refresh();
                 })}>Проверить выпуск</button>}
-                {run.status === 'ready' && run.quality && <button className={primary} onClick={() => work(async () => {
-                  const released = await api<{release_id: string}>('/runs/' + runId + '/releases', {
+                {run.status === 'ready' && run.quality && <button className={primary} disabled={busy} onClick={() => work(async () => {
+                  const released = await api<{release_id: string}>('/runs/' + encodeURIComponent(runId) + '/releases', {
                     expected_revision: run.revision, snapshot_id: run.quality?.snapshot_id, policy_sha256: run.quality?.policy_sha256,
                   });
                   await download(released.release_id); await refresh();
@@ -472,7 +502,7 @@ export function TrainingCorpora() {
                     setWorksheet(undefined);
                     if (file) work(async () => {
                       const body: unknown = JSON.parse(await file.text());
-                      const preview = await api<ReviewBatch>('/runs/' + run.id + '/review-batch?preview=true', body);
+                      const preview = await api<ReviewBatch>('/runs/' + encodeURIComponent(run.id) + '/review-batch?preview=true', body);
                       setWorksheet({body, preview});
                     });
                   }} />
@@ -480,8 +510,8 @@ export function TrainingCorpora() {
                 {worksheet && <span className="text-sm">
                   {worksheet.preview.replayed ? 'Решения уже применены' : `Проверено решений: ${worksheet.preview.decisions}`}
                 </span>}
-                {worksheet && !worksheet.preview.replayed && <button className={button} onClick={() => work(async () => {
-                  const applied = await api<ReviewBatch>('/runs/' + run.id + '/review-batch', worksheet.body);
+                {worksheet && !worksheet.preview.replayed && <button className={button} disabled={busy} onClick={() => work(async () => {
+                  const applied = await api<ReviewBatch>('/runs/' + encodeURIComponent(run.id) + '/review-batch', worksheet.body);
                   setWorksheet(undefined); setIssues(undefined); setPages(undefined); setGold(undefined);
                   setUnit(undefined); setPageIssue(undefined);
                   await refresh();
@@ -504,8 +534,8 @@ export function TrainingCorpora() {
               </button>)}
             </div>
             <div className="mt-2 flex gap-2 text-sm">
-              <button className={button} disabled={!offset} onClick={() => work(() => readIssues(Math.max(0, offset - 30)))}>Назад</button>
-              <button className={button} disabled={offset + 30 >= issues.total} onClick={() => work(() => readIssues(offset + 30))}>Далее</button>
+              <button className={button} disabled={busy || !offset} onClick={() => work(() => readIssues(Math.max(0, offset - 30)))}>Назад</button>
+              <button className={button} disabled={busy || offset + 30 >= issues.total} onClick={() => work(() => readIssues(offset + 30))}>Далее</button>
               <span className="self-center text-slate-400">Всего {issues.total}</span>
             </div>
           </section>}
@@ -634,30 +664,30 @@ export function TrainingCorpora() {
                         pageIssue.ocr_statuses.some(status => status !== 'blank' && status !== 'unreadable') ||
                         !reviewer.trim() || !reason.trim() || !imageChecked}
                       onClick={() => work(async () => {
-                        await api('/runs/' + runId + '/pages/' + pageIssue.source_sha256 + '/' + pageIssue.page_index + '/review',
+                        await api('/runs/' + encodeURIComponent(runId) + '/pages/' + encodeURIComponent(pageIssue.source_sha256) + '/' + encodeURIComponent(String(pageIssue.page_index)) + '/review',
                           {expected_revision: unit.revision, disposition, reviewer, reason, confirmed_against_image: true});
                         setUnit(undefined); setPageIssue(undefined);
-                        setPages(await api('/runs/' + runId + '/pages?status=failed')); await refresh();
+                        setPages(await api('/runs/' + encodeURIComponent(runId) + '/pages?status=failed')); await refresh();
                       })}>{disposition === 'blank' ? 'Пустой лист' : 'Только изображение'}</button>) : blind ?
-                    <button className={primary} disabled={!reviewer.trim() || !imageChecked ||
+                    <button className={primary} disabled={busy || !reviewer.trim() || !imageChecked ||
                       (missingMode && (!reviewText.trim() || !missingBox ||
                         missingBox[0] === missingBox[2] || missingBox[1] === missingBox[3]))}
                     onClick={() => work(async () => {
                       const body = {expected_revision: unit.revision, text: reviewText, reviewer, critical_kind: critical || null};
                       if (missingMode) {
                         const {source_sha256, page_index} = unit.refs[0];
-                        await api('/runs/' + runId + '/gold/regions',
+                        await api('/runs/' + encodeURIComponent(runId) + '/gold/regions',
                           {...body, source_sha256, page_index, bbox: missingBox, confirmed_against_image: true});
                         setMissingBox(undefined);
                       } else {
-                        await api('/runs/' + runId + '/gold', {...body, unit_id: unit.unit_id, critical_exact: imageChecked});
+                        await api('/runs/' + encodeURIComponent(runId) + '/gold', {...body, unit_id: unit.unit_id, critical_exact: imageChecked});
                       }
-                      setUnit(undefined); setGold(await api('/runs/' + runId + '/assessment')); await refresh();
+                      setUnit(undefined); setGold(await api('/runs/' + encodeURIComponent(runId) + '/assessment')); await refresh();
                     })}>{missingMode ? 'Сохранить пропуск OCR' : 'Сохранить эталон'}</button> : (['accept', 'correct', 'exclude'] as const).map(action =>
-                    <button key={action} className={button} disabled={action === 'correct' ? !canCorrect :
-                      structureChanged || drawingReviewBox || !reviewer.trim() || !reason.trim() || (action !== 'exclude' && !imageChecked)}
+                    <button key={action} className={button} disabled={busy || (action === 'correct' ? !canCorrect :
+                      structureChanged || drawingReviewBox || !reviewer.trim() || !reason.trim() || (action !== 'exclude' && !imageChecked))}
                       onClick={() => work(async () => {
-                        await api('/runs/' + runId + '/reviews', {...reviewDecision(action), expected_revision: unit.revision, reviewer});
+                        await api('/runs/' + encodeURIComponent(runId) + '/reviews', {...reviewDecision(action), expected_revision: unit.revision, reviewer});
                         setUnit(undefined); await readIssues(offset); await refresh();
                       })}>{({accept: 'Подтвердить', correct: 'Исправить', exclude: 'Исключить'})[action]}</button>)}
                 </div>

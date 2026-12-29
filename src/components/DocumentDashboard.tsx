@@ -30,30 +30,44 @@ export const DocumentDashboard: React.FC<DocumentDashboardProps> = ({
   onOpenGraph,
 }) => {
   const [documents, setDocuments] = useState<KAEDocumentItem[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     const fetchDocs = async () => {
       try {
         const res = await fetch('/api/v1/documents');
-        if (res.ok) {
-          const data = await res.json();
-          setDocuments(data.map((d: any) => ({
-            job_id: d.job_id,
-            title: d.title || 'Untitled',
-            source_uri: d.source_uri || '',
-            status: d.status || 'UNKNOWN',
-            progress: d.status === 'COMPLETED' ? 1.0 : (d.progress ?? 0),
-            created_at: d.created_at || '',
-            updated_at: d.updated_at || '',
-            node_count: d.node_count || 0,
-            confidence_avg: d.confidence_avg,
-          })));
+        if (!res.ok) {
+          if (!cancelled) setLoadError(`Не удалось загрузить документы (HTTP ${res.status})`);
+          return;
         }
+        const data = await res.json();
+        if (!Array.isArray(data)) {
+          if (!cancelled) setLoadError('Некорректный ответ сервера');
+          return;
+        }
+        if (cancelled) return;
+        setLoadError(null);
+        setDocuments(data.map((d: any) => ({
+          job_id: String(d.job_id ?? ''),
+          title: d.title || 'Untitled',
+          source_uri: d.source_uri || '',
+          status: d.status || 'UNKNOWN',
+          stage: d.stage,
+          progress: d.status === 'COMPLETED' ? 1.0 : (d.progress ?? 0),
+          created_at: d.created_at || '',
+          updated_at: d.updated_at || '',
+          node_count: d.node_count || 0,
+          confidence_avg: d.confidence_avg,
+        })));
       } catch (err) {
+        if (!cancelled) setLoadError('Ошибка сети при загрузке документов');
         console.warn('Failed to fetch documents:', err);
       }
     };
     fetchDocs();
+    return () => { cancelled = true; };
   }, []);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -61,9 +75,10 @@ export const DocumentDashboard: React.FC<DocumentDashboardProps> = ({
   const [isSepDialogOpen, setIsSepDialogOpen] = useState(false);
 
   const filteredDocs = documents.filter((doc) => {
+    const q = searchQuery.toLowerCase();
     const matchesSearch =
-      doc.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      doc.job_id.toLowerCase().includes(searchQuery.toLowerCase());
+      (doc.title || '').toLowerCase().includes(q) ||
+      (doc.job_id || '').toLowerCase().includes(q);
     const matchesStatus = statusFilter === 'ALL' || doc.status === statusFilter;
     return matchesSearch && matchesStatus;
   });
@@ -160,6 +175,12 @@ export const DocumentDashboard: React.FC<DocumentDashboardProps> = ({
         </div>
       </div>
 
+      {loadError && (
+        <div className="px-4 py-2.5 rounded-xl bg-red-950/40 border border-red-800/40 text-xs text-red-300">
+          {loadError}
+        </div>
+      )}
+
       {/* Document Cards List */}
       <div className="grid grid-cols-1 gap-4">
         {filteredDocs.map((doc) => (
@@ -224,13 +245,20 @@ export const DocumentDashboard: React.FC<DocumentDashboardProps> = ({
                   <ChevronRight className="w-3.5 h-3.5" />
                 </button>
                 <button
+                  disabled={deletingId === doc.job_id}
                   onClick={async () => {
-                    if (confirm(`Удалить "${doc.title}"?`)) {
+                    if (!confirm(`Удалить "${doc.title}"?`)) return;
+                    setDeletingId(doc.job_id);
+                    try {
                       await kaeApi.deleteJob(doc.job_id);
                       setDocuments(prev => prev.filter(d => d.job_id !== doc.job_id));
+                    } catch (err: any) {
+                      setLoadError(err?.message || 'Не удалось удалить документ');
+                    } finally {
+                      setDeletingId(null);
                     }
                   }}
-                  className="px-2 py-2 bg-red-900/30 hover:bg-red-800/50 text-red-400 hover:text-red-300 rounded-xl text-xs transition-colors border border-red-800/30"
+                  className="px-2 py-2 bg-red-900/30 hover:bg-red-800/50 text-red-400 hover:text-red-300 rounded-xl text-xs transition-colors border border-red-800/30 disabled:opacity-40"
                   title="Удалить документ"
                 >
                   <Trash2 className="w-3.5 h-3.5" />

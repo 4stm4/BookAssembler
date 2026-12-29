@@ -21,6 +21,14 @@ set -euo pipefail
 : "${KAE_MANAGER_URL:?set KAE_MANAGER_URL}"
 : "${KAE_RUNNER_TOKEN:?set KAE_RUNNER_TOKEN}"
 
+case "$KAE_MANAGER_URL" in
+  https://*) ;;
+  *)
+    echo "error: KAE_MANAGER_URL must use https://" >&2
+    exit 1
+    ;;
+esac
+
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC_DIR="$REPO_ROOT/colab/kaggle-runner"
 STAGE="$(mktemp -d)"
@@ -37,8 +45,6 @@ nb_path = pathlib.Path(os.environ["KAE_STAGE_NB"])
 replacements = {
     "'__KAE_MANAGER_URL__'": repr(os.environ["KAE_MANAGER_URL"]),
     "'__KAE_RUNNER_TOKEN__'": repr(os.environ["KAE_RUNNER_TOKEN"]),
-    "__KAE_MANAGER_URL__": repr(os.environ["KAE_MANAGER_URL"])[1:-1],
-    "__KAE_RUNNER_TOKEN__": repr(os.environ["KAE_RUNNER_TOKEN"])[1:-1],
 }
 pattern = re.compile("|".join(re.escape(k) for k in replacements))
 

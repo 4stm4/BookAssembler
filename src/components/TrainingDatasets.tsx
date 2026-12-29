@@ -76,9 +76,13 @@ export function TrainingDatasets({ documentId }: { documentId: string | null }) 
   const change = (patch: Partial<DatasetConfig>) => setConfig(prev => ({ ...prev, ...patch }));
   const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+  const selectedRunRef = React.useRef<string | undefined>(undefined);
+  selectedRunRef.current = run?.id;
+  const inflightSectionsRef = React.useRef<Set<string>>(new Set());
+
   useEffect(() => {
     void Promise.all([kaeApi.listDocuments(), sftApi.models(), sftApi.list()]).then(([docs, providers, list]) => {
-      setDocuments(docs.filter((d: Imported) => d.status === 'COMPLETED' && d.source_uri.toLowerCase().endsWith('.pdf')));
+      setDocuments(docs.filter((d: Imported) => d.status === 'COMPLETED' && (d.source_uri ?? '').toLowerCase().endsWith('.pdf')));
       setModels(providers.models);
       setConfig(prev => ({ ...prev, model: prev.model || providers.models.find(m => m.toLowerCase().startsWith('gemma')) || providers.models[0] || '' }));
       setRuns(list.datasets);
@@ -87,14 +91,19 @@ export function TrainingDatasets({ documentId }: { documentId: string | null }) 
 
   useEffect(() => {
     for (const id of new Set(config.sources.map(source => source.document_id).filter(Boolean))) {
-      if (sections[id]) continue;
-      void sftApi.sections(id).then(result => setSections(prev => ({ ...prev, [id]: result.sections })))
-        .catch(error => { setMessage(errorMessage(error)); setSections(prev => ({ ...prev, [id]: [] })); });
+      if (sections[id] || inflightSectionsRef.current.has(id)) continue;
+      inflightSectionsRef.current.add(id);
+      void sftApi.sections(id)
+        .then(result => setSections(prev => ({ ...prev, [id]: result.sections })))
+        .catch(error => { setMessage(errorMessage(error)); setSections(prev => ({ ...prev, [id]: [] })); })
+        .finally(() => { inflightSectionsRef.current.delete(id); });
     }
   }, [config.sources, sections]);
 
   const inspect = async (id: string) => {
+    selectedRunRef.current = id;
     const [item, result] = await Promise.all([sftApi.get(id), sftApi.examples(id)]);
+    if (selectedRunRef.current !== id) return;
     setRun(item);
     setExamples(result.examples);
     setErrors(result.unit_errors);
@@ -104,8 +113,24 @@ export function TrainingDatasets({ documentId }: { documentId: string | null }) 
   useEffect(() => {
     if (!run?.id || !active) return;
     const id = run.id;
-    const timer = window.setInterval(() => { void inspect(id).catch(error => setMessage(errorMessage(error))); }, 2500);
-    return () => window.clearInterval(timer);
+    let cancelled = false;
+    let timer: number | undefined;
+    const tick = async () => {
+      try {
+        await inspect(id);
+      } catch (error) {
+        if (!cancelled) setMessage(errorMessage(error));
+      } finally {
+        if (!cancelled && selectedRunRef.current === id) {
+          timer = window.setTimeout(() => void tick(), 2500);
+        }
+      }
+    };
+    timer = window.setTimeout(() => void tick(), 2500);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
   }, [run?.id, active]);
 
   const act = async (op: () => Promise<void>) => {

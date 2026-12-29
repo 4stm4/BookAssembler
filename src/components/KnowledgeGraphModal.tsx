@@ -24,34 +24,51 @@ export const KnowledgeGraphModal: React.FC<KnowledgeGraphModalProps> = ({
 }) => {
   const [graphData, setGraphData] = useState<GraphVisualizationData | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'knowledge' | 'reading'>('knowledge');
+  const reqSeqRef = React.useRef(0);
 
   useEffect(() => {
     if (isOpen && jobId) {
+      setGraphData(null);
+      setLoadError(null);
       loadGraph(jobId);
+    } else if (!isOpen) {
+      reqSeqRef.current += 1;
+      setGraphData(null);
+      setLoadError(null);
     }
   }, [isOpen, jobId]);
 
   const loadGraph = async (id: string) => {
+    const seq = ++reqSeqRef.current;
     setIsLoading(true);
     try {
       const data = await kaeApi.getGraphData(id);
-      setGraphData(data);
-    } catch (err) {
+      if (seq === reqSeqRef.current) {
+        setGraphData(data);
+        setLoadError(null);
+      }
+    } catch (err: any) {
+      if (seq === reqSeqRef.current) {
+        setGraphData(null);
+        setLoadError(err?.message || 'Не удалось загрузить граф');
+      }
       console.warn('Failed to load graph data:', err);
     } finally {
-      setIsLoading(false);
+      if (seq === reqSeqRef.current) setIsLoading(false);
     }
   };
 
   if (!isOpen) return null;
 
-  const entityMap = new Map(
-    graphData?.knowledge_graph.entities.map((e) => [e.id, e]) ?? []
-  );
+  const kgEntities = graphData?.knowledge_graph?.entities ?? [];
+  const kgEdges = graphData?.knowledge_graph?.edges ?? [];
+  const rgEdges = graphData?.reading_graph?.edges ?? [];
+  const entityMap = new Map(kgEntities.map((e) => [e.id, e]));
 
-  const rgEdgesByTrack = new Map<string, typeof graphData extends null ? never : NonNullable<typeof graphData>['reading_graph']['edges']>();
-  for (const edge of graphData?.reading_graph.edges ?? []) {
+  const rgEdgesByTrack = new Map<string, typeof rgEdges>();
+  for (const edge of rgEdges) {
     const list = rgEdgesByTrack.get(edge.track) ?? [];
     list.push(edge);
     rgEdgesByTrack.set(edge.track, list);
@@ -84,7 +101,7 @@ export const KnowledgeGraphModal: React.FC<KnowledgeGraphModalProps> = ({
               activeTab === 'knowledge' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-white hover:bg-slate-800'
             }`}
           >
-            Граф знаний ({graphData?.knowledge_graph.entities.length ?? 0} сущн.)
+            Граф знаний ({kgEntities.length} сущн.)
           </button>
           <button
             onClick={() => setActiveTab('reading')}
@@ -92,7 +109,7 @@ export const KnowledgeGraphModal: React.FC<KnowledgeGraphModalProps> = ({
               activeTab === 'reading' ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-white hover:bg-slate-800'
             }`}
           >
-            Граф чтения ({graphData?.reading_graph.edges.length ?? 0} рёбер)
+            Граф чтения ({rgEdges.length} рёбер)
           </button>
         </div>
 
@@ -110,11 +127,11 @@ export const KnowledgeGraphModal: React.FC<KnowledgeGraphModalProps> = ({
                   <div className="text-[11px] font-sans font-semibold uppercase tracking-wider text-slate-400 mb-3">
                     Сущности Knowledge Graph
                   </div>
-                  {graphData.knowledge_graph.entities.length === 0 ? (
+                  {kgEntities.length === 0 ? (
                     <div className="text-slate-500 text-center py-4">Нет сущностей</div>
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {graphData.knowledge_graph.entities.map((entity) => (
+                      {kgEntities.map((entity) => (
                         <div
                           key={entity.id}
                           className="p-3.5 bg-slate-950 border border-slate-800 rounded-xl space-y-1"
@@ -137,10 +154,10 @@ export const KnowledgeGraphModal: React.FC<KnowledgeGraphModalProps> = ({
 
                 <div>
                   <div className="text-[11px] font-sans font-semibold uppercase tracking-wider text-slate-400 mb-3">
-                    Связи ({graphData.knowledge_graph.edges.length})
+                    Связи ({kgEdges.length})
                   </div>
                   <div className="space-y-2">
-                    {graphData.knowledge_graph.edges.map((edge, idx) => {
+                    {kgEdges.map((edge, idx) => {
                       const srcName = entityMap.get(edge.source_id)?.name ?? edge.source_id.slice(0, 8);
                       const tgtName = entityMap.get(edge.target_id)?.name ?? edge.target_id.slice(0, 8);
                       return (
@@ -197,6 +214,8 @@ export const KnowledgeGraphModal: React.FC<KnowledgeGraphModalProps> = ({
                 )}
               </div>
             )
+          ) : loadError ? (
+            <div className="text-center py-8 text-rose-400">{loadError}</div>
           ) : (
             <div className="text-center py-8 text-slate-500">Данные графа недоступны</div>
           )}

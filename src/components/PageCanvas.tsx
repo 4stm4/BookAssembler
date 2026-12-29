@@ -166,7 +166,7 @@ const PageCanvas: React.FC<{
       >
         {showScan && (
           <img
-            src={`/api/v1/jobs/${jobId}/page-image/${pageIndex}`}
+            src={`/api/v1/jobs/${encodeURIComponent(jobId)}/page-image/${encodeURIComponent(String(pageIndex))}`}
             alt=""
             className="absolute inset-0 w-full h-full object-fill opacity-40"
           />

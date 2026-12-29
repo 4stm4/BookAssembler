@@ -14,10 +14,13 @@ RUN npm run lint && npm run build
 
 FROM python:3.13-slim-bookworm AS runtime
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl ca-certificates && \
-    curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
-    apt-get install -y --no-install-recommends nodejs && \
+# Reuse Node 22 + npm directly from the frontend stage (no curl | bash).
+COPY --from=frontend /usr/local/bin/node /usr/local/bin/node
+COPY --from=frontend /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
+    ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && \
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates libstdc++6 && \
+    node --version && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # RFC 0012 §3.3: XeLaTeX toolchain for target-document assembly
@@ -60,6 +63,9 @@ ENV KAE_SPAWN_BACKEND=0
 
 EXPOSE 3000
 EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD node -e "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"
 
 # Both servers, each stopping the container when it stops (see the script).
 CMD ["bash", "bin/docker-entrypoint.sh"]
