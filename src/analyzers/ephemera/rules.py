@@ -45,10 +45,35 @@ def margin_line(lines: List[Dict[str, Any]], text: str, body: float) -> bool:
 
 
 def _folio(lines: List[Dict[str, Any]]) -> bool:
+    # Group lines that share a visual row (overlapping y-intervals on the same
+    # page): a running head and its page number can be emitted as two separate
+    # entries on one baseline (signetics8080_20.pdf), whereas unrelated stacked
+    # lines must never form a fake horizontal gap.
+    rows: List[List[Dict[str, Any]]] = []
     for line in lines:
-        words = sorted((w for w in (line.get("words") or [])), key=lambda w: w[0])
+        box = line.get("box")
+        if not box or len(box) < 4:
+            continue
+        placed = False
+        for row in rows:
+            ref = row[0]
+            rbox = ref["box"]
+            if ref.get("page") != line.get("page"):
+                continue
+            overlap = min(box[3], rbox[3]) - max(box[1], rbox[1])
+            min_h = min(box[3] - box[1], rbox[3] - rbox[1])
+            if min_h > 0 and overlap > 0.3 * min_h:
+                row.append(line)
+                placed = True
+                break
+        if not placed:
+            rows.append([line])
+
+    for row in rows:
+        words = sorted((w for l in row for w in (l.get("words") or [])), key=lambda w: w[0])
         if len(words) < 2:
             continue
+        line = row[0]
         pw, ph = line.get("page_pt") or (1.0, 1.0)
         if not pw or pw <= 0:
             continue
