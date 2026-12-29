@@ -12,7 +12,7 @@ import logging
 import os
 import threading
 from collections import OrderedDict
-from typing import Any, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Tuple
 
 log = logging.getLogger(__name__)
 
