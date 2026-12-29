@@ -169,7 +169,7 @@ def _materialise(
     conf = _CONF_HEADING if toc.heading is not None else _CONF_SHAPE
 
     container = ContainerUnit(
-        id=derive_composite_id("toc-container", *(blocks[b][0].id for b in content_blocks)),
+        id=derive_composite_id("toc-container", *(blocks[b][0].id for b in sorted(content_blocks))),
         title=toc.heading.text if toc.heading is not None else _DEFAULT_TITLE,
         level=parent.level + 1,
         semantic_type="toc",

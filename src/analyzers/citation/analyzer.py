@@ -15,6 +15,7 @@ from src.graph.knowledge_graph import (
     RelationType,
 )
 from src.graph.reading_graph import ReadingGraph
+from src.krm.identity import derive_composite_id
 from src.krm.models import (
     BibEntryBlock,
     ContainerUnit,
@@ -79,6 +80,7 @@ class CitationLinkerAnalyzer(BaseAnalyzer):
                 self._collect_bibs(child, kg, bib_map, bib_blocks)
             elif isinstance(child, BibEntryBlock) and not child.is_tombstoned:
                 entity = KGEntityNode(
+                    id=derive_composite_id("kg-bib", child.cite_key or child.id),
                     name=child.title or child.raw_text[:60],
                     entity_type=EntityType.BIBLIOGRAPHY_CITE,
                     canonical_name=child.cite_key,

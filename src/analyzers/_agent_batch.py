@@ -33,9 +33,16 @@ def run_bounded(
     pending: Dict[Any, int] = {}
     nxt = 0
 
-    with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+    effective_concurrency = max(1, concurrency)
+    if budget < 0:
+        log.warning("%s: negative failure budget (%d) — skipping %d item(s)", label, budget, len(items))
+        return {}, 0
+    if concurrency <= 0:
+        log.warning("%s: non-positive concurrency (%d) clamped to 1", label, concurrency)
+
+    with ThreadPoolExecutor(max_workers=effective_concurrency) as pool:
         while True:
-            while (len(pending) < concurrency and nxt < len(items)
+            while (len(pending) < effective_concurrency and nxt < len(items)
                    and failures <= budget):
                 pending[pool.submit(work, items[nxt])] = nxt
                 nxt += 1

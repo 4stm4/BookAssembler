@@ -9,6 +9,7 @@ from src.analyzers.base import (
 )
 from src.graph.knowledge_graph import EntityType, KGEntityNode, KnowledgeGraph, RelationType
 from src.graph.reading_graph import ReadingGraph
+from src.krm.identity import derive_composite_id
 from src.krm.models import (
     BaseKRMNode,
     ContainerUnit,
@@ -59,6 +60,7 @@ class EntityExtractorAnalyzer(BaseAnalyzer):
 
                     if cache_key not in entity_cache:
                         entity = KGEntityNode(
+                            id=derive_composite_id("kg-entity", entity_type.value, canonical),
                             name=name,
                             entity_type=entity_type,
                             canonical_name=canonical,

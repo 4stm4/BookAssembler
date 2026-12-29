@@ -255,23 +255,19 @@ class PdfSourceAdapter(BaseSourceAdapter):
         try:
             if stream is None:
                 raise SourceAdapterParseError("Input stream is None")
-            # For file-like objects with a name attribute, open directly via path
-            file_path = getattr(stream, "name", None)
-            if file_path:
-                try:
-                    pdf_doc = fitz.open(file_path)
-                except Exception as e:
-                    raise SourceAdapterParseError(f"PyMuPDF failed to open PDF: {e}") from e
-                source_sha256 = sha256_file(file_path)
-            else:
-                raw_bytes = stream.read()
-                if not isinstance(raw_bytes, bytes):
-                    raise SourceAdapterParseError("Stream read did not return bytes")
-                try:
-                    pdf_doc = fitz.open(stream=raw_bytes, filetype="pdf")
-                except Exception as e:
-                    raise SourceAdapterParseError(f"PyMuPDF failed to open PDF: {e}") from e
-                source_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            # Always read from the stream once so parsing and SHA-256 operate on
+            # the exact same bytes (no stream.name trust or TOCTOU window).
+            max_pdf_bytes = int(os.environ.get("KAE_MAX_PDF_BYTES", str(512 * 1024 * 1024)))
+            raw_bytes = stream.read(max_pdf_bytes + 1)
+            if not isinstance(raw_bytes, bytes):
+                raise SourceAdapterParseError("Stream read did not return bytes")
+            if len(raw_bytes) > max_pdf_bytes:
+                raise SourceAdapterParseError("PDF input exceeds maximum allowed size")
+            try:
+                pdf_doc = fitz.open(stream=raw_bytes, filetype="pdf")
+            except Exception as e:
+                raise SourceAdapterParseError(f"PyMuPDF failed to open PDF: {e}") from e
+            source_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         except SourceAdapterParseError:
             raise
         except Exception as e:

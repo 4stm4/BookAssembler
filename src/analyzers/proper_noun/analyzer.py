@@ -15,6 +15,7 @@ from src.graph.knowledge_graph import (
     RelationType,
 )
 from src.graph.reading_graph import ReadingGraph
+from src.krm.identity import derive_composite_id
 from src.krm.models import (
     ContainerUnit,
     KnowledgeDocument,
@@ -80,6 +81,7 @@ class ProperNounExtractorAnalyzer(BaseAnalyzer):
                         eid = seen[canonical]
                     else:
                         entity = KGEntityNode(
+                            id=derive_composite_id("kg-entity", etype.value, canonical),
                             name=name,
                             entity_type=etype,
                             canonical_name=canonical,

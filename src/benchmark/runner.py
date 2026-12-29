@@ -221,12 +221,14 @@ class BenchmarkRunner:
                             elif isinstance(data, str):
                                 expected_text = data
                     except Exception as exc:
-                        log.debug("Expected benchmark fixture could not be read (%s)", type(exc).__name__)
+                        log.warning("Expected benchmark fixture %s could not be read (%s)", candidate, type(exc).__name__)
+                        raise ValueError(f"Corrupt benchmark fixture '{candidate}': {exc}") from exc
                 else:
                     try:
                         expected_text = candidate.read_text(encoding="utf-8").strip()
                     except Exception as exc:
-                        log.debug("Expected benchmark fixture could not be read (%s)", type(exc).__name__)
+                        log.warning("Expected benchmark fixture %s could not be read (%s)", candidate, type(exc).__name__)
+                        raise ValueError(f"Corrupt benchmark fixture '{candidate}': {exc}") from exc
                 break
 
         # 2. Load Expected Table
@@ -244,7 +246,8 @@ class BenchmarkRunner:
                         if isinstance(data, dict):
                             expected_table = data
                 except Exception as exc:
-                    log.debug("Expected benchmark fixture could not be read (%s)", type(exc).__name__)
+                    log.warning("Expected benchmark fixture %s could not be read (%s)", candidate, type(exc).__name__)
+                    raise ValueError(f"Corrupt benchmark fixture '{candidate}': {exc}") from exc
                 break
 
         # 3. Load Expected Graph Edges
@@ -264,7 +267,8 @@ class BenchmarkRunner:
                         elif isinstance(data, list):
                             expected_edges = data
                 except Exception as exc:
-                    log.debug("Expected benchmark fixture could not be read (%s)", type(exc).__name__)
+                    log.warning("Expected benchmark fixture %s could not be read (%s)", candidate, type(exc).__name__)
+                    raise ValueError(f"Corrupt benchmark fixture '{candidate}': {exc}") from exc
                 break
 
         # 4. Extract Actual Text, Tables, and Edges

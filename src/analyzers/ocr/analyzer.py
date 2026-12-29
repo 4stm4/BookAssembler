@@ -139,7 +139,9 @@ class OCRAnalyzer(BaseAnalyzer):
         pages = [page_of(node) for node, _ in targets]
         budget = max(MIN_FAILURE_BUDGET, int(len(targets) * FAILURE_BUDGET_RATIO))
         agents = getattr(self, "_ocr_agents", None) or [(host, model, kind)]
+        import threading
         self._page_image_sizes: Dict[int, Tuple[int, int]] = {}
+        self._page_image_sizes_lock = threading.Lock()
 
         def _run_one(item: Tuple[int, Optional[int]]) -> str:
             idx, pg = item
@@ -211,8 +213,13 @@ class OCRAnalyzer(BaseAnalyzer):
             from PIL import Image
             with Image.open(io.BytesIO(png)) as _im:
                 sizes = getattr(self, "_page_image_sizes", None)
+                lock = getattr(self, "_page_image_sizes_lock", None)
                 if isinstance(sizes, dict):
-                    sizes[page_index] = _im.size
+                    if lock is not None:
+                        with lock:
+                            sizes[page_index] = _im.size
+                    else:
+                        sizes[page_index] = _im.size
         except Exception as exc:
             log.debug("OCR page image dimensions could not be read (%s)", type(exc).__name__)
         # Task "ocr", not "vision": both run the same model, but only

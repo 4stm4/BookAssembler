@@ -1782,13 +1782,17 @@ def create_app() -> FastAPI:
                     "stage": stage,
                     "analyzer": name,
                 }
-                asyncio.run_coroutine_threadsafe(
+                fut = asyncio.run_coroutine_threadsafe(
                     pyjobkit_bridge.publish_event({
                         "event": "job_progress", "job_id": job_id,
                         "job_type": stage, "progress": current_step / total_steps,
                         "status": "RUNNING", "stage": stage,
                     }),
                     loop,
+                )
+                fut.add_done_callback(
+                    lambda f: logging.getLogger(__name__).debug("progress publish failed: %s", f.exception())
+                    if not f.cancelled() and f.exception() else None
                 )
 
             await loop.run_in_executor(
@@ -3491,7 +3495,7 @@ def create_app() -> FastAPI:
         def _save() -> None:
             with doc_lock:
                 _persist_doc(job_id, doc)
-            saved_at[0] = time.monotonic()
+                saved_at[0] = time.monotonic()
 
         def _on_progress(stats: Any) -> None:
             stage = f"Перевод: {stats.processed}/{stats.total}"
@@ -3499,10 +3503,16 @@ def create_app() -> FastAPI:
             progress_store[job_id] = {"step": stats.processed, "total": stats.total, "stage": stage}
             coro = ctx.set_progress(ratio, message=stage)
             try:
-                asyncio.run_coroutine_threadsafe(coro, loop)
+                fut = asyncio.run_coroutine_threadsafe(coro, loop)
+                fut.add_done_callback(
+                    lambda f: logging.getLogger(__name__).debug("translate progress failed: %s", f.exception())
+                    if not f.cancelled() and f.exception() else None
+                )
             except RuntimeError:
                 coro.close()
-            if time.monotonic() - saved_at[0] >= TRANSLATION_SAVE_EVERY:
+            with doc_lock:
+                should_save = time.monotonic() - saved_at[0] >= TRANSLATION_SAVE_EVERY
+            if should_save:
                 _save()
 
         async def _watch_cancel() -> None:
