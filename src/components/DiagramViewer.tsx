@@ -63,8 +63,10 @@ function PinoutPreview({ pinout, id }: { pinout: DiagramPinout; id: string }) {
   const [x0, y0, x1, y1] = pinout.body;
   const fontSize = pinout.width * .014;
   const inset = fontSize / 4;
-  const leftEnd = Math.min(...pinout.pins.filter((pin) => pin.side === 'left').map((pin) => pin.x));
-  const rightEnd = Math.max(...pinout.pins.filter((pin) => pin.side === 'right').map((pin) => pin.x));
+  const leftXs = pinout.pins.filter((pin) => pin.side === 'left').map((pin) => pin.x);
+  const rightXs = pinout.pins.filter((pin) => pin.side === 'right').map((pin) => pin.x);
+  const leftEnd = leftXs.length ? Math.min(...leftXs) : x0;
+  const rightEnd = rightXs.length ? Math.max(...rightXs) : x1;
   const marker = `url(#pinout-arrow-${id})`;
   return (
     <svg viewBox={`0 0 ${pinout.width} ${pinout.height}`} className="w-full h-auto max-h-[560px]"
@@ -111,7 +113,17 @@ function PinoutPreview({ pinout, id }: { pinout: DiagramPinout; id: string }) {
   );
 }
 
-function computeLayout(nodes: DiagramNodeItem[], edges: DiagramEdgeItem[]) {
+function computeLayout(rawNodes: DiagramNodeItem[], edges: DiagramEdgeItem[]) {
+  const seenIds = new Set<string>();
+  const nodes: DiagramNodeItem[] = [];
+  for (const n of rawNodes) {
+    if (!n || !n.id || seenIds.has(n.id)) continue;
+    seenIds.add(n.id);
+    nodes.push(n);
+  }
+  if (!nodes.length) {
+    return { pos: {}, routes: [], top: 0, width: 360, height: 160 };
+  }
   const outAdj: Record<string, string[]> = {};
   const inDeg: Record<string, number> = {};
   const kindById: Record<string, string> = {};
@@ -134,7 +146,9 @@ function computeLayout(nodes: DiagramNodeItem[], edges: DiagramEdgeItem[]) {
   const visited = new Set<string>();
   while (visited.size < nodes.length) {
     if (!queue.length) {
-      const seed = nodes.filter((n) => !visited.has(n.id)).reduce(
+      const remaining = nodes.filter((n) => !visited.has(n.id));
+      if (!remaining.length) break;
+      const seed = remaining.reduce(
         (best, item) => inDeg[item.id] < inDeg[best.id] ? item : best,
       );
       queue.push(seed.id);

@@ -42,36 +42,39 @@ export const TranslationStudio: React.FC<TranslationStudioProps> = ({
   assembleResult,
 }) => {
   const pageList = Object.values(pages).sort((a, b) => a.page_number - b.page_number);
-  const activePage = pages[currentPage] || pageList[0] || {
-    page_number: currentPage,
-    source_text: '',
-    original_translation: '',
-    autofix_translation: '',
-    manual_fixed_translation: '',
-    final_translation: '',
-    issues: [],
-    is_valid: true,
-    has_code: false,
-    has_table: false,
-    has_debug_session: false,
-  };
+  const existingPage = pages[currentPage] || pageList[0];
+  const activePage = React.useMemo<TranslationPage>(
+    () => existingPage || {
+      page_number: currentPage,
+      source_text: '',
+      original_translation: '',
+      autofix_translation: '',
+      manual_fixed_translation: '',
+      final_translation: '',
+      issues: [],
+      is_valid: true,
+      has_code: false,
+      has_table: false,
+      has_debug_session: false,
+    },
+    [existingPage, currentPage]
+  );
 
   const [activeLayer, setActiveLayer] = useState<'merged' | 'manual' | 'autofix' | 'original'>('merged');
-  const [editText, setEditText] = useState(
-    activePage.manual_fixed_translation || activePage.final_translation || activePage.original_translation || ''
-  );
+  const layerText = (page: TranslationPage, layer: 'merged' | 'manual' | 'autofix' | 'original'): string => {
+    if (layer === 'manual') return page.manual_fixed_translation || '';
+    if (layer === 'autofix') return page.autofix_translation || '';
+    if (layer === 'original') return page.original_translation || '';
+    return page.manual_fixed_translation || page.final_translation || page.autofix_translation || page.original_translation || '';
+  };
+  const [editText, setEditText] = useState(() => layerText(activePage, 'merged'));
   const [isSaved, setIsSaved] = useState(false);
 
-  // Sync state when page changes
+  // Sync state when page or selected layer changes
   React.useEffect(() => {
-    setEditText(
-      activePage.manual_fixed_translation ||
-        activePage.final_translation ||
-        activePage.original_translation ||
-        ''
-    );
+    setEditText(layerText(activePage, activeLayer));
     setIsSaved(false);
-  }, [currentPage, activePage]);
+  }, [currentPage, activePage, activeLayer]);
 
   const handleSave = () => {
     onSaveManualTranslation(currentPage, editText);
@@ -241,7 +244,7 @@ export const TranslationStudio: React.FC<TranslationStudioProps> = ({
             </div>
             <div className="flex flex-wrap gap-1.5">
               {Object.entries(glossary.terms)
-                .filter(([en]) => activePage.source_text.toLowerCase().includes(en.toLowerCase()))
+                .filter(([en]) => (activePage.source_text || '').toLowerCase().includes(en.toLowerCase()))
                 .slice(0, 8)
                 .map(([en, data]) => (
                   <span

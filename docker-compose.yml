@@ -4,6 +4,11 @@ services:
       context: .
     container_name: kae-engine
     restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     ports:
       - "3000:3000"
       # The API without the gateway's login: for this machine only.

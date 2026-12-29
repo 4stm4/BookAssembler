@@ -28,27 +28,29 @@ trap 'rm -rf "$STAGE"' EXIT
 
 cp -R "$SRC_DIR"/. "$STAGE"/
 
-# sed-подстановка placeholder'ов только в notebook — kernel-metadata.json
-# трогать не нужно (id/title там уже финальные).
-python3 - "$STAGE/runner.ipynb" "$KAE_MANAGER_URL" "$KAE_RUNNER_TOKEN" <<'PY'
-import json, sys, pathlib
-nb_path = pathlib.Path(sys.argv[1])
-url, token = sys.argv[2], sys.argv[3]
-data = json.loads(nb_path.read_text())
+# Single-pass JSON-escaped substitution via env vars (keeps secrets out of argv
+# and prevents chained replace or quote/backslash injection inside Python cells).
+KAE_STAGE_NB="$STAGE/runner.ipynb" KAE_MANAGER_URL="$KAE_MANAGER_URL" KAE_RUNNER_TOKEN="$KAE_RUNNER_TOKEN" python3 - <<'PY'
+import json, os, pathlib, re
+
+nb_path = pathlib.Path(os.environ["KAE_STAGE_NB"])
+replacements = {
+    "__KAE_MANAGER_URL__": os.environ["KAE_MANAGER_URL"],
+    "__KAE_RUNNER_TOKEN__": os.environ["KAE_RUNNER_TOKEN"],
+}
+pattern = re.compile("|".join(re.escape(k) for k in replacements))
+
+def subst(text: str) -> str:
+    return pattern.sub(lambda m: replacements[m.group(0)], text)
+
+data = json.loads(nb_path.read_text(encoding="utf-8"))
 for cell in data.get("cells", []):
     src = cell.get("source")
     if isinstance(src, list):
-        cell["source"] = [
-            s.replace("__KAE_MANAGER_URL__", url)
-             .replace("__KAE_RUNNER_TOKEN__", token)
-            for s in src
-        ]
+        cell["source"] = [subst(s) if isinstance(s, str) else s for s in src]
     elif isinstance(src, str):
-        cell["source"] = (
-            src.replace("__KAE_MANAGER_URL__", url)
-               .replace("__KAE_RUNNER_TOKEN__", token)
-        )
-nb_path.write_text(json.dumps(data, ensure_ascii=False, indent=1))
+        cell["source"] = subst(src)
+nb_path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 PY
 
 # Kaggle CLI — из env или одноразовый venv в scratchpad (правило

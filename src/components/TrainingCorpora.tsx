@@ -43,6 +43,18 @@ const blockRoles: Record<string, string> = {
   proof: 'Доказательство', example: 'Пример', remark: 'Замечание',
 };
 const button = 'rounded-lg bg-slate-800 px-3 py-2 text-sm text-slate-100 hover:bg-slate-700 disabled:opacity-40';
+
+function randomRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 const primary = 'rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-40';
 const field = 'rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100';
 const card = 'rounded-xl border border-slate-800 bg-slate-900/50 p-5';
@@ -300,7 +312,7 @@ export function TrainingCorpora() {
                 </label>)}
                 <button className={button} disabled={!rootIds.length} onClick={() => work(async () => {
                   const started = await api<{inventory_id: string}>('/inventories', {
-                    request_id: crypto.randomUUID(), roots: rootIds,
+                    request_id: randomRequestId(), roots: rootIds,
                     previous_inventory_id: inventory?.status === 'ready' ? inventory.id : null,
                   });
                   sessionStorage.setItem('corpus-inventory', started.inventory_id);
@@ -379,7 +391,7 @@ export function TrainingCorpora() {
                 </details>
                 <button className={primary} disabled={!Object.keys(selected).length || inventory?.status !== 'ready'} onClick={() => work(async () => {
                   const started = await api<{run_id: string}>('/runs', {
-                    request_id: crypto.randomUUID(), inventory_id: inventoryId, profile_id: profile,
+                    request_id: randomRequestId(), inventory_id: inventoryId, profile_id: profile,
                     window: windowSize, vocabulary_size: vocabulary,
                     selection: Object.entries(selected).map(([sha, family]) => ({
                       sha256: sha, family_id: (family.trim() || sha).slice(0, 120),

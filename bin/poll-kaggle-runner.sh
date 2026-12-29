@@ -11,7 +11,12 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-KERNEL_ID="$(python3 -c "import json; print(json.load(open('$REPO_ROOT/colab/kaggle-runner/kernel-metadata.json'))['id'])")"
+KERNEL_ID="$(KAE_KERNEL_META="$REPO_ROOT/colab/kaggle-runner/kernel-metadata.json" python3 - <<'PY'
+import json, os
+with open(os.environ["KAE_KERNEL_META"], encoding="utf-8") as fh:
+    print(json.load(fh)["id"])
+PY
+)"
 TIMEOUT_SEC="${TIMEOUT_SEC:-900}"
 INTERVAL="${INTERVAL:-20}"
 

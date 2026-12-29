@@ -68,7 +68,7 @@ export class KAEApiClient {
     providerId: string,
     fileId: string
   ): Promise<{ job_id: string; status: string; source_uri: string }> {
-    const res = await fetch(`${API_BASE}/sep/providers/${providerId}/import`, {
+    const res = await fetch(`${API_BASE}/sep/providers/${encodeURIComponent(providerId)}/import`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ file_id: fileId }),
@@ -118,7 +118,7 @@ export class KAEApiClient {
    * Fetch Knowledge Graph (KG) and Reading Graph (RG) visualization payloads
    */
   async getGraphData(jobId: string): Promise<GraphVisualizationData> {
-    const res = await fetch(`${API_BASE}/graph/${jobId}`);
+    const res = await fetch(`${API_BASE}/graph/${encodeURIComponent(jobId)}`);
     if (!res.ok) {
       throw new Error(`Failed to fetch graph data for job ${jobId}`);
     }
@@ -138,7 +138,7 @@ export class KAEApiClient {
     updated_at: string;
     error_message?: string;
   }> {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/status`);
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/status`);
     if (!res.ok) {
       throw new Error(`Failed to fetch job status: ${res.statusText || `HTTP ${res.status}`}`);
     }
@@ -184,7 +184,7 @@ export class KAEApiClient {
     providerId: string,
     folderPath = '/'
   ): Promise<SEPRemoteFile[]> {
-    const url = `${API_BASE}/sep/providers/${providerId}/browse?path=${encodeURIComponent(folderPath)}`;
+    const url = `${API_BASE}/sep/providers/${encodeURIComponent(providerId)}/browse?path=${encodeURIComponent(folderPath)}`;
     const res = await fetch(url);
     if (!res.ok) {
       throw new Error(`Failed to browse SEP provider folder: ${res.statusText || `HTTP ${res.status}`}`);
@@ -205,7 +205,7 @@ export class KAEApiClient {
    * Get parsed KRM result for a job
    */
   async getJobResult(jobId: string): Promise<any> {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/result`);
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/result`);
     if (!res.ok) throw new Error(`Failed to fetch job result: ${res.statusText}`);
     return res.json();
   }
@@ -215,13 +215,13 @@ export class KAEApiClient {
    * the assembler's; the editor reads the decision rather than recomputing it.
    */
   async getPageLayouts(jobId: string): Promise<{ job_id: string; pages: PageLayout[] }> {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/pages`);
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/pages`);
     if (!res.ok) throw new Error(`Failed to fetch page layouts: ${res.statusText}`);
     return res.json();
   }
 
   async getChunks(jobId: string): Promise<any> {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/chunks`);
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/chunks`);
     if (!res.ok) throw new Error(`Failed to fetch chunks: ${res.statusText}`);
     return res.json();
   }
@@ -234,13 +234,13 @@ export class KAEApiClient {
     stage: string;
     error?: string;
   }> {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/progress`);
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/progress`);
     if (!res.ok) throw new Error(`Failed to fetch progress: ${res.statusText}`);
     return res.json();
   }
 
   async refineNode(jobId: string, nodeId: string, mode: 'agent' | 'manual', patch?: Record<string, any>): Promise<{ status: string; node_id: string; confidence?: number; llm_result?: { type: string; confidence: number } }> {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/refine`, {
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/refine`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ node_id: nodeId, mode, patch }),
@@ -251,7 +251,7 @@ export class KAEApiClient {
 
   /** Page-level agent refine: reclassifies and rebuilds (title/table/diagram) a whole page. */
   async refinePage(jobId: string, page: number): Promise<{ status: string; page: number; role?: string; blocks?: number; refined?: number; rebuilt?: string | null }> {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/refine-page/${page}`, { method: 'POST' });
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/refine-page/${encodeURIComponent(String(page))}`, { method: 'POST' });
     if (!res.ok) throw new Error(`Failed to refine page: ${res.statusText}`);
     return res.json();
   }
@@ -279,7 +279,7 @@ export class KAEApiClient {
     agent_model?: string;
     verified?: boolean;
   }> {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/diagram/${blockId}/reconstruct`, {
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/diagram/${encodeURIComponent(blockId)}/reconstruct`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ target_lang: targetLang, force }),
@@ -296,7 +296,7 @@ export class KAEApiClient {
     targetLang = 'Russian',
     force = false,
   ): Promise<{ status: string; total: number; reconstructed: number }> {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/diagrams/reconstruct-all`, {
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/diagrams/reconstruct-all`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ target_lang: targetLang, force }),
@@ -306,7 +306,7 @@ export class KAEApiClient {
   }
 
   async translatePage(jobId: string, pageNumber: number, sourceText: string): Promise<{ translated_text: string; page_number: number }> {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/translate`, {
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/translate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ page_number: pageNumber, source_text: sourceText }),
@@ -317,7 +317,7 @@ export class KAEApiClient {
 
   /** Start a background page-by-page translation job (progress shows in the task queue). */
   async startTranslation(jobId: string, targetLang = 'Russian'): Promise<{ status: string; total_pages: number; agent?: string; model?: string }> {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}/translate/start`, {
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/translate/start`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ target_lang: targetLang }),
@@ -327,7 +327,7 @@ export class KAEApiClient {
   }
 
   async deleteJob(jobId: string): Promise<{ status: string }> {
-    const res = await fetch(`${API_BASE}/jobs/${jobId}`, { method: 'DELETE' });
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
     if (!res.ok) throw new Error(`Failed to delete: ${res.statusText}`);
     return res.json();
   }
@@ -400,7 +400,7 @@ export class KAEApiClient {
     onEvent: (event: KAEJobEvent) => void
   ): () => void {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}${API_BASE}/ws/jobs/${jobId}`;
+    const wsUrl = `${protocol}//${window.location.host}${API_BASE}/ws/jobs/${encodeURIComponent(jobId)}`;
     const socket = new WebSocket(wsUrl);
 
     socket.onmessage = (e) => {

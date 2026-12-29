@@ -17,6 +17,7 @@ import { createProxyMiddleware } from 'http-proxy-middleware';
 dotenv.config();
 
 const app = express();
+app.disable('x-powered-by');
 const PORT = 3000;
 const API_TARGET = process.env.KAE_BACKEND_URL || 'http://127.0.0.1:8000';
 
@@ -26,7 +27,31 @@ const API_TARGET = process.env.KAE_BACKEND_URL || 'http://127.0.0.1:8000';
 // book came back as a proxy error while its PDF was still being set.
 const API_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 
-app.use(cors());
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  next();
+});
+
+const ALLOWED_ORIGINS = new Set(
+  (process.env.KAE_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean),
+);
+if (ALLOWED_ORIGINS.size > 0) {
+  app.use(cors({
+    origin(origin, callback) {
+      if (!origin || ALLOWED_ORIGINS.has(origin)) {
+        callback(null, true);
+      } else {
+        callback(null, false);
+      }
+    },
+    credentials: true,
+  }));
+}
 
 // The login for the UI and the API behind it: KAE_AUTH_USER (default
 // "admin") and KAE_AUTH_PASSWORD. The browser asks once (HTTP Basic); a
@@ -87,7 +112,7 @@ function login(req: IncomingMessage): 'basic' | 'cookie' | null {
 if (process.env.KAE_LEARNING_MCP_TOKEN) {
   app.use(createProxyMiddleware({
     target: API_TARGET,
-    changeOrigin: true,
+    changeOrigin: false,
     pathFilter: pathname => pathname === '/mcp/learning',
     timeout: API_TIMEOUT_MS,
     proxyTimeout: API_TIMEOUT_MS,
@@ -103,7 +128,9 @@ if (AUTH_PASSWORD) {
       return;
     }
     if (how === 'basic') {
-      res.append('Set-Cookie', `${SESSION_COOKIE}=${issueSession()}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_S}`);
+      const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+      const secureAttr = req.secure || forwardedProto === 'https' ? '; Secure' : '';
+      res.append('Set-Cookie', `${SESSION_COOKIE}=${issueSession()}; Path=/; HttpOnly; SameSite=Strict${secureAttr}; Max-Age=${SESSION_TTL_S}`);
     }
     next();
   });
@@ -139,6 +166,24 @@ if (process.env.KAE_SPAWN_BACKEND !== '0') {
   process.on('exit', () => {
     backend.kill();
   });
+  for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+    process.on(sig, () => {
+      backend.kill(sig);
+      process.exit(0);
+    });
+  }
+}
+
+function isAllowedWsOrigin(req: IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  try {
+    const parsed = new URL(origin);
+    return parsed.host === req.headers.host;
+  } catch {
+    return false;
+  }
 }
 
 async function startServer() {
@@ -151,7 +196,22 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use((req, res, next) => {
+      let decoded = req.path || '/';
+      try {
+        decoded = decodeURIComponent(decoded);
+      } catch {
+        res.status(400).end();
+        return;
+      }
+      const normalized = path.posix.normalize(decoded).toLowerCase();
+      if (normalized === '/server.cjs' || normalized.startsWith('/server.cjs.')) {
+        res.status(404).end();
+        return;
+      }
+      next();
+    });
+    app.use(express.static(distPath, { dotfiles: 'ignore' }));
     app.get('{*path}', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
@@ -164,9 +224,20 @@ async function startServer() {
   // middleware sees: without this the browser's handshake hung unanswered.
   // Nothing else here takes one (Vite's HMR has a port of its own).
   server.on('upgrade', (req, socket, head) => {
-    if (AUTH_PASSWORD && login(req) === null) {
+    let pathname = '/';
+    try {
+      pathname = path.posix.normalize(new URL(req.url || '/', 'http://localhost').pathname);
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (!isAllowedWsOrigin(req)) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+    } else if (AUTH_PASSWORD && login(req) === null) {
       socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
-    } else if (req.url?.startsWith('/api/v1/')) {
+      socket.destroy();
+    } else if (pathname.startsWith('/api/v1/')) {
       apiProxy.upgrade(req, socket as Socket, head);
     } else {
       socket.destroy();

@@ -461,6 +461,16 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
   const [hitlEditText, setHitlEditText] = useState<string>('');
   const [isCopied, setIsCopied] = useState<boolean>(false);
   const [isSepDialogOpen, setIsSepDialogOpen] = useState<boolean>(false);
+  const wsUnsubscribeRef = React.useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (wsUnsubscribeRef.current) {
+        wsUnsubscribeRef.current();
+        wsUnsubscribeRef.current = null;
+      }
+    };
+  }, []);
 
   const handleRefineRequest = async (nodeId: string, mode: 'agent' | 'manual', patch?: Partial<KRMNode>) => {
     if (!activeJobId) return;
@@ -536,45 +546,64 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
 
   // Fetch real KRM data when job is active
   useEffect(() => {
-    if (!activeJobId) return;
+    if (!activeJobId) {
+      setKrmNodes([]);
+      setSourceText('');
+      setTargetMarkdown('');
+      setJobProgress(0);
+      return;
+    }
     let cancelled = false;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
+    setKrmNodes([]);
+    setSourceText('');
+    setTargetMarkdown('');
+    setJobProgress(0);
 
     const fetchResult = async () => {
       try {
         const res = await fetch(`/api/v1/jobs/${activeJobId}/result`);
+        if (cancelled) return;
         if (!res.ok) {
           // Job may still be processing — start polling progress
           const progRes = await fetch(`/api/v1/jobs/${activeJobId}/progress`);
+          if (cancelled) return;
           if (progRes.ok) {
             const prog = await progRes.json();
+            if (cancelled) return;
             setJobStatus(prog.status === 'COMPLETED' ? 'COMPLETED' : prog.status === 'FAILED' ? 'FAILED' : 'RUNNING');
             setJobProgress(prog.total > 0 ? prog.step / prog.total : 0);
             setJobMessage(prog.stage || 'Обработка...');
 
-            if (prog.status === 'RUNNING' && !pollTimer) {
+            if (prog.status === 'RUNNING' && !pollTimer && !cancelled) {
               pollTimer = setInterval(async () => {
                 if (cancelled) return;
                 try {
                   const p = await fetch(`/api/v1/jobs/${activeJobId}/progress`);
-                  if (!p.ok) return;
+                  if (cancelled || !p.ok) return;
                   const pd = await p.json();
+                  if (cancelled) return;
                   setJobProgress(pd.total > 0 ? pd.step / pd.total : 0);
                   setJobMessage(pd.stage || 'Обработка...');
                   if (pd.status === 'COMPLETED') {
                     setJobStatus('COMPLETED');
                     setJobMessage('Обработка завершена');
-                    if (pollTimer) clearInterval(pollTimer);
+                    if (pollTimer) {
+                      clearInterval(pollTimer);
+                      pollTimer = null;
+                    }
                     // Reload KRM data
                     const r2 = await fetch(`/api/v1/jobs/${activeJobId}/result`);
-                    if (r2.ok) {
-                      const d2 = await r2.json();
-                      if (d2.containers) setKrmNodes(d2.containers);
-                    }
+                    if (cancelled || !r2.ok) return;
+                    const d2 = await r2.json();
+                    if (!cancelled && d2.containers) setKrmNodes(d2.containers);
                   } else if (pd.status === 'FAILED') {
                     setJobStatus('FAILED');
                     setJobMessage(pd.error || 'Ошибка');
-                    if (pollTimer) clearInterval(pollTimer);
+                    if (pollTimer) {
+                      clearInterval(pollTimer);
+                      pollTimer = null;
+                    }
                   }
                 } catch {}
               }, 3000);
@@ -583,6 +612,7 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
           return;
         }
         const data = await res.json();
+        if (cancelled) return;
         if (data.containers) {
           setKrmNodes(data.containers);
         }
@@ -596,13 +626,16 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
         setSourceText(texts.join('\n\n'));
         setTargetMarkdown('');
       } catch (err) {
-        console.warn('Failed to fetch job result:', err);
+        if (!cancelled) console.warn('Failed to fetch job result:', err);
       }
     };
     fetchResult();
     return () => {
       cancelled = true;
-      if (pollTimer) clearInterval(pollTimer);
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
     };
   }, [activeJobId]);
 
@@ -720,7 +753,10 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
       if (onJobCreated) onJobCreated(res.job_id);
 
       // Connect WS for specific job
-      kaeApi.subscribeToJobWebSocket(res.job_id, (evt) => {
+      if (wsUnsubscribeRef.current) {
+        wsUnsubscribeRef.current();
+      }
+      wsUnsubscribeRef.current = kaeApi.subscribeToJobWebSocket(res.job_id, (evt) => {
         if (evt.event === 'job_progress') {
           setJobProgress(evt.progress || 0.6);
         } else if (evt.event === 'job_completed') {
@@ -738,9 +774,11 @@ export const CleanWorkspace: React.FC<CleanWorkspaceProps> = ({
   };
 
   const handleCopyTarget = () => {
-    navigator.clipboard.writeText(targetMarkdown);
-    setIsCopied(true);
-    setTimeout(() => setIsCopied(false), 2000);
+    if (!navigator.clipboard?.writeText) return;
+    navigator.clipboard.writeText(targetMarkdown).then(() => {
+      setIsCopied(true);
+      setTimeout(() => setIsCopied(false), 2000);
+    }).catch(() => {});
   };
 
   return (

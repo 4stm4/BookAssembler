@@ -106,10 +106,25 @@ export const App: React.FC = () => {
   };
 
   const handleSaveManualTranslation = (pg: number, text: string) => {
-    setTranslationPages((prev) => ({
-      ...prev,
-      [pg]: { ...prev[pg], manual_fixed_translation: text, final_translation: text },
-    }));
+    setTranslationPages((prev) => {
+      const existing = prev[pg] || {
+        page_number: pg,
+        source_text: '',
+        original_translation: '',
+        autofix_translation: '',
+        manual_fixed_translation: '',
+        final_translation: '',
+        issues: [],
+        is_valid: true,
+        has_code: false,
+        has_table: false,
+        has_debug_session: false,
+      };
+      return {
+        ...prev,
+        [pg]: { ...existing, manual_fixed_translation: text, final_translation: text },
+      };
+    });
   };
 
   const handleAssembleBook = async () => {
@@ -119,7 +134,7 @@ export const App: React.FC = () => {
     try {
       // Through the gateway, as every other call: straight to :8000 it is
       // another origin, and the backend answers no CORS preflight.
-      const res = await fetch(`/api/v1/jobs/${activeJobId}/assemble`, {
+      const res = await fetch(`/api/v1/jobs/${encodeURIComponent(activeJobId)}/assemble`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ target_lang: 'Russian' }),
