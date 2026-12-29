@@ -1,6 +1,8 @@
+import numpy as np
+
 from src.analyzers.reading_order import ReadingOrderAnalyzer
-from src.corpus.extract import CorpusOCR, _accept_spread_page, _math_spread, _reading_nodes
-from src.corpus.ocr_layout import spread_gutter, spread_regions
+from src.corpus.extract import CorpusOCR, _accept_spread_page, _math_spread, _reading_nodes, _requires_figure, _spread_angle
+from src.corpus.ocr_layout import shadowed_binding, spread_gutter, spread_regions
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
 from src.krm.models import (ContainerUnit, KnowledgeDocument, ListBlock, ListItemBlock, NormalizedRect,
@@ -100,3 +102,46 @@ def test_spread_retry_cannot_replace_answers_when_numbered_items_disappear():
     unreadable_label = {**baseline[1], "text": "The answer"}
     assert _accept_spread_page(baseline, baseline)
     assert not _accept_spread_page(baseline, [baseline[0], unreadable_label, *baseline[2:]])
+
+
+def test_shadowed_binding_recovers_fused_lines_without_cutting_printed_words():
+    gray = np.full((400, 560), 230, dtype=np.uint8)
+    gray[20:375, 274:286] = 115
+    gray[20:375, 279:281] = 82
+    left, right = [], []
+    fused = []
+    for y in range(130, 875, 43):
+        left_word = _line("Left page paragraph", 65, y, 458, y + 18)
+        right_word = _line("Right page paragraph", 536, y - 4, 935, y + 14)
+        left.append({**left_word, "source_words": [left_word]})
+        right.append({**right_word, "source_words": [right_word]})
+        fused.append({**_line("Left page paragraph Right page paragraph", 65, y - 4, 935, y + 18),
+                      "source_words": [left_word, right_word]})
+    assert spread_gutter(fused, 560, 400) is None
+    cut, split = shadowed_binding(fused, gray)
+    assert spread_regions(split, 560, 400, binding=cut) == [left, right]
+
+    rule = np.full_like(gray, 230)
+    rule[:, 280:282] = 82
+    assert shadowed_binding(fused, rule) is None
+    crossing = _line("continuous", 432, 180, 553, 198)
+    assert shadowed_binding([*fused, {**crossing, "source_words": [crossing]}], gray) is None
+
+
+def test_spread_skew_is_estimated_from_long_printed_lines():
+    def row(y, step):
+        words = [_line("слово", x, y + i * step, x + 35, y + i * step + 16)
+                 for i, x in enumerate(range(55, 450, 56))]
+        return {**_line("слово " * len(words), 55, y, 450, y + 16), "source_words": words}
+
+    slanted = [row(y, -3) for y in range(110, 810, 70)]
+    assert -3 < _spread_angle(slanted, 1900, 2500) < -2
+    assert _spread_angle([row(y, 0) for y in range(110, 810, 70)], 1900, 2500) == 0
+    assert _spread_angle(slanted[:4], 1900, 2500) == 0
+
+
+def test_figure_aside_does_not_quarantine_a_textual_explanation():
+    aside = "Проведите две прямые (обычно они на рисунке не\nпроводятся)."
+    assert not _requires_figure(aside)
+    assert _requires_figure("По рисунку определите угол.")
+    assert _requires_figure(aside + " Отметьте ответ на рисунке.")

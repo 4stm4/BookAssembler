@@ -12,6 +12,7 @@ import subprocess
 from collections import defaultdict
 from copy import copy
 from pathlib import Path
+from statistics import median
 from xml.etree.ElementTree import ParseError
 
 import cv2
@@ -34,7 +35,7 @@ from src.corpus.local_ocr import read_crop
 from src.corpus.math_layout import exercise_text, mark_exercise_lines, remove_edge_strokes
 from src.corpus.math_ocr import (has_math_layout, hocr_lines, math_repairs, merge_math_lines,
                                 positioned_math_words, reread_equations)
-from src.corpus.ocr_layout import spread_gutter, spread_regions
+from src.corpus.ocr_layout import shadowed_binding, spread_gutter, spread_regions
 from src.corpus.printed_math import (locate_unread_indices, restore_printed_math, restore_scan_indices,
                                      restore_scan_symbols)
 from src.corpus.ruled_scan import is_scan_table_caption, recover_captioned_tables
@@ -54,6 +55,11 @@ LOCAL_ANALYZERS_EXCLUDED = {
     "ProperNounExtractorAnalyzer", "CitationLinkerAnalyzer",
 }
 FIGURE_DEPENDENCY = re.compile(r"\b(?:по (?:рисунк|чертеж)|на (?:рисунк|чертеж)|см\.\s*рис\.|см\.\s*чертеж)", re.I)
+_FIGURE_ASIDE = re.compile(
+    r"\([^()]{0,120}\bна\s+(?:рисунке|чертеже)\s+не\s+"
+    r"(?:проводятся|показан[аоы]?|изображ[её]н[аоы]?|нанес[её]н[аоы]?)[.!]?\)",
+    re.I,
+)
 _INLINE_ASSIGNMENT = re.compile(r"(?<!\w)[a-zа-яα-ω][0-9₀-₉]{0,2}[*′']?\s*[=≈≥≤<>]\s*[+−-]?\s*\d", re.I)
 _STANDARD_HEADER = re.compile(r"^(?:государственный|межгосударственный|национальный) стандарт\b", re.I)
 
@@ -69,6 +75,10 @@ def _standard_masthead(lines: list[dict]) -> tuple[int, int] | None:
                and re.match(r"^(?:Постановлением|Утвержд[её]н|Дата введения)\b", line["text"], re.I)),
               default=top + 220)
     return top, min(end, top + 240)
+
+
+def _requires_figure(text: str) -> bool:
+    return bool(FIGURE_DEPENDENCY.search(_FIGURE_ASIDE.sub("", text)))
 
 
 def physical_count(path: Path, fmt: str) -> int:
@@ -146,32 +156,56 @@ def _read_raised_digit(ink):
     return result.stdout.decode("ascii", errors="ignore").strip()
 
 
-def _math_ocr(image, baseline: list[dict], *, segmentation: str = "3", equations: bool = False):
-    lines = _tesseract_hocr(image.tobytes("png"), "rus+eng", segmentation, 90)
+def _math_ocr(image, baseline: list[dict], *, segmentation: str = "3", equations: bool = False, angle: float = 0):
+    gray = np.frombuffer(image.samples, dtype=np.uint8).reshape(image.height, image.width)
+    inverse = None
+    if angle:
+        size = np.array([image.width, image.height])
+        transform = cv2.getRotationMatrix2D(tuple(size / 2), angle, 1)
+        expanded = np.ceil(np.abs(transform[:, :2]) @ size).astype(int)
+        transform[:, 2] += (expanded - size) / 2
+        gray = cv2.warpAffine(gray, transform, tuple(expanded), borderValue=255)
+        ok, encoded = cv2.imencode(".png", gray)
+        if not ok:
+            return None
+        png = encoded.tobytes()
+        inverse = cv2.invertAffineTransform(transform)
+    else:
+        png = image.tobytes("png")
+    lines = _tesseract_hocr(png, "rus+eng", segmentation, 90)
     # A sharper raster may still make page segmentation worse. Retain the
     # original OCR if the retry loses a significant part of its coverage.
     if (len(lines) < .85 * len(baseline)
             or sum(len(line.text) for line in lines) < .9 * sum(len(line["text"]) for line in baseline)):
         return None
 
-    gray = np.frombuffer(image.samples, dtype=np.uint8).reshape(image.height, image.width)
     if equations:
         lines = reread_equations(gray, lines, _read_equation)
     edits = math_repairs(gray, lines)
+
+    def source_box(box):
+        if inverse is not None:
+            left, top, right, bottom = box
+            corners = np.array([inverse @ [x, y, 1] for x in (left, right) for y in (top, bottom)])
+            bounds = [image.width, image.height]
+            box = (*np.clip(corners.min(axis=0), 0, bounds), *np.clip(corners.max(axis=0), 0, bounds))
+        return _ocr_box(box, image.width, image.height)
+
     recognized = []
     for line in lines:
         value, stack_count, exponent_count = edits.get(line.box, (line.text, 0, 0))
         words = positioned_math_words(line.words, value)
-        recognized.append({"text": value, "bbox": _ocr_box(line.box, image.width, image.height),
-                           "source_words": [{"text": word, "bbox": _ocr_box(box, image.width, image.height)}
+        recognized.append({"text": value, "bbox": source_box(line.box),
+                           "source_words": [{"text": word, "bbox": source_box(box)}
                                             for word, box in words],
                            "math_repairs": (stack_count, exponent_count)})
     return recognized
 
 
-def _try_math_ocr(image, recognized: list[dict], *, segmentation: str = "3", equations: bool = False) -> list[dict]:
+def _try_math_ocr(image, recognized: list[dict], *, segmentation: str = "3", equations: bool = False,
+                  angle: float = 0) -> list[dict]:
     try:
-        return _math_ocr(image, recognized, segmentation=segmentation, equations=equations) or []
+        return _math_ocr(image, recognized, segmentation=segmentation, equations=equations, angle=angle) or []
     except (OSError, subprocess.SubprocessError, ParseError):
         return []
 
@@ -211,7 +245,25 @@ def _accept_spread_page(side, detail):
     return len(before) < 5 or len(before & _exercise_numbers(detail)) >= .96 * len(before)
 
 
-def _math_spread(path, page, region, lines, cut):
+def _spread_angle(lines, height, width):
+    slopes = []
+    for line in lines:
+        words = [word["bbox"] for word in line.get("source_words", []) if len(word["text"]) >= 2]
+        if len(words) < 5:
+            continue
+        observations = [(b[3] - a[3]) / (b[0] - a[0]) for a in words for b in words if b[0] - a[0] >= 120]
+        if len(observations) >= 4:
+            slopes.append(median(observations))
+    if len(slopes) < 6:
+        return 0
+    center = median(slopes)
+    angle = float(np.degrees(np.arctan(center * height / width)))
+    return angle if .55 <= abs(angle) <= 5 and sum(
+        abs(slope - center) < .025 for slope in slopes
+    ) >= .65 * len(slopes) else 0
+
+
+def _math_spread(path, page, region, lines, cut, *, equations=True, image_shape=None):
     source = region or NormalizedRect(0, 0, 1, 1)
     width = source.x1 - source.x0
     recognized = []
@@ -221,10 +273,14 @@ def _math_spread(path, page, region, lines, cut):
         clip = NormalizedRect(source.x0 + width * start / 1000, source.y0,
                               source.x0 + width * end / 1000, source.y1)
         image = _ocr_image(path, page, clip, 3400, 7, scale_to_clip=True)
-        detail = _remap_ocr_lines(_try_math_ocr(image, side, equations=True), start, end)
+        angle = _spread_angle(side, *image_shape) if image_shape is not None else 0
+        skew = {"angle": angle} if angle else {}
+        detail = _remap_ocr_lines(_try_math_ocr(image, side, equations=equations, **skew), start, end)
         if not _accept_spread_page(side, detail):
-            uniform = _try_math_ocr(image, side, segmentation="6", equations=True)
+            uniform = _try_math_ocr(image, side, segmentation="6" if equations else "4", equations=equations, **skew)
             detail = _remap_ocr_lines(uniform, start, end)
+        if angle and not _accept_spread_page(side, detail):
+            detail = _remap_ocr_lines(_try_math_ocr(image, side, equations=equations), start, end)
         if _accept_spread_page(side, detail):
             recognized.extend(detail)
             improved += 1
@@ -270,12 +326,23 @@ def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None 
                            "source_words": [{"text": row["text"],
                                              "bbox": _ocr_box((x, y, x + w, y + h), image.width, image.height)}
                                             for row, (x, y, w, h) in zip(entries, boxes, strict=True)]})
-    if has_math_layout(recognized):
+    gray = np.frombuffer(raw, dtype=np.uint8).reshape(image.height, image.width)
+    binding = shadowed_binding(recognized, gray)
+    if binding is not None:
+        cut, recognized = binding
+        details["binding_cut"] = cut
+    else:
+        cut = None
+    math_layout = has_math_layout(recognized)
+    if math_layout:
         local_math = {tuple(line["bbox"]): line for line in _try_math_ocr(image, recognized)
                       if any(line["math_repairs"])}
         recognized = [local_math.get(tuple(line["bbox"]), line) for line in recognized]
-        cut = spread_gutter(recognized, image.width, image.height)
-        merged, improved = _math_spread(path, page, region, recognized, cut) if cut is not None else ([], 0)
+        if cut is None:
+            cut = spread_gutter(recognized, image.width, image.height)
+        merged, improved = (_math_spread(path, page, region, recognized, cut,
+                                        image_shape=gray.shape if binding else None)
+                            if cut is not None else ([], 0))
         if improved:
             details["math_spread_pages"] = improved
         if improved < 2:
@@ -315,7 +382,12 @@ def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None 
                         line["exercise_layout"] = True
             recognized = [line for side in split for line in side] + [
                 line for line in recognized if line["bbox"][0] < cut < line["bbox"][2]]
-    gray = np.frombuffer(image.samples, dtype=np.uint8).reshape(image.height, image.width)
+    elif binding is not None:
+        recognized, improved = _math_spread(path, page, region, recognized, cut,
+                                             equations=False, image_shape=gray.shape)
+        details["binding_ocr_pages"] = improved
+        for line in recognized:
+            line.pop("math_repairs", None)
     detail = None
 
     def render_symbol_detail():
@@ -362,7 +434,8 @@ class CorpusOCR(OCRAnalyzer):
                     node.is_tombstoned = True
                 elif reply:
                     uri = doc.source_uri or ""
-                    regions = spread_regions(details["raw_lines"], details["width"], details["height"])
+                    regions = spread_regions(details["raw_lines"], details["width"], details["height"],
+                                             binding=details.get("binding_cut"))
                     if not regions or not self._replace_spread(node, parent, regions, uri):
                         self._replace_positioned(node, parent, details["raw_lines"], uri)
                 else:
@@ -678,7 +751,7 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
             reason = "SOURCE_GEOMETRY_MISSING"
         elif "\ufffd" in value or "\x00" in value:
             reason = "DAMAGED_TEXT"
-        elif FIGURE_DEPENDENCY.search(value):
+        elif _requires_figure(value):
             reason = "FIGURE_REQUIRED"
         elif blocked:
             reason = failure_reason

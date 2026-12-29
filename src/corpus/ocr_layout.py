@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import numpy as np
+
 
 def _gutter(lines: list[dict], low: float, high: float, width: int) -> float | None:
     """Find a continuous gap between two dense groups of printed lines."""
@@ -83,9 +85,64 @@ def spread_gutter(lines: list[dict], width: int, height: int) -> float | None:
     return cut
 
 
-def spread_regions(lines: list[dict], width: int, height: int) -> list[list[dict]]:
+def shadowed_binding(lines: list[dict], gray) -> tuple[int, list[dict]] | None:
+    """Recover a physical binding obscured by OCR lines that join facing pages."""
+    height, width = gray.shape
+    if width < 1.2 * height or height < 100:
+        return None
+    first, last = round(.46 * width), round(.54 * width)
+    interior = gray[height // 10:height - height // 10]
+    profile = np.median(interior[:, first:last], axis=0)
+    darkest = int(np.argmin(profile))
+    spine = first + darkest
+    reach, margin = round(.06 * width), round(.033 * width)
+    left = np.median(interior[:, spine - reach:spine - margin])
+    right = np.median(interior[:, spine + margin:spine + reach])
+    # A thin grid rule can be dark too. Require a broad shadow with a
+    # brighter paper shoulder on each side, maintained down the scan.
+    if min(left, right) - profile[darkest] < 35 or profile[darkest] > 165:
+        return None
+    shadow = profile < min(left, right) - 25
+    edges = np.flatnonzero(np.diff(np.r_[False, shadow, False]))
+    if not any(a <= darkest < b and .006 * width <= b - a <= .075 * width
+               for a, b in zip(edges[::2], edges[1::2], strict=True)):
+        return None
+    if sum(np.median(band[:, spine]) < min(left, right) - 22
+           for band in np.array_split(interior, 8)) < 6:
+        return None
+
+    cut = round(1000 * spine / width)
+    split = []
+    for line in lines:
+        x0, _, x1, _ = line["bbox"]
+        if not x0 < cut < x1:
+            split.append(line)
+            continue
+        words = line.get("source_words", [])
+        if not words or any(w["bbox"][0] < cut < w["bbox"][2] and len(w["text"]) > 1 for w in words):
+            return None
+        for side in ([w for w in words if w["bbox"][2] <= cut],
+                     [w for w in words if w["bbox"][0] >= cut]):
+            if side:
+                boxes = [w["bbox"] for w in side]
+                x0, y0 = map(min, zip(*(box[:2] for box in boxes), strict=True))
+                x1, y1 = map(max, zip(*(box[2:] for box in boxes), strict=True))
+                split.append({**line, "bbox": [x0, y0, x1, y1],
+                              "text": " ".join(w["text"] for w in side), "source_words": side})
+    # Text must actually occupy both facing pages over a sustained height.
+    body = [line["bbox"] for line in split if len(line["text"]) >= 15
+            and line["bbox"][2] - line["bbox"][0] >= 100]
+    sides = ([b for b in body if b[2] <= cut], [b for b in body if b[0] >= cut])
+    if any(len(side) < 8 for side in sides):
+        return None
+    if min(max(b[3] for b in side) for side in sides) - max(min(b[1] for b in side) for side in sides) < 300:
+        return None
+    return cut, split
+
+
+def spread_regions(lines: list[dict], width: int, height: int, *, binding: float | None = None) -> list[list[dict]]:
     """Return the independent reading regions of a confirmed two-page spread."""
-    cut = spread_gutter(lines, width, height)
+    cut = binding if binding is not None else spread_gutter(lines, width, height)
     if cut is None:
         return []
     left = [line for line in lines if line["bbox"][2] <= cut]

@@ -61,7 +61,7 @@ def _is_scan_prose(block: Any) -> bool:
 
 
 def _repeated_columns(grid: List[List["TableCell"]]) -> bool:
-    """Distinguish tabular columns from floating digits on formula lines."""
+    """Distinguish tabular columns from fragmented OCR lines."""
     pairs = []
     for row in grid:
         positions = sorted(_cell_x0(cell) for cell in row)
@@ -910,7 +910,8 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                         [_cell_text(row[0]) for row in grid], has_separators=has_separators,
                     ):
                         continue
-                    if ((container.metadata or {}).get("ocr_math_flow") and not has_separators
+                    metadata = container.metadata or {}
+                    if ((metadata.get("ocr_spread_flow") or metadata.get("ocr_math_flow")) and not has_separators
                             and not _repeated_columns(grid)):
                         continue
 
@@ -1123,8 +1124,8 @@ class TableDetectorAnalyzer(BaseAnalyzer):
             if table is not None:
                 metadata = container.metadata or {}
                 # Ruled grids were handled before this text-only heuristic.
-                if ((table.column_count == 1 and metadata.get("ocr_spread_flow"))
-                        or (metadata.get("ocr_math_flow") and not _repeated_columns(table.grid))):
+                if ((metadata.get("ocr_spread_flow") or metadata.get("ocr_math_flow"))
+                        and not _repeated_columns(table.grid)):
                     continue
                 header_idx = idx - 1
                 if header_idx >= 0:

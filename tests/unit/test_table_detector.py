@@ -159,6 +159,32 @@ class TestRejectedRunKeepsBlocks:
         assert _repeated_columns([row(.1, .36), row(.2, .362), row(.3, .359)])
         assert not _repeated_columns([row(.1, .26), row(.2, .42), row(.3, .59)])
 
+    def test_fragmented_ocr_on_a_spread_needs_repeated_table_columns(self):
+        from src.analyzers.table.rules import _table_from_lines
+        from src.krm.models import (
+            ContainerUnit, KnowledgeDocument, NormalizedRect,
+            ParagraphBlock, StyledTextSpan, TableBlock, TextLineInline, VisualLayout,
+        )
+
+        def build(offsets):
+            inlines = []
+            for i, offset in enumerate(offsets):
+                y = .25 + i * .03
+                for x, text in ((.54, f"Group {i + 1}"), (offset, f"{12 + i} kg")):
+                    inlines.append(TextLineInline(spans=[StyledTextSpan(text=text)],
+                                                  visual_layout=VisualLayout(NormalizedRect(x, y, x + .06, y + .015))))
+            block = ParagraphBlock(inlines=inlines, visual_layout=VisualLayout(NormalizedRect(.54, .25, .97, .38)))
+            assert _table_from_lines(block) is not None
+            flow = ContainerUnit(children=[block], metadata={"ocr_spread_flow": True})
+            self._run(KnowledgeDocument(root_containers=[flow]))
+            return block, flow.children
+
+        prose, children = build([.64, .72, .81, .90])
+        assert children == [prose] and not prose.is_tombstoned
+        rows, tables = build([.80, .801, .797, .80])
+        assert rows not in tables and len(tables) == 1 and isinstance(tables[0], TableBlock)
+        assert (tables[0].row_count, tables[0].column_count) == (4, 2)
+
 
     def test_long_single_lines_one_under_another_are_no_table(self):
         """The Intel 3000 manual's logic equations, a line to a block, each
