@@ -12,5 +12,5 @@ _INDEX_TITLE_RE = re.compile(
 )
 
 _INDEX_ENTRY_RE = re.compile(
-    r"^(?P<term>.+?)\s*,\s*(?P<pages>(?:\d+(?:\s*[-–]\s*\d+)?(?:\s*,\s*)?)+)\s*$"
+    r"^(?P<term>.+?)\s*,\s*(?P<pages>\d+(?:\s*[-–]\s*\d+)?(?:\s*,\s*\d+(?:\s*[-–]\s*\d+)?)*)\s*$"
 )

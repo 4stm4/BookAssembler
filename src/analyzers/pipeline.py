@@ -93,6 +93,20 @@ class GuardedReadingGraph(ReadingGraph):
             raise SecurityViolationError("Analyzer lacks RGPermission.READ permission.")
         return self._target.get_sequence(root_id, track)
 
+    def heads(self, track: ReadingTrack = ReadingTrack.MAIN_FLOW) -> List[str]:
+        if RGPermission.READ not in self._permissions:
+            raise SecurityViolationError("Analyzer lacks RGPermission.READ permission.")
+        return self._target.heads(track)
+
+    def validate_invariants(
+        self,
+        container_members: Dict[str, Set[str]],
+        live_block_ids: Set[str],
+    ) -> List[str]:
+        if RGPermission.READ not in self._permissions:
+            raise SecurityViolationError("Analyzer lacks RGPermission.READ permission.")
+        return self._target.validate_invariants(container_members, live_block_ids)
+
     def to_json_dict(self) -> Dict[str, Any]:
         if RGPermission.READ not in self._permissions:
             raise SecurityViolationError("Analyzer lacks RGPermission.READ permission.")
@@ -155,6 +169,11 @@ class GuardedKnowledgeGraph(KnowledgeGraph):
         if KGPermission.READ not in self._permissions:
             raise SecurityViolationError("Analyzer lacks KGPermission.READ permission.")
         return self._target.get_incoming_edges(node_id, relation_type)
+
+    def validate_integrity(self, krm_node_ids: Set[str]) -> List[str]:
+        if KGPermission.READ not in self._permissions:
+            raise SecurityViolationError("Analyzer lacks KGPermission.READ permission.")
+        return self._target.validate_integrity(krm_node_ids)
 
     def to_json_dict(self) -> Dict[str, Any]:
         if KGPermission.READ not in self._permissions:
@@ -222,11 +241,23 @@ class GuardedKnowledgeDocument(KnowledgeDocument):
             object.__setattr__(self, name, value)
             return
 
-        if name == "is_tombstoned" and value is True:
-            if KRMPermission.TOMBSTONE not in permissions:
+        if name == "is_tombstoned":
+            current_tomb = bool(getattr(target, "is_tombstoned", False))
+            new_tomb = bool(value)
+            if new_tomb and not current_tomb:
+                if KRMPermission.TOMBSTONE not in permissions:
+                    raise SecurityViolationError(
+                        "Analyzer lacks KRMPermission.TOMBSTONE permission to tombstone node."
+                    )
+            elif current_tomb and not new_tomb:
                 raise SecurityViolationError(
-                    "Analyzer lacks KRMPermission.TOMBSTONE permission to tombstone node."
+                    "Analyzer cannot un-tombstone document node (RFC 0001 §2.4)."
                 )
+            elif KRMPermission.MUTATE_ATTRIBUTES not in permissions and KRMPermission.TOMBSTONE not in permissions:
+                raise SecurityViolationError(
+                    "Analyzer lacks permission to modify 'is_tombstoned'."
+                )
+            value = new_tomb
         else:
             if KRMPermission.MUTATE_ATTRIBUTES not in permissions:
                 raise SecurityViolationError(
@@ -280,7 +311,7 @@ class PipelineRunner:
         return {
             n.id: (type(n).__name__, bool(n.is_tombstoned))
             for n in walk_krm(doc)
-            if isinstance(n, (ContainerUnit, StructuralUnit))
+            if isinstance(n, (KnowledgeDocument, ContainerUnit, StructuralUnit))
         }
 
     def _verify_krm_permissions(
@@ -362,10 +393,8 @@ class PipelineRunner:
 
             raw = node.confidence_score
             calibrated = self._calibrator.calibrate_score(raw, category)
-            if calibrated == raw:
-                continue
-
-            node.confidence_score = calibrated
+            if calibrated != raw:
+                node.confidence_score = calibrated
             node.metadata = node.metadata or {}
             node.metadata["calibration"] = {
                 "category": category,

@@ -75,6 +75,8 @@ class ConfidenceCalibrator:
         """
         if len(predictions) != len(ground_truth):
             raise ValueError("predictions and ground_truth lists must have equal length")
+        if num_bins < 1:
+            raise ValueError("num_bins must be >= 1")
 
         total_samples = len(predictions)
         if total_samples == 0:
@@ -141,6 +143,7 @@ class ConfidenceCalibrator:
             score = _clamp01(prediction)
             observed.setdefault(score, []).append(1.0 if truth else 0.0)
         if not observed:
+            self._isotonic.pop(category, None)
             return []
 
         # Pool Adjacent Violators over the per-score accuracies: merge neighbours

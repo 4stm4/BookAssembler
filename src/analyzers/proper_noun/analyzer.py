@@ -50,7 +50,7 @@ class ProperNounExtractorAnalyzer(BaseAnalyzer):
         kg: KnowledgeGraph,
         context: Optional[Dict[str, Any]] = None,
     ) -> None:
-        seen: Dict[str, str] = {}  # canonical_name → entity_id
+        seen: Dict[Tuple[str, str], str] = {}  # (entity_type, canonical_name) → entity_id
         for root in doc.root_containers:
             self._process(root, kg, seen)
 
@@ -58,7 +58,7 @@ class ProperNounExtractorAnalyzer(BaseAnalyzer):
         self,
         container: ContainerUnit,
         kg: KnowledgeGraph,
-        seen: Dict[str, str],
+        seen: Dict[Tuple[str, str], str],
     ) -> None:
         if getattr(container, "is_tombstoned", False):
             return
@@ -77,8 +77,9 @@ class ProperNounExtractorAnalyzer(BaseAnalyzer):
                 for m in pattern.finditer(text):
                     name = m.group(0).strip()
                     canonical = name.lower()
-                    if canonical in seen:
-                        eid = seen[canonical]
+                    seen_key = (etype.value, canonical)
+                    if seen_key in seen:
+                        eid = seen[seen_key]
                     else:
                         entity = KGEntityNode(
                             id=derive_composite_id("kg-entity", etype.value, canonical),
@@ -87,7 +88,7 @@ class ProperNounExtractorAnalyzer(BaseAnalyzer):
                             canonical_name=canonical,
                         )
                         kg.add_entity(entity)
-                        seen[canonical] = entity.id
+                        seen[seen_key] = entity.id
                         eid = entity.id
 
                     kg.add_edge(

@@ -64,6 +64,8 @@ class EphemeraDetectorAnalyzer(BaseAnalyzer):
             self._process(root)
 
     def _collect_printed(self, container: ContainerUnit, out: List[Dict[str, Any]]) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         for child in container.children:
             if isinstance(child, ContainerUnit):
                 self._collect_printed(child, out)
@@ -72,6 +74,8 @@ class EphemeraDetectorAnalyzer(BaseAnalyzer):
 
     def _collect(self, container: ContainerUnit, seen: Dict[str, set]) -> None:
         """Record which pages each candidate line appears on."""
+        if getattr(container, "is_tombstoned", False):
+            return
         for child in container.children:
             if isinstance(child, ContainerUnit):
                 self._collect(child, seen)
@@ -89,6 +93,8 @@ class EphemeraDetectorAnalyzer(BaseAnalyzer):
             seen.setdefault(_norm(text), set()).add(vl.page_or_screen_index)
 
     def _process(self, container: ContainerUnit) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         for child in container.children:
             if isinstance(child, ContainerUnit):
                 self._process(child)
@@ -119,6 +125,9 @@ class EphemeraDetectorAnalyzer(BaseAnalyzer):
                 eph = EphemeraBlock(
                     ephemera_type="page_number",
                     repeated_text=text.strip(),
+                    parent_container_id=child.parent_container_id,
+                    provenance_info=child.provenance_info,
+                    metadata=dict(child.metadata) if child.metadata else {},
                     visual_layout=child.visual_layout,
                     extraction_confidence=child.extraction_confidence,
                     classification_confidence=0.9,
@@ -134,6 +143,9 @@ class EphemeraDetectorAnalyzer(BaseAnalyzer):
                 eph = EphemeraBlock(
                     ephemera_type="header" if y1 < 0.5 else "footer",
                     repeated_text=text.strip(),
+                    parent_container_id=child.parent_container_id,
+                    provenance_info=child.provenance_info,
+                    metadata=dict(child.metadata) if child.metadata else {},
                     visual_layout=child.visual_layout,
                     extraction_confidence=child.extraction_confidence,
                     classification_confidence=0.75,
@@ -148,6 +160,9 @@ class EphemeraDetectorAnalyzer(BaseAnalyzer):
                 eph = EphemeraBlock(
                     ephemera_type="header",
                     repeated_text=text.strip(),
+                    parent_container_id=child.parent_container_id,
+                    provenance_info=child.provenance_info,
+                    metadata=dict(child.metadata) if child.metadata else {},
                     visual_layout=child.visual_layout,
                     extraction_confidence=child.extraction_confidence,
                     classification_confidence=0.75,
@@ -161,6 +176,9 @@ class EphemeraDetectorAnalyzer(BaseAnalyzer):
                 eph = EphemeraBlock(
                     ephemera_type="footer",
                     repeated_text=text.strip(),
+                    parent_container_id=child.parent_container_id,
+                    provenance_info=child.provenance_info,
+                    metadata=dict(child.metadata) if child.metadata else {},
                     visual_layout=child.visual_layout,
                     extraction_confidence=child.extraction_confidence,
                     classification_confidence=0.75,

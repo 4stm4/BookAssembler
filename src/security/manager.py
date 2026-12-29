@@ -90,6 +90,26 @@ class SecurityManager:
         Validates requested plugin capabilities against system policy.
         Raises CapabilityMismatchError if constraints are violated.
         """
+        if self.trust_level == TrustLevel.UNTRUSTED and (
+            requested.allow_network or requested.allow_filesystem
+        ):
+            raise CapabilityMismatchError(
+                "Untrusted plugins cannot be granted network or filesystem access."
+            )
+
+        try:
+            req_major = int(str(requested.requires_krm_version).split(".", 1)[0])
+            pol_major = int(str(system_policy.requires_krm_version).split(".", 1)[0])
+        except (ValueError, IndexError):
+            raise CapabilityMismatchError(
+                f"Invalid KRM version requirement: {requested.requires_krm_version!r}"
+            )
+        if req_major > pol_major:
+            raise CapabilityMismatchError(
+                f"Plugin requires KRM {requested.requires_krm_version}, "
+                f"system policy provides {system_policy.requires_krm_version}."
+            )
+
         if requested.allow_network and not system_policy.allow_network:
             raise CapabilityMismatchError(
                 "Plugin requested network access ('allow_network=True'), but system policy denies network access."

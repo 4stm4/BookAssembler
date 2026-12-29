@@ -35,6 +35,8 @@ def _collect_spans(doc: KnowledgeDocument) -> List[SpanUnit]:
         elif isinstance(node, TableBlock):
             for row in node.grid:
                 for cell in row:
+                    if getattr(cell, "is_tombstoned", False):
+                        continue
                     for content_node in cell.content:
                         _walk(content_node)
 

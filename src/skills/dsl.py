@@ -94,7 +94,9 @@ def _expect(tokens: List[str], pos: int) -> str:
 
 def evaluate(expr: str, ctx: DSLContext) -> bool:
     tokens = _tokenize(expr)
-    result, _ = _parse_or(tokens, 0, ctx)
+    result, pos = _parse_or(tokens, 0, ctx)
+    if pos != len(tokens):
+        raise DSLError(f"Unexpected trailing token: {tokens[pos]}")
     return result
 
 
@@ -119,7 +121,7 @@ def _parse_and(tokens: List[str], pos: int, ctx: DSLContext) -> tuple:
 def _parse_not(tokens: List[str], pos: int, ctx: DSLContext) -> tuple:
     if pos < len(tokens) and tokens[pos] == "not":
         pos += 1
-        val, pos = _parse_atom(tokens, pos, ctx)
+        val, pos = _parse_not(tokens, pos, ctx)
         return not val, pos
     return _parse_atom(tokens, pos, ctx)
 
@@ -133,9 +135,9 @@ def _parse_atom(tokens: List[str], pos: int, ctx: DSLContext) -> tuple:
     if tok == "(":
         pos += 1
         val, pos = _parse_or(tokens, pos, ctx)
-        if pos < len(tokens) and tokens[pos] == ")":
-            pos += 1
-        return val, pos
+        if pos >= len(tokens) or tokens[pos] != ")":
+            raise DSLError("Missing closing ')'")
+        return val, pos + 1
 
     if tok == "contains":
         pos += 1
@@ -222,6 +224,8 @@ def _parse_atom(tokens: List[str], pos: int, ctx: DSLContext) -> tuple:
             return pc <= val, pos
         if op in ("==", "="):
             return pc == val, pos
+        if op == "!=":
+            return pc != val, pos
         raise DSLError(f"Unknown operator: {op}")
 
     if tok in ("true", "True"):

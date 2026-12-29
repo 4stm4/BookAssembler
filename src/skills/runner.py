@@ -25,11 +25,20 @@ log = logging.getLogger(__name__)
 
 def _build_context(doc: KnowledgeDocument) -> DSLContext:
     page_count = 0
+
+    def _visit(node: Any) -> None:
+        nonlocal page_count
+        if getattr(node, "is_tombstoned", False):
+            return
+        vl = getattr(node, "visual_layout", None)
+        idx = getattr(vl, "page_or_screen_index", None) if vl else None
+        if isinstance(idx, int) and not isinstance(idx, bool):
+            page_count = max(page_count, idx + 1)
+        for child in getattr(node, "children", None) or []:
+            _visit(child)
+
     for c in doc.root_containers:
-        for child in getattr(c, "children", []):
-            vl = getattr(child, "visual_layout", None)
-            if vl and hasattr(vl, "page_or_screen_index"):
-                page_count = max(page_count, vl.page_or_screen_index + 1)
+        _visit(c)
     languages = (doc.metadata or {}).get("languages", [])
     if isinstance(languages, str):
         languages = [languages]
@@ -66,11 +75,20 @@ class SkillPack:
 
     @classmethod
     def from_yaml(cls, yaml_text: str) -> "SkillPack":
-        data = yaml.safe_load(yaml_text) or {}
+        data = yaml.safe_load(yaml_text)
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError("Skill pack YAML root must be a mapping")
+        raw_apply_when = data.get("apply_when", "true")
+        if isinstance(raw_apply_when, bool):
+            apply_when = "true" if raw_apply_when else "false"
+        else:
+            apply_when = str(raw_apply_when)
         return cls(
-            name=data.get("name", ""),
-            version=data.get("version", "0.0.0"),
-            apply_when=data.get("apply_when", "true"),
+            name=str(data.get("name", "")),
+            version=str(data.get("version", "0.0.0")),
+            apply_when=apply_when,
             steps=data.get("steps", []),
             disabled=data.get("disabled", []),
             requires=data.get("requires", {}),

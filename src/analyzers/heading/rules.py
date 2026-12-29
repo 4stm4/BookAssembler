@@ -227,7 +227,7 @@ def _is_printed_heading(block: Any, under: List[Dict[str, Any]], body: float = 0
         return False
     if apart == "larger":
         return True
-    if not under or under[0]["page"] != lines[0]["page"]:
+    if not under or under[0].get("page") != lines[0].get("page"):
         return False
     introduces = bool(apart) and (text.rstrip().endswith(":") or _in_head_row(under[0], others, body))
     first = under[0].get("text") or ""
@@ -241,7 +241,7 @@ def _is_printed_heading(block: Any, under: List[Dict[str, Any]], body: float = 0
         return False
     # hanging out to its left heads it whatever its print - "PUSH IX",
     # in capitals, clear of its text's left edge
-    if x1 <= right and x0 < left - HANGING_INDENT_LINES * (bottom - top):
+    if bottom > top and x1 <= right and x0 < left - HANGING_INDENT_LINES * (bottom - top):
         return True
     return bool(apart) and left < x1 and x0 < right
 
@@ -249,12 +249,18 @@ def _is_printed_heading(block: Any, under: List[Dict[str, Any]], body: float = 0
 def _in_head_row(line: Dict[str, Any], others: Sequence[Dict[str, Any]], body: float) -> bool:
     """Whether a line stands in a row of HEAD_ROW_CELLS lines or more that
     stand apart (_stands_apart) - a table's column heads."""
-    top, bottom = line["box"][1], line["box"][3]
+    line_box = line.get("box")
+    if not line_box or len(line_box) < 4:
+        return False
+    top, bottom = line_box[1], line_box[3]
 
     def beside(other: Dict[str, Any]) -> bool:
-        shared = min(bottom, other["box"][3]) - max(top, other["box"][1])
+        obox = other.get("box")
+        if not obox or len(obox) < 4:
+            return False
+        shared = min(bottom, obox[3]) - max(top, obox[1])
         return (other.get("page") == line.get("page")
-                and shared >= SAME_ROW * min(bottom - top, other["box"][3] - other["box"][1]))
+                and shared >= SAME_ROW * min(bottom - top, obox[3] - obox[1]))
 
     mates = [o for o in others if o is not line and beside(o) and _stands_apart([o], o.get("text") or "", body)]
     return len(mates) >= HEAD_ROW_CELLS - 1
@@ -367,8 +373,8 @@ def printed_levels(headings: List[Any], body: float) -> Dict[int, int]:
     for size in sizes:
         if low is None or size * SAME_HEADING_SIZE < low:
             k += 1
+            low = size
         rank[size] = k
-        low = size
     keys = {id(b): (rank[round(s, 2)], not caps, italic) for b, s, caps, italic in styled}
     order = sorted(set(keys.values()))
     return {i: order.index(key) + 1 for i, key in keys.items()}

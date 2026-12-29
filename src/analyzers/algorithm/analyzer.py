@@ -49,6 +49,8 @@ class AlgorithmDetectorAnalyzer(BaseAnalyzer):
             self._process(root)
 
     def _process(self, container: ContainerUnit) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         for child in container.children:
             if isinstance(child, ContainerUnit):
                 self._process(child)
@@ -72,6 +74,9 @@ class AlgorithmDetectorAnalyzer(BaseAnalyzer):
                 algorithm_name=m.group("name").strip(),
                 algorithm_number=m.group("number"),
                 pseudocode=text,
+                parent_container_id=child.parent_container_id,
+                provenance_info=child.provenance_info,
+                metadata=dict(child.metadata) if child.metadata else {},
                 visual_layout=child.visual_layout,
                 extraction_confidence=child.extraction_confidence,
                 classification_confidence=0.85,

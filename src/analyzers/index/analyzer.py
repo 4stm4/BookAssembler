@@ -80,6 +80,9 @@ class IndexDetectorAnalyzer(BaseAnalyzer):
             entry = IndexEntryBlock(
                 term=m.group("term").strip(),
                 page_refs=_parse_page_refs(m.group("pages")),
+                parent_container_id=child.parent_container_id,
+                provenance_info=child.provenance_info,
+                metadata=dict(child.metadata) if child.metadata else {},
                 visual_layout=child.visual_layout,
                 extraction_confidence=child.extraction_confidence,
                 classification_confidence=0.85,

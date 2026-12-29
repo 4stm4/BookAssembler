@@ -45,14 +45,18 @@ def margin_line(lines: List[Dict[str, Any]], text: str, body: float) -> bool:
 
 
 def _folio(lines: List[Dict[str, Any]]) -> bool:
-    words = sorted((w for l in lines for w in l.get("words") or []), key=lambda w: w[0])
-    if len(words) < 2:
-        return False
-    line = lines[0]
-    pw, ph = line.get("page_pt") or (1.0, 1.0)
-    reach = FOLIO_GAP * (line["box"][3] - line["box"][1]) * ph / pw
-    return ((bool(_PAGENUM_RE.match(str(words[0][2]))) and words[1][0] - words[0][1] >= reach)
-            or (bool(_PAGENUM_RE.match(str(words[-1][2]))) and words[-1][0] - words[-2][1] >= reach))
+    for line in lines:
+        words = sorted((w for w in (line.get("words") or [])), key=lambda w: w[0])
+        if len(words) < 2:
+            continue
+        pw, ph = line.get("page_pt") or (1.0, 1.0)
+        if not pw or pw <= 0:
+            continue
+        reach = FOLIO_GAP * (line["box"][3] - line["box"][1]) * ph / pw
+        if ((bool(_PAGENUM_RE.match(str(words[0][2]))) and words[1][0] - words[0][1] >= reach)
+                or (bool(_PAGENUM_RE.match(str(words[-1][2]))) and words[-1][0] - words[-2][1] >= reach)):
+            return True
+    return False
 
 
 def _running(lines: List[Dict[str, Any]], text: str, body: float) -> bool:

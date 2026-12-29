@@ -14,6 +14,7 @@ Guarantees:
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
+import math
 from typing import Any, Dict, List, Optional, Set
 
 from src.errors import ErrorCategory, KAEError
@@ -101,6 +102,14 @@ class ReadingGraph:
                 f"on track '{track.value}': creates a cycle in ReadingGraph."
             )
 
+        for existing in self._adjacency_out.get(source_id, []):
+            if existing.target_id == target_id and existing.track == track:
+                if math.isfinite(confidence) and (
+                    not math.isfinite(existing.confidence) or confidence > existing.confidence
+                ):
+                    existing.confidence = confidence
+                return
+
         edge = ReadingEdge(
             source_id=source_id,
             target_id=target_id,
@@ -179,7 +188,10 @@ class ReadingGraph:
             if not outgoing:
                 break
 
-            best_edge = max(outgoing, key=lambda e: e.confidence)
+            best_edge = max(
+                outgoing,
+                key=lambda e: e.confidence if math.isfinite(e.confidence) else float("-inf"),
+            )
             current_id = best_edge.target_id
             visited.add(current_id)
             sequence.append(current_id)

@@ -12,9 +12,13 @@ Guarantees:
 - Standard library dependencies only (dataclasses, typing, pathlib, re)
 """
 
+import logging
+import math
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
+
+log = logging.getLogger(__name__)
 
 from src.krm.models import KnowledgeDocument
 from src.skills.models import (
@@ -52,11 +56,12 @@ def _parse_yaml_value(val_str: str) -> Any:
 
 def _parse_yaml_frontmatter(yaml_str: str) -> Dict[str, Any]:
     """
-    Lightweight YAML Frontmatter parser supporting key-value pairs, inline lists, and nested objects.
+    Lightweight YAML Frontmatter parser supporting key-value pairs, inline lists,
+    block lists, and nested objects.
     """
     result: Dict[str, Any] = {}
-    current_key: Optional[str] = None
-    current_dict: Dict[str, Any] = result
+    stack: List[Tuple[int, Dict[str, Any]]] = [(-1, result)]
+    pending_parent: Optional[Tuple[int, Dict[str, Any], str]] = None
 
     for line in yaml_str.splitlines():
         line_stripped = line.strip()
@@ -65,28 +70,47 @@ def _parse_yaml_frontmatter(yaml_str: str) -> Dict[str, Any]:
 
         indent = len(line) - len(line.lstrip(" "))
 
-        if ":" in line_stripped and not line_stripped.startswith("- "):
-            parts = line_stripped.split(":", 1)
-            key = parts[0].strip().strip("\"'")
-            val_str = parts[1].strip()
+        if line_stripped.startswith("- "):
+            val = _parse_yaml_value(line_stripped[2:].strip())
+            if pending_parent is not None and indent >= pending_parent[0]:
+                parent_indent, parent_dict, parent_key = pending_parent
+                if not isinstance(parent_dict.get(parent_key), list):
+                    parent_dict[parent_key] = []
+                parent_dict[parent_key].append(val)
+            else:
+                while len(stack) > 1 and indent <= stack[-1][0]:
+                    stack.pop()
+                target_dict = stack[-1][1]
+                if target_dict:
+                    last_key = list(target_dict.keys())[-1]
+                    if not isinstance(target_dict[last_key], list):
+                        target_dict[last_key] = []
+                    target_dict[last_key].append(val)
+            continue
 
-            if indent == 0:
-                current_dict = result
-
-            if not val_str:
+        if ":" in line_stripped:
+            if pending_parent is not None and indent > pending_parent[0]:
+                p_indent, p_dict, p_key = pending_parent
                 new_dict: Dict[str, Any] = {}
-                current_dict[key] = new_dict
-                current_key = key
-                current_dict = new_dict
+                p_dict[p_key] = new_dict
+                stack.append((p_indent, new_dict))
+                pending_parent = None
+            elif pending_parent is not None:
+                pending_parent[1].setdefault(pending_parent[2], {})
+                pending_parent = None
+
+            while len(stack) > 1 and indent <= stack[-1][0]:
+                stack.pop()
+            current_dict = stack[-1][1]
+
+            key, val_str = line_stripped.split(":", 1)
+            key = key.strip().strip("\"'")
+            val_str = val_str.strip()
+            if not val_str:
+                current_dict[key] = {}
+                pending_parent = (indent, current_dict, key)
             else:
                 current_dict[key] = _parse_yaml_value(val_str)
-                current_key = key
-        elif line_stripped.startswith("- "):
-            val = _parse_yaml_value(line_stripped[2:].strip())
-            if current_key and current_key in current_dict:
-                if not isinstance(current_dict[current_key], list):
-                    current_dict[current_key] = []
-                current_dict[current_key].append(val)
 
     return result
 
@@ -150,6 +174,10 @@ class SkillLoader:
         path = Path(file_path)
         content = path.read_text(encoding="utf-8")
 
+        if not (content.startswith("---\n") or content.startswith("---\r\n")):
+            raise ValueError(
+                f"Invalid Skill file format in '{path}': missing YAML frontmatter enclosed in '---'."
+            )
         parts = content.split("---", 2)
         if len(parts) < 3:
             raise ValueError(
@@ -162,13 +190,20 @@ class SkillLoader:
         fm_data = _parse_yaml_frontmatter(frontmatter_str)
         patterns, rules = _parse_markdown_body(body_str)
 
+        raw_threshold = fm_data.get("confidence_threshold", 0.8)
+        if isinstance(raw_threshold, bool) or not isinstance(raw_threshold, (int, float, str)):
+            raise ValueError(f"Invalid confidence_threshold in '{path}': {raw_threshold!r}")
+        threshold = float(raw_threshold)
+        if not math.isfinite(threshold):
+            raise ValueError(f"Non-finite confidence_threshold in '{path}': {raw_threshold!r}")
+
         manifest = SkillManifest(
             id=str(fm_data.get("id", path.stem)),
             name=str(fm_data.get("name", path.stem)),
             version=str(fm_data.get("version", "1.0.0")),
             domain=str(fm_data.get("domain", "generic")),
             target_analyzer=str(fm_data.get("target_analyzer", "")),
-            confidence_threshold=float(fm_data.get("confidence_threshold", 0.8)),
+            confidence_threshold=threshold,
             patterns=patterns,
             rules=rules,
             metadata=fm_data,
@@ -191,7 +226,8 @@ class SkillLoader:
             try:
                 skill = SkillLoader.load_skill_from_markdown(file_path)
                 skills[skill.manifest.id] = skill
-            except Exception:
+            except Exception as exc:
+                log.warning("Skipping invalid skill file %s: %s", file_path, exc)
                 continue
 
         return skills
@@ -207,33 +243,40 @@ class ProfileResolver:
         Extracts sample text from document metadata, title, and first containers.
         """
         text_parts: List[str] = []
-        if doc.title:
-            text_parts.append(doc.title)
-        if doc.source_uri:
-            text_parts.append(doc.source_uri)
+        total_len = 0
+
+        def _append(val: Any) -> None:
+            nonlocal total_len
+            if total_len >= max_length or not val:
+                return
+            s = str(val)
+            text_parts.append(s)
+            total_len += len(s) + 1
+
+        _append(doc.title)
+        _append(doc.source_uri)
 
         def _collect_text(node: Any) -> None:
-            if len(" ".join(text_parts)) >= max_length:
+            if total_len >= max_length:
                 return
-            if hasattr(node, "title") and getattr(node, "title"):
-                text_parts.append(str(getattr(node, "title")))
-            if hasattr(node, "text") and getattr(node, "text"):
-                text_parts.append(str(getattr(node, "text")))
-            if hasattr(node, "inlines") and getattr(node, "inlines"):
-                for inline in getattr(node, "inlines"):
-                    if hasattr(inline, "spans"):
-                        for span in getattr(inline, "spans"):
-                            if hasattr(span, "text") and getattr(span, "text"):
-                                text_parts.append(str(getattr(span, "text")))
-            if hasattr(node, "children") and getattr(node, "children"):
-                for child in getattr(node, "children"):
-                    _collect_text(child)
-            if hasattr(node, "root_containers") and getattr(node, "root_containers"):
-                for container in getattr(node, "root_containers"):
-                    _collect_text(container)
+            _append(getattr(node, "title", None))
+            _append(getattr(node, "text", None))
+            for inline in getattr(node, "inlines", None) or []:
+                for span in getattr(inline, "spans", None) or []:
+                    _append(getattr(span, "text", None))
+                    if total_len >= max_length:
+                        return
+            for child in getattr(node, "children", None) or []:
+                _collect_text(child)
+                if total_len >= max_length:
+                    return
+            for container in getattr(node, "root_containers", None) or []:
+                _collect_text(container)
+                if total_len >= max_length:
+                    return
 
         _collect_text(doc)
-        return " ".join(text_parts)
+        return " ".join(text_parts)[:max_length]
 
     def resolve(
         self, doc: KnowledgeDocument, profiles: List[SourceProfile]

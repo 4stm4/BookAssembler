@@ -82,8 +82,12 @@ class ProvenanceTracker:
         self, entity_id: str, source_location: SourceLocation
     ) -> LineageRecord:
         """
-        Registers a new entity with its initial source location coordinates.
+        Registers a new entity with its initial source location coordinates,
+        preserving any existing transformation history if already registered.
         """
+        existing = self._records.get(entity_id)
+        if existing is not None:
+            return existing
         record = LineageRecord(
             entity_id=entity_id,
             source_location=source_location,

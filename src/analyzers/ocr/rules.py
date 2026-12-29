@@ -121,9 +121,8 @@ def _parse_ocr(
     out: List[Tuple[str, Optional[NormalizedRect], Optional[StyleDescriptor]]] = []
     body = text.strip()
     if body.startswith("```"):
-        body = body.strip("`")
-        if body.lower().startswith("json"):
-            body = body[4:]
+        body = re.sub(r"^```[^\n]*\n?", "", body)
+        body = re.sub(r"\n?```\s*$", "", body)
 
     rows: Optional[List[Any]] = None
     if body.lstrip().startswith("["):
@@ -152,15 +151,19 @@ def _parse_ocr(
 
     scale: Tuple[float, float] = (1000.0, 1000.0)
     if image_size and image_size[0] > 0 and image_size[1] > 0:
-        max_x, max_y = 0.0, 0.0
+        valid_bboxes = 0
+        exceeding = 0
         for row in rows:
             if isinstance(row, dict) and isinstance(row.get("bbox"), (list, tuple)) and len(row["bbox"]) == 4:
                 try:
-                    max_x = max(max_x, float(row["bbox"][0]), float(row["bbox"][2]))
-                    max_y = max(max_y, float(row["bbox"][1]), float(row["bbox"][3]))
+                    mx = max(float(row["bbox"][0]), float(row["bbox"][2]))
+                    my = max(float(row["bbox"][1]), float(row["bbox"][3]))
                 except (TypeError, ValueError):
-                    pass
-        if max_x > 1005.0 or max_y > 1005.0:
+                    continue
+                valid_bboxes += 1
+                if mx > 1005.0 or my > 1005.0:
+                    exceeding += 1
+        if valid_bboxes > 0 and exceeding * 2 >= valid_bboxes:
             scale = (float(image_size[0]), float(image_size[1]))
 
     for row in rows:

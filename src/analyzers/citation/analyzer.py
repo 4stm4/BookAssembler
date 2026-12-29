@@ -79,15 +79,21 @@ class CitationLinkerAnalyzer(BaseAnalyzer):
             if isinstance(child, ContainerUnit):
                 self._collect_bibs(child, kg, bib_map, bib_blocks)
             elif isinstance(child, BibEntryBlock) and not child.is_tombstoned:
+                key = child.cite_key or child.id
+                eid = (
+                    derive_composite_id("kg-bib", key)
+                    if key not in bib_map
+                    else derive_composite_id("kg-bib", key, child.id)
+                )
                 entity = KGEntityNode(
-                    id=derive_composite_id("kg-bib", child.cite_key or child.id),
+                    id=eid,
                     name=child.title or child.raw_text[:60],
                     entity_type=EntityType.BIBLIOGRAPHY_CITE,
                     canonical_name=child.cite_key,
                     metadata={"year": child.year} if child.year else {},
                 )
                 kg.add_entity(entity)
-                bib_map[child.cite_key] = entity.id
+                bib_map.setdefault(child.cite_key, entity.id)
                 bib_blocks.append(child)
 
     def _link_citations(

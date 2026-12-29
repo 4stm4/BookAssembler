@@ -46,13 +46,15 @@ def pixmap_to_jpeg(
     import io
     from PIL import Image
     channels = getattr(pixmap, "n", 3)
-    mode = {1: "L", 2: "LA", 3: "RGB", 4: "RGBA"}.get(channels, "RGB")
-    img = Image.frombytes(mode, (pixmap.width, pixmap.height), pixmap.samples)
+    modes = {1: "L", 2: "LA", 3: "RGB", 4: "RGBA"}
+    if channels not in modes:
+        raise ValueError(f"Unsupported pixmap channel count: {channels}")
+    if max(pixmap.width, pixmap.height) <= 0 or min(pixmap.width, pixmap.height) <= 0:
+        raise ValueError("Cannot encode empty pixmap")
+    img = Image.frombytes(modes[channels], (pixmap.width, pixmap.height), pixmap.samples)
     if img.mode != "RGB":
         img = img.convert("RGB")
     w, h = img.size
-    if max(w, h) <= 0:
-        raise ValueError("Cannot encode empty pixmap")
     if max(w, h) > max_dim:
         scale = max_dim / max(w, h)
         img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
@@ -88,22 +90,39 @@ def resolve_source_path(doc: KnowledgeDocument) -> Optional[str]:
         return binding[1]
     if uri.startswith("file://"):
         p = uri[len("file://"):]
-        return p if os.path.exists(p) and _allowed_source_path(p) else None
+        real_p = os.path.realpath(p)
+        return real_p if os.path.isfile(real_p) and _allowed_source_path(real_p) else None
     if uri.startswith("upload://"):
-        # The upload is saved under its base name in its job's directory;
-        # a name with "../" in it led out of the data root.
-        filename = os.path.basename(uri.removeprefix("upload://"))
+        # Preserve the job directory when present so upload://job_a/doc.pdf
+        # never resolves to another job's file with the same base name.
+        raw_rel = uri.removeprefix("upload://").replace("\\", "/")
+        parts = [part for part in raw_rel.split("/") if part and part != "."]
+        if not parts or any(part == ".." for part in parts):
+            return None
         ssd = os.environ.get("KAE_SSD_PATH", "/data/kae")
-        if not filename or not os.path.isdir(ssd):
+        if not os.path.isdir(ssd):
             return None
         ssd_real = os.path.realpath(os.path.abspath(ssd))
-        candidates = []
-        for d in sorted(os.listdir(ssd)):
-            cand = os.path.join(ssd, d, filename)
-            if not os.path.isfile(cand):
-                continue
-            if os.path.commonpath([ssd_real, os.path.realpath(cand)]) == ssd_real:
-                candidates.append(cand)
+        filename = parts[-1]
+        if len(parts) >= 2:
+            job_subdir = parts[0]
+            cand = os.path.join(ssd_real, job_subdir, filename)
+            cand_real = os.path.realpath(cand)
+            candidates = (
+                [cand_real]
+                if os.path.isfile(cand_real)
+                and os.path.commonpath([ssd_real, cand_real]) == ssd_real
+                else []
+            )
+        else:
+            candidates = []
+            for d in sorted(os.listdir(ssd_real)):
+                cand = os.path.join(ssd_real, d, filename)
+                if not os.path.isfile(cand):
+                    continue
+                cand_real = os.path.realpath(cand)
+                if os.path.commonpath([ssd_real, cand_real]) == ssd_real:
+                    candidates.append(cand_real)
         if not candidates:
             return None
         expected_sha = getattr(getattr(doc, "provenance_info", None), "source_sha256", "") or ""
@@ -140,8 +159,12 @@ def resolve_source_path(doc: KnowledgeDocument) -> Optional[str]:
             if (
                 os.path.commonpath([root_abs, cand_abs]) == root_abs
                 and os.path.commonpath([root_real, cand_real]) == root_real
-                and os.path.exists(cand_real)
+                and os.path.isfile(cand_real)
+                and _allowed_source_path(cand_real)
             ):
-                return cand_abs
+                return cand_real
         return None
-    return uri if os.path.isabs(uri) and os.path.exists(uri) and _allowed_source_path(uri) else None
+    if os.path.isabs(uri):
+        real_uri = os.path.realpath(uri)
+        return real_uri if os.path.isfile(real_uri) and _allowed_source_path(real_uri) else None
+    return None

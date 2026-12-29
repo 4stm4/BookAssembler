@@ -211,7 +211,10 @@ def _split_at_headings(flat: List[Any], body: float) -> List[Any]:
 
 def _piece(block: Any, lines: List[Any], printed: List[Dict[str, Any]], k: int) -> Any:
     """A block of some of a block's lines, with their print."""
-    texts = {" ".join(getattr(sp, "text", "") for sp in il.spans).strip() for il in lines}
+    needed: Dict[str, int] = {}
+    for il in lines:
+        t = " ".join(getattr(sp, "text", "") for sp in il.spans).strip()
+        needed[t] = needed.get(t, 0) + 1
     boxes = [il.visual_layout.bounding_box for il in lines
              if getattr(il, "visual_layout", None) is not None and il.visual_layout.bounding_box]
     vl = block.visual_layout
@@ -229,7 +232,12 @@ def _piece(block: Any, lines: List[Any], printed: List[Dict[str, Any]], k: int) 
         classification_confidence=block.classification_confidence,
         confidence_score=block.confidence_score,
     )
-    own = [pl for pl in printed if (pl.get("text") or "").strip() in texts]
+    own: List[Dict[str, Any]] = []
+    for pl in printed:
+        t = (pl.get("text") or "").strip()
+        if needed.get(t, 0) > 0:
+            own.append(pl)
+            needed[t] -= 1
     if own:
         piece.metadata["printed_lines"] = own
     return piece

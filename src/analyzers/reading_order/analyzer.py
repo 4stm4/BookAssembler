@@ -1,9 +1,12 @@
 """reading_order: The analyzer itself: orchestration and KRM writes."""
 
+import logging
 from typing import Any, Dict, List, Optional
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission, RGPermission
 from src.graph.knowledge_graph import KnowledgeGraph
-from src.graph.reading_graph import ReadingGraph, ReadingTrack
+from src.graph.reading_graph import CyclicReadingPathError, ReadingGraph, ReadingTrack
+
+log = logging.getLogger(__name__)
 from src.krm.models import (
     BaseKRMNode,
     CodeBlock,
@@ -74,26 +77,37 @@ class ReadingOrderAnalyzer(BaseAnalyzer):
                 analyzer_name=self.manifest.name,
             )
 
-        # CAPTION_FLOW for figures with captions (only when target is live)
+        # CAPTION_FLOW for figures and tables with captions (only when target is live)
         live_ids = {leaf.id for leaf in leaves}
         for leaf in leaves:
-            if isinstance(leaf, FigureBlock) and leaf.caption_id and leaf.caption_id in live_ids:
-                rg.add_step(
-                    leaf.id,
-                    leaf.caption_id,
-                    track=ReadingTrack.CAPTION_FLOW,
-                    confidence=1.0,
-                    analyzer_name=self.manifest.name,
-                )
+            if (
+                isinstance(leaf, (FigureBlock, TableBlock))
+                and leaf.caption_id
+                and leaf.caption_id in live_ids
+                and leaf.caption_id != leaf.id
+            ):
+                try:
+                    rg.add_step(
+                        leaf.id,
+                        leaf.caption_id,
+                        track=ReadingTrack.CAPTION_FLOW,
+                        confidence=1.0,
+                        analyzer_name=self.manifest.name,
+                    )
+                except CyclicReadingPathError:
+                    log.warning("Skipping cyclic CAPTION_FLOW edge %s -> %s", leaf.id, leaf.caption_id)
 
         # FOOTNOTE_FLOW (only when target footnote is live)
         for block_id, footnote_id in footnote_refs:
-            if footnote_id not in live_ids:
+            if footnote_id not in live_ids or footnote_id == block_id:
                 continue
-            rg.add_step(
-                block_id,
-                footnote_id,
-                track=ReadingTrack.FOOTNOTE_FLOW,
-                confidence=0.9,
-                analyzer_name=self.manifest.name,
-            )
+            try:
+                rg.add_step(
+                    block_id,
+                    footnote_id,
+                    track=ReadingTrack.FOOTNOTE_FLOW,
+                    confidence=0.9,
+                    analyzer_name=self.manifest.name,
+                )
+            except CyclicReadingPathError:
+                log.warning("Skipping cyclic FOOTNOTE_FLOW edge %s -> %s", block_id, footnote_id)

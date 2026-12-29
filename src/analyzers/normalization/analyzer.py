@@ -46,4 +46,6 @@ class NormalizationAnalyzer(BaseAnalyzer):
             if normalized != original:
                 change_ratio = abs(len(original) - len(normalized)) / max(len(original), 1)
                 span.text = normalized
-                span.confidence_score = max(0.5, 1.0 - change_ratio)
+                penalty = max(0.5, 1.0 - change_ratio)
+                span.extraction_confidence = min(span.extraction_confidence, penalty)
+                span.confidence_score = min(span.confidence_score, penalty)

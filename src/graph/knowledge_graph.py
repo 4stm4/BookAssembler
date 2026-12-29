@@ -133,7 +133,7 @@ class KnowledgeGraph:
         If an edge with identical (source_id, target_id, relation_type, analyzer_name) exists,
         its confidence score and metadata are updated idempotently without duplicating the edge.
         """
-        edge_metadata = metadata if metadata is not None else {}
+        edge_metadata = dict(metadata) if metadata is not None else {}
         lookup_key = (source_id, target_id, relation_type, analyzer_name)
 
         if lookup_key in self._edge_index:

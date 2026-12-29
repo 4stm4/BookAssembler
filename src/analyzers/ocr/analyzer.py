@@ -98,11 +98,7 @@ class OCRAnalyzer(BaseAnalyzer):
             log.info("OCRAnalyzer: cannot resolve source PDF — skipping")
         else:
             host, model, kind = agents[0]
-            self._ocr_agents = agents
-            try:
-                texts = self._fetch(targets, pdf_path, host, kind, model)
-            finally:
-                self._ocr_agents = None
+            texts = self._fetch(targets, pdf_path, host, kind, model, agents=agents)
 
         # Applied in page order, never in completion order (RFC 0009 §5.2).
         recovered = 0
@@ -135,18 +131,24 @@ class OCRAnalyzer(BaseAnalyzer):
     def _fetch(
         self, targets: List[Tuple[Any, ContainerUnit]], pdf_path: str,
         host: str, kind: str, model: Optional[str],
+        agents: Optional[List[Tuple[str, Optional[str], str]]] = None,
     ) -> Dict[int, Any]:
         pages = [page_of(node) for node, _ in targets]
         budget = max(MIN_FAILURE_BUDGET, int(len(targets) * FAILURE_BUDGET_RATIO))
-        agents = getattr(self, "_ocr_agents", None) or [(host, model, kind)]
+        pool = list(agents) if agents else [(host, model, kind)]
         import threading
-        self._page_image_sizes: Dict[int, Tuple[int, int]] = {}
-        self._page_image_sizes_lock = threading.Lock()
+        image_sizes: Dict[int, Tuple[int, int]] = {}
+        image_sizes_lock = threading.Lock()
 
         def _run_one(item: Tuple[int, Optional[int]]) -> str:
             idx, pg = item
-            ahost, amodel, akind = agents[idx % len(agents)]
-            return self._ocr_page(pdf_path, pg, ahost, akind, amodel)
+            ahost, amodel, akind = pool[idx % len(pool)]
+            ordered = [(ahost, amodel, akind)] + [a for a in pool if a != (ahost, amodel, akind)]
+            return self._ocr_page(
+                pdf_path, pg, ahost, akind, amodel,
+                agents=ordered, image_sizes=image_sizes,
+                image_sizes_lock=image_sizes_lock, size_key=idx,
+            )
 
         by_index, failures = run_bounded(
             list(enumerate(pages)),
@@ -158,15 +160,20 @@ class OCRAnalyzer(BaseAnalyzer):
         if failures <= budget:
             missing = [
                 i for i in range(len(targets))
-                if not str(by_index.get(i) or "").strip()
+                if pages[i] is not None and not str(by_index.get(i) or "").strip()
             ]
             for i in missing:
                 pg = pages[i]
                 for attempt, delay in enumerate((2.0, 4.0), start=1):
                     time.sleep(delay)
-                    ahost, amodel, akind = agents[(i + attempt) % len(agents)]
+                    ahost, amodel, akind = pool[(i + attempt) % len(pool)]
+                    ordered = [(ahost, amodel, akind)] + [a for a in pool if a != (ahost, amodel, akind)]
                     try:
-                        reply = self._ocr_page(pdf_path, pg, ahost, akind, amodel)
+                        reply = self._ocr_page(
+                            pdf_path, pg, ahost, akind, amodel,
+                            agents=ordered, image_sizes=image_sizes,
+                            image_sizes_lock=image_sizes_lock, size_key=i,
+                        )
                     except Exception as exc:
                         log.warning("OCRAnalyzer rescue p.%s attempt %d failed: %s", pg, attempt, exc)
                         reply = ""
@@ -176,7 +183,7 @@ class OCRAnalyzer(BaseAnalyzer):
         return {
             id(node): (
                 (by_index.get(i) or ""),
-                self._page_image_sizes.get(pages[i]) if pages[i] is not None else None,
+                image_sizes.get(i),
             )
             for i, (node, _) in enumerate(targets)
         }
@@ -184,6 +191,10 @@ class OCRAnalyzer(BaseAnalyzer):
     def _ocr_page(
         self, pdf_path: str, page_index: Optional[int],
         host: str, kind: str, model: Optional[str],
+        agents: Optional[List[Tuple[str, Optional[str], str]]] = None,
+        image_sizes: Optional[Dict[int, Tuple[int, int]]] = None,
+        image_sizes_lock: Optional[Any] = None,
+        size_key: Optional[int] = None,
     ) -> str:
         if page_index is None:
             return ""
@@ -212,25 +223,23 @@ class OCRAnalyzer(BaseAnalyzer):
             import io
             from PIL import Image
             with Image.open(io.BytesIO(png)) as _im:
-                sizes = getattr(self, "_page_image_sizes", None)
-                lock = getattr(self, "_page_image_sizes_lock", None)
-                if isinstance(sizes, dict):
-                    if lock is not None:
-                        with lock:
-                            sizes[page_index] = _im.size
+                key = page_index if size_key is None else size_key
+                if isinstance(image_sizes, dict):
+                    if image_sizes_lock is not None:
+                        with image_sizes_lock:
+                            image_sizes[key] = _im.size
                     else:
-                        sizes[page_index] = _im.size
+                        image_sizes[key] = _im.size
         except Exception as exc:
             log.debug("OCR page image dimensions could not be read (%s)", type(exc).__name__)
         # Task "ocr", not "vision": both run the same model, but only
         # this one is class `blocking` — without it the page has no
         # text at all (RFC 0022 §4.4, §4.5).
         extra: Dict[str, Any] = {"max_new_tokens": 8192} if kind == "openai" else {}
-        agents = getattr(self, "_ocr_agents", None)
         if agents and len(agents) > 1:
             return call_infer_with_failover(
                 agents, "ocr", png, prompt=_PROMPT,
-                start_index=page_index or 0,
+                start_index=0,
                 timeout=OCR_TIMEOUT, attempts=OCR_ATTEMPTS,
                 **extra,
             ) or ""

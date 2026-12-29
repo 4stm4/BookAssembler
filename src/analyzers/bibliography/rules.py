@@ -13,13 +13,10 @@ from src.krm.models import (
 def _is_bib_container(container: ContainerUnit) -> bool:
     if container.semantic_type == "bibliography":
         return True
-    title = (container.title or "").strip().lower()
+    title = re.sub(r"^\d+(?:\.\d+)*\.?\s+", "", (container.title or "").strip().lower()).rstrip(":.")
     if not title:
         return False
-    for hint in _BIB_TITLES:
-        if hint in title:
-            return True
-    return False
+    return title in _BIB_TITLES
 
 def _fabricate_key(authors: List[str], year: Optional[int]) -> str:
     author_part = ""

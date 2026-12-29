@@ -54,6 +54,8 @@ class CalloutDetectorAnalyzer(BaseAnalyzer):
             self._process(root)
 
     def _process(self, container: ContainerUnit) -> None:
+        if getattr(container, "is_tombstoned", False):
+            return
         for child in container.children:
             if isinstance(child, ContainerUnit):
                 self._process(child)
@@ -81,6 +83,9 @@ class CalloutDetectorAnalyzer(BaseAnalyzer):
                 severity=severity,
                 label=label.strip(),
                 content=[child],
+                parent_container_id=child.parent_container_id,
+                provenance_info=child.provenance_info,
+                metadata=dict(child.metadata) if child.metadata else {},
                 visual_layout=child.visual_layout,
                 extraction_confidence=child.extraction_confidence,
                 classification_confidence=0.85,
@@ -89,6 +94,7 @@ class CalloutDetectorAnalyzer(BaseAnalyzer):
             original_id = child.id
             callout.id = original_id  # RFC 0001 §2.3
             child.id = derive_composite_id("callout-body", original_id)
+            child.parent_container_id = callout.id
             new_children.append(callout)
 
         container.children = new_children

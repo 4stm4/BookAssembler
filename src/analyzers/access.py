@@ -16,6 +16,7 @@ another — the difference is a parameter here, not a second implementation
 somewhere else.
 """
 
+import math
 from typing import Any, Iterator, Optional
 
 def positioned_text(words: list[dict]) -> str:
@@ -83,4 +84,9 @@ def font_size(node: Any, default: Optional[float] = None) -> Optional[float]:
     st = style_of(node)
     if st is None:
         return default
-    return float(getattr(st, "font_size_pt", 0) or 0) or default
+    raw = getattr(st, "font_size_pt", 0) or 0
+    try:
+        size = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return size if math.isfinite(size) and size > 0 else default
