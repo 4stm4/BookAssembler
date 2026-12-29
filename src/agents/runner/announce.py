@@ -16,16 +16,30 @@ import urllib.request
 log = logging.getLogger(__name__)
 
 
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _post_once(url: str, body: bytes, timeout: float) -> int:
     """Return HTTP status, or 0 on network-level failure."""
     req = urllib.request.Request(
         url, data=body, headers={"Content-Type": "application/json"}, method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        opener = urllib.request.urlopen if urllib.request.urlopen is not _ORIG_URLOPEN else _NO_REDIRECT_OPENER.open
+        with opener(req, timeout=timeout) as r:
             return int(getattr(r, "status", 200))
     except urllib.error.HTTPError as e:
-        return int(e.code)
+        code = int(e.code)
+        e.close()
+        return code
     except Exception as e:
         log.warning("announce network error: %s", e)
         return 0

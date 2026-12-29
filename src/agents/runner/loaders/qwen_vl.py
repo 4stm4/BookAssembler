@@ -124,19 +124,39 @@ class QwenVLLoader:
             n_gpu = torch.cuda.device_count()
             log.info("QwenVL: loading %s on %d GPU(s)", self._model_id, n_gpu)
 
-            self._model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                self._model_id,
-                torch_dtype=torch.float16,
-                device_map="auto",
-            )
-            # 2×T4 → allow a bigger visual context; single T4 → smaller.
-            max_pixels = (1280 if n_gpu >= 2 else 768) * 28 * 28
-            self._processor = AutoProcessor.from_pretrained(
-                self._model_id,
-                min_pixels=256 * 28 * 28,
-                max_pixels=max_pixels,
-            )
-            self._process_vision_info = process_vision_info
+            try:
+                load_kwargs: Dict[str, Any] = {
+                    "torch_dtype": torch.float16,
+                    "device_map": "auto",
+                    "use_safetensors": True,
+                }
+                rev = os.environ.get("KAE_QWEN_VL_REVISION", "").strip()
+                if rev:
+                    load_kwargs["revision"] = rev
+                self._model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    self._model_id,
+                    **load_kwargs,
+                )
+                # 2×T4 → allow a bigger visual context; single T4 → smaller.
+                max_pixels = (1280 if n_gpu >= 2 else 768) * 28 * 28
+                proc_kwargs: Dict[str, Any] = {
+                    "min_pixels": 256 * 28 * 28,
+                    "max_pixels": max_pixels,
+                }
+                if rev:
+                    proc_kwargs["revision"] = rev
+                self._processor = AutoProcessor.from_pretrained(
+                    self._model_id,
+                    **proc_kwargs,
+                )
+                self._process_vision_info = process_vision_info
+            except BaseException:
+                self._model = None
+                self._processor = None
+                self._process_vision_info = None
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                raise
 
         await asyncio.to_thread(_load_sync)
         self.loaded = True
@@ -179,11 +199,13 @@ class QwenVLLoader:
 
         def _infer_sync() -> str:
             tmp_path = None
-            if image_png is not None:
-                fd, tmp_path = tempfile.mkstemp(suffix=".png")
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(image_png)
+            fd = -1
             try:
+                if image_png is not None:
+                    fd, tmp_path = tempfile.mkstemp(suffix=".png")
+                    with os.fdopen(fd, "wb") as fh:
+                        fd = -1
+                        fh.write(image_png)
                 content = []
                 if tmp_path is not None:
                     content.append({"type": "image", "image": tmp_path})
@@ -215,6 +237,8 @@ class QwenVLLoader:
                 )[0]
                 return str(decoded)
             finally:
+                if fd >= 0:
+                    os.close(fd)
                 try:
                     if tmp_path is not None:
                         os.remove(tmp_path)

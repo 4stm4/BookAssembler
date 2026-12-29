@@ -10,8 +10,9 @@ Heavy deps imported lazily so CPU-only environments can import this module.
 
 import asyncio
 import logging
+import os
 import time
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 log = logging.getLogger(__name__)
 
@@ -56,12 +57,27 @@ class QwenTextLoader:
             n_gpu = torch.cuda.device_count()
             log.info("QwenText: loading %s on %d GPU(s)", self._model_id, n_gpu)
 
-            self._tokenizer = AutoTokenizer.from_pretrained(self._model_id)
-            self._model = AutoModelForCausalLM.from_pretrained(
-                self._model_id,
-                torch_dtype=torch.float16,
-                device_map="auto",
-            )
+            try:
+                rev = os.environ.get("KAE_QWEN_TEXT_REVISION", "").strip()
+                tok_kwargs: Dict[str, Any] = {"revision": rev} if rev else {}
+                model_kwargs: Dict[str, Any] = {
+                    "torch_dtype": torch.float16,
+                    "device_map": "auto",
+                    "use_safetensors": True,
+                }
+                if rev:
+                    model_kwargs["revision"] = rev
+                self._tokenizer = AutoTokenizer.from_pretrained(self._model_id, **tok_kwargs)
+                self._model = AutoModelForCausalLM.from_pretrained(
+                    self._model_id,
+                    **model_kwargs,
+                )
+            except BaseException:
+                self._model = None
+                self._tokenizer = None
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                raise
 
         await asyncio.to_thread(_load_sync)
         self.loaded = True

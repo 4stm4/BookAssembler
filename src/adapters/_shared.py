@@ -34,7 +34,7 @@ def fallback_title(source_uri: str) -> str:
     """
     if not source_uri:
         return "Untitled Document"
-    base_name = source_uri.rstrip("/").split("/")[-1].split("?")[0]
+    base_name = source_uri.rstrip("/").split("/")[-1].split("?")[0].split("#")[0]
     if "." in base_name:
         derived = base_name.rsplit(".", 1)[0]
         return derived if derived else "Untitled Document"
@@ -105,6 +105,7 @@ def render_markdown(
     paragraph_lines: List[str] = []
     code_lines: List[str] = []
     code_language: Optional[str] = None
+    code_fence: Optional[str] = None
     in_code_block = False
     title_taken = not set_title_from_h1
 
@@ -138,16 +139,27 @@ def render_markdown(
     for line in text.splitlines():
         stripped = line.strip()
 
-        if stripped.startswith("```"):
+        fence_match = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
+        if fence_match:
+            fence_tok, fence_info = fence_match.group(1), fence_match.group(2)
             if in_code_block:
-                flush_code()
-                in_code_block = False
-            else:
+                if (
+                    code_fence is not None
+                    and fence_tok[0] == code_fence[0]
+                    and len(fence_tok) >= len(code_fence)
+                    and not fence_info.strip()
+                ):
+                    flush_code()
+                    in_code_block = False
+                    code_fence = None
+                    continue
+            elif fence_tok[0] not in fence_info:
                 flush_paragraph()
                 in_code_block = True
-                code_language = stripped[3:].strip() or None
+                code_fence = fence_tok
+                code_language = fence_info.strip() or None
                 code_lines = []
-            continue
+                continue
 
         if in_code_block:
             code_lines.append(line)

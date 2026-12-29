@@ -28,6 +28,10 @@ class RunnerMetrics:
             self.infer_errors_total += 1
 
 
+def _esc_label(value: str) -> str:
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
 def render(m: RunnerMetrics, models_loaded: list, vram_used_mb: int) -> str:
     up = time.time() - m.started_at
     avg = (m.infer_duration_sum / m.infer_duration_count
@@ -56,7 +60,7 @@ def render(m: RunnerMetrics, models_loaded: list, vram_used_mb: int) -> str:
         f"kae_runner_model_unloads_total {m.model_unloads_total}",
     ]
     for name in models_loaded:
-        lines.append(f'kae_runner_model_loaded{{name="{name}"}} 1')
+        lines.append(f'kae_runner_model_loaded{{name="{_esc_label(name)}"}} 1')
     for task, n in sorted(m.per_task.items()):
-        lines.append(f'kae_runner_infer_task_total{{task="{task}"}} {n}')
+        lines.append(f'kae_runner_infer_task_total{{task="{_esc_label(task)}"}} {n}')
     return "\n".join(lines) + "\n"

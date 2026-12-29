@@ -50,13 +50,13 @@ class InferRequest(BaseModel):
 
     task: str
     image_b64: Optional[str] = None
-    prompt: Optional[str] = None
+    prompt: Optional[str] = Field(default=None, max_length=512 * 1024)
     # Longest useful answer; the loader's own ceiling still applies.
     max_new_tokens: Optional[int] = Field(default=None, ge=1)
 
 
 class OcrRequest(BaseModel):
-    image_b64: str
+    image_b64: str = Field(min_length=1)
     ocr_type: Optional[str] = "format"
 
 
@@ -67,15 +67,15 @@ class ImageTaskRequest(BaseModel):
     to send a request to the wrong queue.
     """
 
-    image_b64: str
-    prompt: Optional[str] = None
+    image_b64: str = Field(min_length=1)
+    prompt: Optional[str] = Field(default=None, max_length=512 * 1024)
     max_new_tokens: Optional[int] = Field(default=None, ge=1)
 
 
 class TextTaskRequest(BaseModel):
     """Body for a role-specific text endpoint (refine/translate)."""
 
-    prompt: str
+    prompt: str = Field(min_length=1, max_length=512 * 1024)
     max_new_tokens: Optional[int] = Field(default=None, ge=1)
 
 
@@ -243,9 +243,13 @@ def create_app(cfg: Optional[RunnerConfig] = None,
         return {"text": text}
 
     @app.post("/ocr", dependencies=[Depends(_require_token)])
-    async def ocr(body: OcrRequest) -> dict:
+    async def ocr(body: OcrRequest, request: Request) -> dict:
         png = _decode_png(body.image_b64)
-        text = await _do_infer("table", png, None)
+
+        async def wanted() -> bool:
+            return not await request.is_disconnected()
+
+        text = await _do_infer("table", png, None, wanted=wanted)
         return {"text": text}
 
     def _image_endpoint(task: str):
@@ -286,7 +290,7 @@ def create_app(cfg: Optional[RunnerConfig] = None,
     @app.post("/shutdown", dependencies=[Depends(_require_token)])
     async def shutdown() -> dict:
         log.warning("Shutdown requested — exiting in 200ms")
-        asyncio.get_event_loop().call_later(0.2, lambda: os._exit(0))
+        asyncio.get_running_loop().call_later(0.2, lambda: os._exit(0))
         return {"status": "stopping"}
 
     @app.exception_handler(Exception)

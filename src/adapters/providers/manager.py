@@ -67,6 +67,9 @@ class SEPManager:
         provider = self._providers.get(provider_id)
         if provider is None:
             raise KeyError(f"SEP Provider with ID '{provider_id}' not found")
+        cfg = self._configs.get(provider_id)
+        if cfg is not None and not cfg.is_active:
+            raise PermissionError(f"SEP Provider '{provider_id}' is disabled")
         return provider
 
     async def import_file_to_kae(
@@ -78,12 +81,17 @@ class SEPManager:
         """
         Streams file from provider and initializes processing Job in JobManager.
         """
+        if not file_id or "\x00" in file_id or "?" in file_id or "#" in file_id:
+            raise ValueError("Invalid SEP file_id")
+        rel_parts = [p for p in file_id.replace("\\", "/").lstrip("/").split("/") if p]
+        if not rel_parts or any(p == ".." for p in rel_parts):
+            raise ValueError("Invalid SEP file_id")
         provider = self.get_provider(provider_id)
         
         # Verify file stream capability (raises error if missing/unreachable)
         stream = await provider.get_file_stream(file_id)
         try:
-            source_uri = f"sep://{provider_id}/{file_id.lstrip('/')}"
+            source_uri = f"sep://{provider_id}/{'/'.join(rel_parts)}"
             job = job_manager.create_job(source_uri=source_uri)
             return job
         finally:

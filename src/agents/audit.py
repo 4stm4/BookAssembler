@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 
 def _dir_for(component: str) -> str:
     env = f"KAE_{component.upper()}_STATE_DIR"
-    return os.environ.get(env, os.path.join(os.getcwd(), f".{component}"))
+    return os.environ.get(env) or os.path.join(os.getcwd(), f".{component}")
 
 
 class AgentAudit:

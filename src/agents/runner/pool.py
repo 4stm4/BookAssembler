@@ -31,10 +31,13 @@ class ModelPool:
         self._by_task: Dict[str, ModelLoader] = {}       # task → loader
         self._loaders: Dict[str, ModelLoader] = {}       # loader.name → loader
         self._last_used: Dict[str, float] = {}           # loader.name → ts
+        self._pinned: Dict[str, int] = {}                # loader.name → active refcount
         self._lock = asyncio.Lock()
         self._infer_lock = asyncio.Lock()
 
     def register(self, loader: ModelLoader) -> None:
+        if loader.name in self._loaders and self._loaders[loader.name] is not loader:
+            raise ValueError(f"loader name '{loader.name}' already registered")
         for task in loader.tasks:
             if task in self._by_task and self._by_task[task] is not loader:
                 raise ValueError(
@@ -93,8 +96,10 @@ class ModelPool:
             self._last_used.pop(victim.name, None)
 
     def _lru_loaded_excluding(self, exclude: str) -> Optional[ModelLoader]:
-        candidates = [(ts, n) for n, ts in self._last_used.items()
-                      if n != exclude and self._loaders[n].loaded]
+        candidates = [
+            (ts, n) for n, ts in self._last_used.items()
+            if n != exclude and self._loaders[n].loaded and self._pinned.get(n, 0) == 0
+        ]
         if not candidates:
             return None
         candidates.sort()  # oldest first
@@ -105,19 +110,24 @@ class ModelPool:
                     max_new_tokens: Optional[int] = None,
                     wanted: Optional[Callable[[], Awaitable[bool]]] = None,
                     timeout: int = 120) -> str:
-        loader = await self.ensure_loaded(task)
         async with self._infer_lock:
             if wanted is not None and not await wanted():
                 raise Abandoned(task)
+            loader = await self.ensure_loaded(task)
+            self._pinned[loader.name] = self._pinned.get(loader.name, 0) + 1
             extra: Dict[str, Any] = {"max_new_tokens": max_new_tokens} if max_new_tokens else {}
             extra["timeout"] = timeout
             prev_task = getattr(self, "_active_infer", None)
             if prev_task is not None and not prev_task.done():
+                self._pinned[loader.name] = max(0, self._pinned.get(loader.name, 1) - 1)
                 raise asyncio.TimeoutError(
                     f"Previous inference is still unwinding; refusing concurrent {task}"
                 )
             task_coro = asyncio.create_task(
                 loader.infer(image_png, task, prompt=prompt, **extra)
+            )
+            task_coro.add_done_callback(
+                lambda t: None if t.cancelled() else t.exception()
             )
             self._active_infer = task_coro
             try:
@@ -126,20 +136,19 @@ class ModelPool:
                     timeout=timeout + 5,
                 )
             except asyncio.TimeoutError:
-                task_coro.add_done_callback(
-                    lambda t: None if t.cancelled() else t.exception()
-                )
                 log.error("ModelPool: %s inference timed out after %ds", task, timeout)
                 raise
             finally:
+                self._pinned[loader.name] = max(0, self._pinned.get(loader.name, 1) - 1)
                 if task_coro.done():
                     self._active_infer = None
         self._last_used[loader.name] = time.time()
         return result
 
     async def unload_all(self) -> None:
-        async with self._lock:
-            for ldr in list(self._loaders.values()):
-                if ldr.loaded:
-                    await ldr.unload()
-            self._last_used.clear()
+        async with self._infer_lock:
+            async with self._lock:
+                for ldr in list(self._loaders.values()):
+                    if ldr.loaded:
+                        await ldr.unload()
+                self._last_used.clear()

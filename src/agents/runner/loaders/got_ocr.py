@@ -107,19 +107,26 @@ class GotOcrLoader:
                 )
 
             log.info("GOT-OCR: loading %s (revision=%s)", self._model_id, revision)
-            self._tokenizer = AutoTokenizer.from_pretrained(
-                self._model_id, revision=revision, trust_remote_code=True,
-            )
-            self._model = AutoModel.from_pretrained(
-                self._model_id,
-                revision=revision,
-                trust_remote_code=True,
-                low_cpu_mem_usage=True,
-                device_map="cuda",
-                use_safetensors=True,
-                pad_token_id=self._tokenizer.eos_token_id,
-            )
-            self._model = self._model.eval().cuda()
+            try:
+                self._tokenizer = AutoTokenizer.from_pretrained(
+                    self._model_id, revision=revision, trust_remote_code=True,
+                )
+                self._model = AutoModel.from_pretrained(
+                    self._model_id,
+                    revision=revision,
+                    trust_remote_code=True,
+                    low_cpu_mem_usage=True,
+                    device_map="cuda",
+                    use_safetensors=True,
+                    pad_token_id=self._tokenizer.eos_token_id,
+                )
+                self._model = self._model.eval().cuda()
+            except BaseException:
+                self._model = None
+                self._tokenizer = None
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                raise
 
         await asyncio.to_thread(_load_sync)
         self.loaded = True
@@ -166,9 +173,10 @@ class GotOcrLoader:
 
         def _infer_sync() -> str:
             fd, tmp_path = tempfile.mkstemp(suffix=".png")
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(image_png)
             try:
+                with os.fdopen(fd, "wb") as fh:
+                    fd = -1
+                    fh.write(image_png)
                 import torch
                 with torch.no_grad():
                     text = self._model.chat(
@@ -183,6 +191,8 @@ class GotOcrLoader:
                     raise TimeoutError(f"{task} inference exceeded {timeout}s")
                 return str(text)
             finally:
+                if fd >= 0:
+                    os.close(fd)
                 try:
                     os.remove(tmp_path)
                 except OSError:

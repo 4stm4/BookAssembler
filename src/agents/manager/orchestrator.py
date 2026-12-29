@@ -99,13 +99,19 @@ class Orchestrator:
         if should_stop:
             log.warning("3+ infer errors — shutting down runner and cooling %ss",
                         self.cfg.cooldown)
-            if cli:
-                try:
-                    await cli.shutdown()
-                except Exception:
-                    log.debug("runner shutdown failed during cooldown")
-            await asyncio.sleep(self.cfg.cooldown)
-            async with self.state.lock:
-                # Never overwrite a healthy runner that announced during cooldown.
-                if self.state.status == RunnerStatus.STOPPING and self.state.runner_url is None:
-                    self.state._set_status_locked(RunnerStatus.COLD)
+
+            async def _cooldown() -> None:
+                if cli:
+                    try:
+                        await cli.shutdown()
+                    except Exception:
+                        log.debug("runner shutdown failed during cooldown")
+                await asyncio.sleep(self.cfg.cooldown)
+                async with self.state.lock:
+                    # Never overwrite a healthy runner that announced during cooldown.
+                    if self.state.status == RunnerStatus.STOPPING and self.state.runner_url is None:
+                        self.state._set_status_locked(RunnerStatus.COLD)
+
+            prev = getattr(self, "_cooldown_task", None)
+            if prev is None or prev.done():
+                self._cooldown_task = asyncio.create_task(_cooldown())

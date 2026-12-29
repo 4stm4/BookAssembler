@@ -15,16 +15,19 @@ class AuditLogger:
         self._prev_hash = "0" * 64
 
         if os.path.exists(self._log_path):
-            with open(self._log_path, "r") as f:
+            with open(self._log_path, "r", encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
                         continue
                     try:
                         record = json.loads(line)
-                        self._seq = record.get("seq", 0)
-                        self._prev_hash = hashlib.sha256(line.encode()).hexdigest()
-                    except json.JSONDecodeError:
+                        if isinstance(record, dict):
+                            seq = record.get("seq", 0)
+                            if isinstance(seq, int) and not isinstance(seq, bool):
+                                self._seq = seq
+                        self._prev_hash = hashlib.sha256(line.encode("utf-8")).hexdigest()
+                    except (json.JSONDecodeError, UnicodeDecodeError):
                         pass
 
     def log(
@@ -34,9 +37,9 @@ class AuditLogger:
         details: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         with self._lock:
-            self._seq += 1
+            next_seq = self._seq + 1
             record = {
-                "seq": self._seq,
+                "seq": next_seq,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "event_type": event_type,
                 "actor": actor,
@@ -44,9 +47,12 @@ class AuditLogger:
                 "prev_hash": self._prev_hash,
             }
             line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-            self._prev_hash = hashlib.sha256(line.encode()).hexdigest()
+            next_hash = hashlib.sha256(line.encode("utf-8")).hexdigest()
 
-            with open(self._log_path, "a") as f:
+            with open(self._log_path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
+                f.flush()
 
+            self._seq = next_seq
+            self._prev_hash = next_hash
             return record

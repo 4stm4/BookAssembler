@@ -50,6 +50,10 @@ class Metrics:
             self.queue_high_water = depth
 
 
+def _esc_label(value: str) -> str:
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
 def render(metrics: Metrics, gpu_seconds_used: float, queue_depth: int) -> str:
     """Prometheus text exposition."""
     up = time.time() - metrics.started_at
@@ -91,7 +95,7 @@ def render(metrics: Metrics, gpu_seconds_used: float, queue_depth: int) -> str:
         f"kae_queue_high_water {metrics.queue_high_water}",
     ]
     for task, n in sorted(metrics.per_task.items()):
-        lines.append(f'kae_infer_task_total{{task="{task}"}} {n}')
+        lines.append(f'kae_infer_task_total{{task="{_esc_label(task)}"}} {n}')
 
     # Per-class queue wait — the metric that shows starvation (RFC 0022 §7.1).
     lines += [

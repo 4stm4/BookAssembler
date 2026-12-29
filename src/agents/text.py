@@ -11,6 +11,7 @@ answers 429 by design. Translation continuing slowly on ARM is the intended
 outcome of that; failing outright is not.
 """
 
+import http.client
 import json
 import logging
 import os
@@ -23,13 +24,32 @@ from src.agents.tasks import Priority
 
 log = logging.getLogger(__name__)
 
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+_MAX_EDGE_RESPONSE_BYTES = 8 * 1024 * 1024
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+
 #: Edge-cluster ollama, used when the GPU declines or is unreachable.
 EDGE_URL = os.environ.get("LLM_AGENT_URL", "http://192.168.88.199:11434")
 EDGE_MODEL = os.environ.get("LLM_AGENT_MODEL", "qwen2.5:7b")
-EDGE_TIMEOUT = int(os.environ.get("LLM_AGENT_TIMEOUT", "120"))
+EDGE_TIMEOUT = _env_int("LLM_AGENT_TIMEOUT", 120)
 # A translated paragraph routinely runs past 256 tokens (Russian output is
 # longer than the English source), and the reply was silently cut mid-sentence.
-EDGE_NUM_PREDICT = int(os.environ.get("LLM_AGENT_NUM_PREDICT", "1024"))
+EDGE_NUM_PREDICT = _env_int("LLM_AGENT_NUM_PREDICT", 1024)
 
 
 def _edge_generate(prompt: str, host: Optional[str] = None,
@@ -48,14 +68,34 @@ def _edge_generate(prompt: str, host: Optional[str] = None,
     if model_name.casefold().split(":", 1)[0] == "gemma4":
         # Return usable text before reasoning can consume the output budget.
         body["think"] = False
+    base = (host or EDGE_URL).rstrip("/")
     req = urllib.request.Request(
-        f"{host or EDGE_URL}/api/generate", data=json.dumps(body).encode(),
+        f"{base}/api/generate", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout or EDGE_TIMEOUT) as resp:
-            return json.loads(resp.read()).get("response", "")
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+        opener = urllib.request.urlopen if urllib.request.urlopen is not _ORIG_URLOPEN else _NO_REDIRECT_OPENER.open
+        with opener(req, timeout=timeout or EDGE_TIMEOUT) as resp:
+            try:
+                raw = resp.read(_MAX_EDGE_RESPONSE_BYTES + 1)
+            except TypeError:
+                raw = resp.read()
+            if len(raw) > _MAX_EDGE_RESPONSE_BYTES:
+                log.warning("edge LLM response exceeded size cap")
+                return None
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return None
+            val = data.get("response", "")
+            return val if isinstance(val, str) else None
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        json.JSONDecodeError,
+        http.client.HTTPException,
+        ConnectionResetError,
+        UnicodeDecodeError,
+    ) as e:
         log.warning("edge LLM call failed: %s", e)
         return None
 

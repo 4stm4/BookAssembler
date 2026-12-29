@@ -81,7 +81,7 @@ class Scheduler:
         """
         if priority >= Priority.BULK:
             return int(Priority.STRUCTURAL)
-        return int(Priority.BLOCKING)
+        return min(int(priority), int(Priority.BLOCKING))
 
     def _effective(self, w: _Waiter, now: float) -> int:
         if self.aging_seconds <= 0:
@@ -89,8 +89,8 @@ class Scheduler:
         steps = int((now - w.queued_at) // self.aging_seconds)
         return max(self._floor(w.priority), w.priority - steps)
 
-    def _bulk_would_take_the_last_slot(self, priority: int) -> bool:
-        if priority < Priority.BULK or self.concurrency < 2:
+    def _bulk_would_take_the_last_slot(self, effective_priority: int) -> bool:
+        if effective_priority < Priority.BULK or self.concurrency < 2:
             return False
         return self.in_flight + 1 >= self.concurrency
 
@@ -103,12 +103,13 @@ class Scheduler:
         for w in self._waiting:
             if w.cancelled:
                 continue
-            if self._bulk_would_take_the_last_slot(w.priority):
+            eff = self._effective(w, now)
+            if self._bulk_would_take_the_last_slot(eff):
                 continue
             # Ageing first, then arrival order: two requests of the same
             # effective class are served in the order they were queued, which
             # is what makes a run reproducible.
-            key = (self._effective(w, now), w.seq)
+            key = (eff, w.seq)
             if best_key is None or key < best_key:
                 best, best_key = w, key
         return best
@@ -137,13 +138,12 @@ class Scheduler:
         except asyncio.CancelledError:
             # The client hung up. Drop it rather than hold a slot for a page
             # nobody is looking at any more (§5.6 rule 4).
-            async with self._lock:
-                w.cancelled = True
-                if w in self._waiting:
-                    self._waiting.remove(w)
-                else:
-                    self._release_locked(w.priority)
-                await self._promote()
+            w.cancelled = True
+            if w in self._waiting:
+                self._waiting.remove(w)
+            else:
+                self._release_locked(w.priority)
+            await asyncio.shield(self._promote())
             raise
 
     def _release_locked(self, priority: int) -> None:

@@ -69,9 +69,11 @@ def validate_runner_url(url: str, *, allow_local: bool = False) -> str:
         if not allow_local and _is_non_public(ip):
             raise AnnounceUrlError(f"non-public host not allowed: {host}")
     else:
-        # Textual host — reject explicit localhost / .local (with or without trailing dot).
+        # Textual host — reject explicit localhost / *.localhost / .local (with or without trailing dot).
         low = host.lower().rstrip(".")
-        if not allow_local and (low == "localhost" or low.endswith(".local")):
+        if not allow_local and (
+            low == "localhost" or low.endswith(".localhost") or low.endswith(".local")
+        ):
             raise AnnounceUrlError(f"non-public host not allowed: {host}")
         if not allow_local:
             try:

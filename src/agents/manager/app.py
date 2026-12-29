@@ -167,7 +167,9 @@ def create_app(cfg: Optional[ManagerConfig] = None,
 
         # 1. Validate the URL — public scheme + host, no loopback in prod.
         try:
-            url = validate_runner_url(body.url, allow_local=cfg.announce_allow_local)
+            url = await _asyncio.to_thread(
+                validate_runner_url, body.url, allow_local=cfg.announce_allow_local
+            )
         except AnnounceUrlError as e:
             metrics.announce_rejected_total += 1
             raise HTTPException(400, f"bad url: {e}") from e
@@ -194,17 +196,20 @@ def create_app(cfg: Optional[ManagerConfig] = None,
 
             replaced = state.runner_url if state.runner_url and state.runner_url != url else None
             await state.announce_runner(url)
+            if replaced is not None:
+                await state.set_status(RunnerStatus.WARMING)
 
         # 3. Optimistic single probe so status flips warming → up quickly.
+        probed_url = url
         cli = orch.client()
         if cli:
             try:
-                if await cli.ready(timeout=3.0):
-                    await state.set_status(RunnerStatus.UP)
-                else:
-                    await state.set_status(RunnerStatus.WARMING)
+                is_ready = await cli.ready(timeout=3.0)
             except Exception:
-                await state.set_status(RunnerStatus.WARMING)
+                is_ready = False
+            async with state.lock:
+                if state.runner_url == probed_url:
+                    state._set_status_locked(RunnerStatus.UP if is_ready else RunnerStatus.WARMING)
         metrics.announce_total += 1
         audit.runner_announced(url, status=state.status.value, replaced=replaced)
         log.info("Runner announced at %s (status=%s)", url, state.status.value)
@@ -238,14 +243,16 @@ def create_app(cfg: Optional[ManagerConfig] = None,
 
         queued_at = time.time()
         acquired = False
+        infer_started: Optional[float] = None
         t0 = time.time()
         ok = False
         try:
             await scheduler.acquire(klass)
             acquired = True
             metrics.observe_queue_wait(int(klass), time.time() - queued_at)
-            t0 = time.time()
             client = await orch.ensure_ready()
+            infer_started = time.time()
+            t0 = infer_started
             text = await client.infer(image_png, task, prompt=prompt,
                                       timeout=cfg.infer_timeout)
             await state.mark_infer_ok()
@@ -256,23 +263,24 @@ def create_app(cfg: Optional[ManagerConfig] = None,
         except TimeoutError as e:
             await orch.note_infer_error(str(e))
             audit.infer_failed(task, f"timeout: {e}")
-            raise HTTPException(504, f"Runner timeout: {e}") from e
+            raise HTTPException(504, "Runner timeout") from e
         except Exception as e:
             await orch.note_infer_error(str(e))
             audit.infer_failed(task, str(e))
             log.exception("infer failed")
-            raise HTTPException(503, f"Runner error: {e}") from e
+            raise HTTPException(503, "Runner error") from e
         finally:
             if acquired:
-                duration = time.time() - t0
-                metrics.record_infer(task, duration, ok)
-                if klass >= Priority.BULK:
-                    metrics.bulk_seconds_used += duration
+                duration = time.time() - t0 if infer_started is not None else 0.0
+                if infer_started is not None:
+                    metrics.record_infer(task, duration, ok)
+                    if klass >= Priority.BULK:
+                        metrics.bulk_seconds_used += duration
                 if ok:
                     audit.infer_completed(task,
                                           duration_ms=int(duration * 1000),
                                           bytes_in=len(image_png or b""))
-                await scheduler.release(klass)
+                await _asyncio.shield(scheduler.release(klass))
             async with inflight_lock:
                 inflight_state["n"] -= 1
 

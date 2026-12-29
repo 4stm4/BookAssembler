@@ -20,6 +20,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 _DEFAULT_URLOPEN = urllib.request.urlopen
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+_MAX_RUNNER_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
 class RunnerClient:
@@ -42,8 +43,18 @@ class RunnerClient:
             )
             opener = urllib.request.urlopen if urllib.request.urlopen is not _DEFAULT_URLOPEN else _NO_REDIRECT_OPENER.open
             with opener(req, timeout=timeout) as r:
-                raw = r.read()
-                return json.loads(raw) if raw else {}
+                try:
+                    raw = r.read(_MAX_RUNNER_RESPONSE_BYTES + 1)
+                except TypeError:
+                    raw = r.read()
+                if len(raw) > _MAX_RUNNER_RESPONSE_BYTES:
+                    raise ValueError("Runner response exceeds size limit")
+                if not raw:
+                    return {}
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Runner response must be a JSON object")
+                return parsed
 
         return await asyncio.to_thread(_do)
 

@@ -63,18 +63,31 @@ class KAEGenericExecutor(Executor):
     async def run(self, *, job_id: UUID, payload: dict[str, Any], ctx: ExecContext) -> dict[str, Any]:
         str_id = str(job_id)
         doc_job_id = str(payload.get("job_id") or str_id)
+        safe_payload = {
+            k: _json_safe(v) for k, v in payload.items() if k != "file_path"
+        }
         token = self.bridge._mark_active(str_id, self.kind, doc_job_id)
-        self.bridge._subscribe_progress(str_id, self.kind, doc_job_id, payload)
 
         try:
+            self.bridge._subscribe_progress(str_id, self.kind, doc_job_id, safe_payload)
             if await ctx.is_cancelled():
+                await self.bridge.publish_event({
+                    "event": "job_cancelled",
+                    "job_id": doc_job_id,
+                    "task_id": str_id,
+                    "job_type": self.kind,
+                    "payload": safe_payload,
+                    "progress": 0.0,
+                    "status": "CANCELLED",
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                })
                 return {"status": "cancelled"}
             await self.bridge.publish_event({
                 "event": "job_started",
                 "job_id": doc_job_id,
                 "task_id": str_id,
                 "job_type": self.kind,
-                "payload": payload,
+                "payload": safe_payload,
                 "progress": 0.0,
                 "status": "RUNNING",
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -86,16 +99,26 @@ class KAEGenericExecutor(Executor):
                 await ctx.set_progress(0.5, message=f"Processing {self.kind} job...")
                 await asyncio.sleep(0.05)
                 await ctx.set_progress(1.0, message="Job execution finished")
-                result = {"status": "SUCCESS", "job_id": str_id, "kind": self.kind, "payload": payload}
+                result = {"status": "SUCCESS", "job_id": str_id, "kind": self.kind, "payload": safe_payload}
 
             if await ctx.is_cancelled():
+                await self.bridge.publish_event({
+                    "event": "job_cancelled",
+                    "job_id": doc_job_id,
+                    "task_id": str_id,
+                    "job_type": self.kind,
+                    "payload": safe_payload,
+                    "progress": 0.0,
+                    "status": "CANCELLED",
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                })
                 return result
             await self.bridge.publish_event({
                 "event": "job_completed",
                 "job_id": doc_job_id,
                 "task_id": str_id,
                 "job_type": self.kind,
-                "payload": payload,
+                "payload": safe_payload,
                 "progress": 1.0,
                 "status": "COMPLETED",
                 "result": _json_safe(result),
@@ -109,7 +132,7 @@ class KAEGenericExecutor(Executor):
                 "job_id": doc_job_id,
                 "task_id": str_id,
                 "job_type": self.kind,
-                "payload": payload,
+                "payload": safe_payload,
                 "progress": 0.0,
                 "status": "FAILED",
                 "error": str(exc),
@@ -148,13 +171,14 @@ class PyJobKitBridge:
         if db_path:
             try:
                 from pyjobkit.backends.sql import SQLBackend
+                from sqlalchemy.engine import URL
                 from sqlalchemy.ext.asyncio import create_async_engine
 
                 parent = os.path.dirname(os.path.abspath(db_path))
                 if parent:
                     os.makedirs(parent, exist_ok=True)
                 self._sql_engine = create_async_engine(
-                    f"sqlite+aiosqlite:///{os.path.abspath(db_path)}",
+                    URL.create("sqlite+aiosqlite", database=os.path.abspath(db_path)),
                     future=True,
                 )
                 self.backend: Any = SQLBackend(
@@ -171,11 +195,14 @@ class PyJobKitBridge:
         else:
             self.backend = MemoryBackend(lease_ttl_s=lease_ttl)
 
+        env_conc = os.environ.get("KAE_PYJOBKIT_CONCURRENCY", "4")
+        try:
+            default_conc = int(env_conc)
+        except ValueError:
+            default_conc = 4
         self.max_concurrency = max(
             1,
-            max_concurrency
-            if max_concurrency is not None
-            else int(os.environ.get("KAE_PYJOBKIT_CONCURRENCY", "4")),
+            max_concurrency if max_concurrency is not None else default_conc,
         )
         effective_poll = (
             poll_interval
@@ -205,7 +232,9 @@ class PyJobKitBridge:
         ):
             if key in worker_params:
                 worker_kwargs[key] = val
+        self._worker_kwargs = worker_kwargs
         self.worker = Worker(self.engine, **worker_kwargs)
+        self._worker_started_once = False
         self._worker_task: Optional[asyncio.Task[None]] = None
         self._init_lock = asyncio.Lock()
         self._handlers: Dict[str, JobHandlerCallable] = {}
@@ -241,6 +270,10 @@ class PyJobKitBridge:
     def start_worker(self) -> None:
         """Start background PyJobKit worker if not already running."""
         if self._worker_task is None or self._worker_task.done():
+            if self._worker_started_once:
+                self.worker = Worker(self.engine, **self._worker_kwargs)
+            self._worker_started_once = True
+
             async def _run_worker() -> None:
                 await self.init()
                 await self.worker.run()
@@ -252,8 +285,9 @@ class PyJobKitBridge:
         if self.worker is not None:
             self.worker.request_stop()
             if self._worker_task is not None:
+                stop_wait = float(self._worker_kwargs.get("stop_timeout", 15.0)) + 2.0
                 try:
-                    await asyncio.wait_for(self._worker_task, timeout=10.0)
+                    await asyncio.wait_for(self._worker_task, timeout=stop_wait)
                 except (asyncio.TimeoutError, asyncio.CancelledError):
                     self._worker_task.cancel()
                     try:
@@ -349,7 +383,11 @@ class PyJobKitBridge:
 
     async def cancel_job(self, task_id: str) -> bool:
         """Request cancellation of a queued or running PyJobKit job."""
-        if await self.get_job_info(task_id) is None:
+        info = await self.get_job_info(task_id)
+        if info is None:
+            return False
+        status = str(info.get("status", "")).lower()
+        if status in ("success", "successful", "completed", "failed", "cancelled", "canceled"):
             return False
         await self.engine.cancel(UUID(task_id))
         return True
