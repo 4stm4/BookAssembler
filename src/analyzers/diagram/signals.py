@@ -17,6 +17,9 @@ _RE_FIGURE_CAPTION = re.compile(r"^fig(?:ure|\.)?\s*(?:\d+[-.–]\d+|[^\s\d]{0,3
 
 _RE_SUBLABEL = re.compile(r"^\(?[a-g]\)?\s+\w", re.IGNORECASE)  # (a) Immediate
 
+# Repeated horizontal strokes/dots OCR reads off schematic wires and leaders.
+_RE_WIRE_RUN = re.compile(r"(?:[-–—=~_]{3,}|\.{4,})")
+
 MIN_LABELS = 6          # min short labels in a region to call it a diagram
 
 MAX_LABEL_WORDS = 4     # a "label" is a short text block

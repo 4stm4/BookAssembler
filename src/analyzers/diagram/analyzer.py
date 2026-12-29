@@ -31,7 +31,7 @@ from src.krm.models import (
 )
 
 from src.analyzers.diagram.ink import PageInk, drawn, is_figure, letters, printed_ink, read_page, strokes_ink, with_marks
-from src.analyzers.diagram.signals import BODY_ROW_EMS, COLUMN_INDENT_EMS, COLUMN_NEIGHBOR_EMS, FIGURE_ZOOM, GAP, INK_LEVEL, LEFT_PAD, MARGIN_SHADOW_HEIGHT, MARGIN_SHADOW_WIDTH, MASK_PAD, MAX_LABEL_WIDTH, MAX_LABEL_WORDS, MIN_LABELS, NOTE_LINES, NOTE_SIZE, PAD, PROSE_LINE_CHARS, REACH, RIGHT_PAD, TOUCH, _RE_FIGURE_CAPTION, _RE_SUBLABEL, log
+from src.analyzers.diagram.signals import BODY_ROW_EMS, COLUMN_INDENT_EMS, COLUMN_NEIGHBOR_EMS, FIGURE_ZOOM, GAP, INK_LEVEL, LEFT_PAD, MARGIN_SHADOW_HEIGHT, MARGIN_SHADOW_WIDTH, MASK_PAD, MAX_LABEL_WIDTH, MAX_LABEL_WORDS, MIN_LABELS, NOTE_LINES, NOTE_SIZE, PAD, PROSE_LINE_CHARS, REACH, RIGHT_PAD, TOUCH, _RE_FIGURE_CAPTION, _RE_SUBLABEL, _RE_WIRE_RUN, log
 from src.analyzers.diagram.rules import Box, _bbox_of, _runs_on, _size_of, _text_of, between, drawings, figure_area, holds, is_caption, is_small, meets, near, over
 from src.analyzers.heading.rules import _word_char_ratio, body_size
 from src.analyzers.heading.signals import MIN_WORD_CHAR_RATIO
@@ -55,6 +55,7 @@ class _Line:
     runs_on: bool
     page_text: bool = False
     body_row: bool = False
+    small: bool = False
 
     @property
     def fixed(self) -> bool:
@@ -199,7 +200,7 @@ class DiagramDetectorAnalyzer(BaseAnalyzer):
             gap = between(area, _bbox_of(caption)) if caption is not None else None
             for line in lines:
                 noted = gap is not None and holds(gap, line.box)
-                if line.caption or line.body_row or (line.fixed and not noted) or any(line is o for o in own):
+                if line.caption or (line.fixed and not noted) or any(line is o for o in own):
                     continue
                 if illustrated and not holds(strokes, line.box):
                     # Captions and reading exercises sit just outside
@@ -488,15 +489,15 @@ def _page_lines(np, ink: PageInk, page: int, blocks: List[Tuple[Any, ContainerUn
     body_tall = running[len(running) // 2] if running else 0.0
     for line, height in zip(lines, tall):
         width = line.box[2] - line.box[0]
-        # OCR can read a column as small print, especially on a photographed
-        # spread. A wide run of words or symbols still belongs to the page.
-        line.body_row = (width >= ink.ems(BODY_ROW_EMS)[0] and len(line.text) >= PROSE_LINE_CHARS
-                         and (len(line.text.split()) > MAX_LABEL_WORDS or
-                              sum(char.isalnum() for char in line.text) >= PROSE_LINE_CHARS * 0.75))
         size = next((pl.get("size") or 0.0 for pl in (line.block.metadata or {}).get("printed_lines") or []
                      if holds(line.box, tuple(pl["box"]))), 0.0)
+        line.small = is_small(size, ink.em, height, body_tall, line.text)
         reads = _word_char_ratio(line.text) >= MIN_WORD_CHAR_RATIO
-        line.page_text = line.caption or line.body_row or (reads and not is_small(size, ink.em, height, body_tall, line.text))
+        line.body_row = (width >= ink.ems(BODY_ROW_EMS)[0] and len(line.text) >= PROSE_LINE_CHARS
+                         and not (line.small and _RE_WIRE_RUN.search(line.text))
+                         and (len(line.text.split()) > MAX_LABEL_WORDS or
+                              sum(char.isalnum() for char in line.text) >= PROSE_LINE_CHARS * 0.75))
+        line.page_text = line.caption or line.body_row or (reads and not line.small)
     _protect_column_rows(lines, ink)
     return lines
 
@@ -533,7 +534,7 @@ def _caption_by(box: Box, lines: List[_Line]) -> Optional[Any]:
     if not stretches:
         return None
     gap, nearest = min(stretches, key=lambda found: found[0][3] - found[0][1])
-    running = [l for l in lines if l.fixed and not l.caption and meets(l.box, gap)]
+    running = [l for l in lines if l.fixed and not l.small and not l.caption and meets(l.box, gap)]
     return nearest if len(running) <= NOTE_LINES else None
 
 
