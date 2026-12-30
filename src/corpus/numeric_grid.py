@@ -8,8 +8,8 @@ import cv2
 import numpy as np
 
 from src.analyzers.table.boxes import BoxCell, BoxGrid, _table_from_box_grid
-from src.corpus.local_ocr import read_crop
-from src.corpus.math_ocr import _read_digit, _shape
+from src.corpus.local_ocr import read_crop, read_fraction_digits
+from src.corpus.math_ocr import _read_digit, _shape, bevelled_fraction_crops
 from src.krm.identity import derive_composite_id
 from src.krm.models import ContainerUnit, NormalizedRect, UnknownBlock
 from src.krm.traversal import walk
@@ -267,6 +267,23 @@ def _read_cell_parts(tile, digits):
         if value and confidence >= 50:
             normalized = value if not sign else sign + value.lstrip("+−")
             return normalized.rstrip("°") + ("°" if end or value.endswith("°") else ""), bool(sign)
+        if end:
+            # An outlined degree mark can be attached to the digit. Keep
+            # the gray edges of the remaining digit and its quiet margin.
+            mask = ink[:, start:end]
+            ys, xs = np.nonzero(mask)
+            window = np.s_[max(0, ys.min() - 3):ys.max() + 4, max(0, xs.min() - 3):xs.max() + 4]
+            keep = cv2.dilate(mask, np.ones((5, 5), np.uint8))[window] > 0
+            gray = np.where(keep, tile[:, start:end][window], 255).astype(np.uint8)
+            digits_only = {"language": "eng", "whitelist": "0123456789"}
+            value, confidence = read_crop(gray, mode=8, **digits_only)
+            if value.isdecimal() and confidence >= 65 and (sign or value == "0"):
+                return sign + value + "°", bool(sign)
+            value, confidence = read_crop(gray, mode=7, **digits_only)
+            if value.isdecimal() and confidence >= 45 and sign:
+                check, score = read_crop(gray, mode=10, **digits_only)
+                if value == check and score >= 45:
+                    return sign + value + "°", True
         if digits:
             measured = _read_printed_number(tile, digits, darker=dark)
             if measured:
@@ -290,6 +307,78 @@ def _select_cell_number(value, detailed, measured_sign):
     if measured_sign and value[0] not in "+−" and before[1:] == after:
         return detailed
     return value
+
+
+def _read_fraction_cell_digit(gray):
+    options = {"language": "eng", "whitelist": "0123456789"}
+    # Small bevelled digits often have filled gaps after scanning. Shrink
+    # the dark stroke before attempting the isolated digit.
+    thinner = cv2.dilate(gray, np.ones((2, 2), np.uint8))
+    digit, confidence = read_crop(thinner, mode=8, **options)
+    if len(digit) == 1 and digit.isdecimal() and confidence >= 78:
+        return digit
+    digit, confidence = read_crop(gray, mode=7, **options)
+    if len(digit) == 1 and digit.isdecimal() and confidence >= 82:
+        return digit
+    value = read_fraction_digits(gray)
+    if len(value) == 1 and value in {"0", "1"}:
+        return value
+    # The top serif of a printed 1 is often broken off and OCR sees a
+    # stroke rather than a character. Verify the whole upright silhouette.
+    _, ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    ys, xs = np.nonzero(ink)
+    if xs.size:
+        glyph = ink[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+        h, w = glyph.shape
+        if h >= 8 and .24 <= w / h <= .56 and glyph[:, w // 4:3 * w // 4 + 1].mean(axis=0).max() >= .86:
+            return "1"
+    return ""
+
+
+def _read_cell_half(gray):
+    """Recover a printed half, including its optional whole number."""
+    h, w = gray.shape
+    tile = gray[round(.13 * h):round(.91 * h), round(.06 * w):round(.94 * w)]
+    if min(tile.shape) < 12:
+        return ""
+    _, raw = cv2.threshold(tile, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(raw)
+    kept = [i for i, (_, _, width, height, area) in enumerate(stats[1:], 1)
+            if area >= 7 and 4 <= height <= .48 * h and width < .58 * w]
+    ink = np.isin(labels, kept).astype(np.uint8)
+    height = max((d - b for _, b, _, d in _glyph_boxes(ink)), default=0)
+    if height < 8:
+        return ""
+    sign, left = _printed_sign(ink, height)
+    if not sign:
+        return ""
+    degree_at = _printed_degree(ink, height)
+    ys, xs = np.nonzero(ink[:, left:degree_at or None])
+    if not xs.size:
+        return ""
+    start = left + int(xs.min())
+    crop = tile[ys.min():ys.max() + 1, start:left + xs.max() + 1]
+    readings = []
+    for contrast in (9, 6, 14):
+        part = bevelled_fraction_crops(crop, contrast)
+        if part is None:
+            continue
+        numerator = _read_fraction_cell_digit(part.numerator)
+        denominator = _read_fraction_cell_digit(part.denominator)
+        if (numerator, denominator) != ("1", "2"):
+            continue
+        prefix = crop[:, :part.left]
+        whole = ""
+        if prefix.shape[1] >= .32 * height:
+            whole = read_fraction_digits(prefix)
+            if not whole:
+                continue
+        if not degree_at:
+            tail = ink[:, start + part.right:]
+            degree_at = any(_degree_ring(tail, box, height) for box in _glyph_boxes(tail)
+                            if box[1] <= ys.min() + .30 * height)
+        readings.append(sign + whole + "½" + ("°" if degree_at else ""))
+    return readings[0] if len(readings) >= 2 and len(set(readings)) == 1 else ""
 
 
 def _read_number(tile, header):
@@ -419,6 +508,7 @@ def _read_grid(gray, grid, audit):
                     _numeric_examples(tile, value, digits)
                 elif index == 1:
                     value = _select_cell_number(value, *_read_cell_parts(tile, digits))
+                    value = _read_cell_half(gray[y0:y1, x0:x1]) or value
                 values.append(value)
         result.append(values)
         audit.append({"recognized": sum(bool(value) for value in values), "cells": len(row)})

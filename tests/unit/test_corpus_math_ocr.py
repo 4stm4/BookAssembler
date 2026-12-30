@@ -3,7 +3,8 @@ import numpy as np
 
 from src.corpus import local_ocr
 from src.corpus.math_ocr import (Glyph, Line, _centered_stack, _numeric_marks, _printed_wrap, display_equal_sign,
-                                 has_math_layout, hocr_lines, math_repairs, merge_math_lines, positioned_math_words,
+                                 has_math_layout, hocr_lines, matching_fraction_digits, math_repairs, merge_math_lines,
+                                 positioned_math_words,
                                  reread_display_groups, reread_display_symbols, reread_equations)
 
 
@@ -44,6 +45,27 @@ def test_tiny_digit_group_recognizes_each_physically_separated_digit(monkeypatch
     gray[13, 9:21] = 0
     replies = iter([("95", 72), ("2", 87), ("5", 89)])
     assert local_ocr.read_digit_group(gray) == "25"
+
+
+def test_fraction_reader_keeps_the_margin_before_segmenting(monkeypatch):
+    roi = np.full((24, 36), 255, np.uint8)
+    answers = iter([("25", 85), ("25", 81)])
+
+    def read(gray, **kwargs):
+        assert gray is roi
+        return next(answers)
+
+    monkeypatch.setattr(local_ocr, "read_crop", read)
+    assert local_ocr.read_fraction_digits(roi) == "25"
+
+
+def test_neighboring_fraction_reads_require_matching_raster_shapes():
+    reference = np.full((35, 60), 255, np.uint8)
+    different = reference.copy()
+    cv2.putText(reference, "25", (8, 27), cv2.FONT_HERSHEY_SIMPLEX, .85, 0, 2)
+    cv2.putText(different, "95", (8, 27), cv2.FONT_HERSHEY_SIMPLEX, .85, 0, 2)
+    assert matching_fraction_digits(reference, np.pad(reference, 4, constant_values=255))
+    assert not matching_fraction_digits(reference, different)
 
 
 def test_display_indices_require_a_lowered_glyph_after_a_point_name():

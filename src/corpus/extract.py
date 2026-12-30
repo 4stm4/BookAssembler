@@ -32,10 +32,10 @@ from src.analyzers.pipeline import PipelineRunner
 from src.analyzers.source_io import bound_page_source, resolve_source_path
 from src.corpus.inventory import digest
 from src.corpus.line_wrap import join_scan_wraps
-from src.corpus.local_ocr import read_crop, read_digit_group
+from src.corpus.local_ocr import read_crop, read_digit_group, read_fraction_digits
 from src.corpus.math_layout import exercise_text, mark_exercise_lines, remove_edge_strokes
 from src.corpus.math_ocr import (bevelled_fraction_crops, display_equal_sign, display_row_bands, has_math_layout,
-                                hocr_lines, math_repairs, merge_math_lines, positioned_math_words,
+                                hocr_lines, matching_fraction_digits, math_repairs, merge_math_lines, positioned_math_words,
                                 reread_display_groups, reread_display_symbols, reread_equations)
 from src.corpus.numeric_grid import recover_numeric_grids
 from src.corpus.ocr_layout import shadowed_binding, spread_gutter, spread_regions
@@ -145,6 +145,8 @@ def _read_equation(gray):
 
 
 def _read_display(gray):
+    observations = {}
+
     def read(top, bottom, mode, left=0, right=None):
         tile = cv2.copyMakeBorder(gray[top:bottom, left:right], 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
         encoded, png = cv2.imencode(".png", tile)
@@ -188,7 +190,7 @@ def _read_display(gray):
         mark_box = equals_glyph or eq_box
         spacing = max(2, round(.10 * (bottom - top)))
         left, right = mark_box[2], line.words[after][1][0]
-        readings = defaultdict(list)
+        readings = []
         for margin, contrast in ((spacing, 9), (0, 14), (2 * spacing, 6)):
             origin = max(0, left - margin)
             crop = gray[top:bottom, origin:right + margin]
@@ -196,14 +198,33 @@ def _read_display(gray):
             if operand:
                 if operand.left == 0 or operand.right >= crop.shape[1]:
                     continue
-                numerator = read_digit_group(operand.numerator)
-                denominator = read_digit_group(operand.denominator)
-                if numerator and denominator:
-                    readings[f"{numerator}/{denominator}"].append((origin + operand.left, origin + operand.right))
+                numerator = read_fraction_digits(operand.numerator)
+                denominator = read_fraction_digits(operand.denominator)
+                if numerator:
+                    readings.append((numerator, denominator, origin + operand.left, origin + operand.right, operand))
         if not readings:
             return line
-        fraction, positions = max(readings.items(), key=lambda reading: len(reading[1]))
-        if len(readings) > 1 and len(positions) < 2:
+        observations[id(line)] = (equals, after, mark_box, top, bottom, readings)
+        return line
+
+    def resolve_fraction(line, donors):
+        if id(line) not in observations:
+            return line
+        equals, after, mark_box, top, bottom, readings = observations[id(line)]
+        direct = defaultdict(list)
+        for numerator, denominator, left, right, part in readings:
+            if denominator:
+                direct[f"{numerator}/{denominator}"].append((left, right))
+        if not direct:
+            for numerator, _, left, right, part in readings:
+                for num, den, other_left, _, other in donors:
+                    if (num == numerator and abs(left - other_left) < .32 * (bottom - top)
+                            and matching_fraction_digits(part.denominator, other.denominator)):
+                        direct[f"{num}/{den}"].append((left, right))
+            if len(direct) != 1:
+                return line
+        fraction, positions = max(direct.items(), key=lambda result: len(result[1]))
+        if len(direct) > 1 and len(positions) < 2:
             return line
         start, end = positions[0]
         words = [*line.words[:equals], ("=", mark_box),
@@ -232,6 +253,14 @@ def _read_display(gray):
 
     block = read(0, gray.shape[0], "6")
     isolated = [line for top, bottom in display_row_bands(gray) for line in read_row(top, bottom)]
+    donors = []
+    for line in isolated:
+        if id(line) not in observations:
+            continue
+        complete = [item for item in observations[id(line)][-1] if item[1]]
+        if len(complete) >= 2 and len({item[:2] for item in complete}) == 1:
+            donors.extend(complete)
+    isolated = [resolve_fraction(line, donors) for line in isolated]
     return max((isolated, block), key=lambda rows: (
         sum("=" in line.text for line in rows), -sum("=" not in line.text for line in rows)))
 

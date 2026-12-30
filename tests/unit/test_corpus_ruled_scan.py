@@ -208,3 +208,16 @@ def test_temperature_sign_is_recognized_from_the_ink_before_the_digit():
     assert numeric_grid._select_cell_number("42°", "+2°", True) == "+2°"
     assert numeric_grid._select_cell_number("42°", "+2°", False) == "42°"
     assert numeric_grid._select_cell_number("−8°", "8", False) == "−8°"
+
+
+def test_small_fraction_digit_can_be_read_after_thinning_the_stroke(monkeypatch):
+    tile = np.full((23, 16), 255, np.uint8)
+    tile[3:20, 4:12] = 20
+
+    def read(thinner, *, mode, **options):
+        assert mode == 8
+        assert (thinner < 128).sum() < (tile < 128).sum()
+        return "2", 94
+
+    monkeypatch.setattr(numeric_grid, "read_crop", read)
+    assert numeric_grid._read_fraction_cell_digit(tile) == "2"

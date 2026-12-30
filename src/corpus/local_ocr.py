@@ -185,3 +185,15 @@ def read_digit_group(gray):
         if exact == whole or len(whole) != len(exact) or min(score for _, score in digits) >= 78:
             return exact
     return whole if len(whole) == len(spans) and whole.isdecimal() and confidence >= 75 else ""
+
+
+def read_fraction_digits(gray):
+    """Retain the quiet margin around tiny digits before segmenting them."""
+    if min(gray.shape) >= 5:
+        options = {"language": "eng", "whitelist": "0123456789"}
+        spaced, confidence = read_crop(gray, mode=7, **options)
+        if 1 <= len(spaced) <= 3 and spaced.isdecimal() and confidence >= 78:
+            confirmed, second = read_crop(gray, mode=8, **options)
+            if confirmed == spaced and second >= 73:
+                return spaced
+    return read_digit_group(gray)

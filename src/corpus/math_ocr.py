@@ -290,6 +290,24 @@ class BevelledFraction:
     right: int
 
 
+def matching_fraction_digits(first: np.ndarray, second: np.ndarray) -> bool:
+    """Compare two local raster samples before reusing a neighboring reading."""
+    shapes = []
+    for image in (first, second):
+        _, ink = cv2.threshold(image, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+        ys, xs = np.nonzero(ink)
+        if not xs.size:
+            return False
+        tile = image[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+        height, width = tile.shape
+        if min(tile.shape) < 5:
+            return False
+        shape = cv2.resize((255 - tile) / 255, (48, 32), interpolation=cv2.INTER_AREA)
+        shapes.append((width / height, shape))
+    (a, left), (b, right) = shapes
+    return abs(a - b) <= .11 and float(np.mean(np.abs(left - right))) <= .115
+
+
 def bevelled_fraction_crops(gray, contrast=9):
     """Use the printed diagonal slash to separate the tiny numerator and denominator."""
     height, width = gray.shape
