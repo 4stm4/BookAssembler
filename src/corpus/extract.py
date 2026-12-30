@@ -646,13 +646,14 @@ class CorpusOCR(OCRAnalyzer):
 
 
 class CorpusCaptionedTables(BaseAnalyzer):
-    def __init__(self):
+    def __init__(self, numeric_vision: LocalVision | None = None):
         super().__init__(AnalyzerManifest(
             name="CorpusCaptionedTables", version="1.0.0", description="Recover ruled scan grids",
             depends_on=["OCRAnalyzer"],
             krm_permissions={KRMPermission.READ, KRMPermission.INSERT,
                              KRMPermission.MUTATE_ATTRIBUTES, KRMPermission.TOMBSTONE},
         ))
+        self.numeric_vision = numeric_vision
 
     def run(self, doc, rg, kg, context=None):
         attempts = [attempt for attempt in doc.metadata.get("corpus_ocr_attempts", []) if attempt.get("raw_lines")]
@@ -672,7 +673,7 @@ class CorpusCaptionedTables(BaseAnalyzer):
             raster = _ocr_image(path, 0, None, 3000, 5)
             gray = np.frombuffer(raster.samples, dtype=np.uint8).reshape(raster.height, raster.width)
             binding = next((attempt["binding_cut"] for attempt in attempts if attempt.get("binding_cut")), None)
-            attempts[0]["numeric_grids"] = recover_numeric_grids(doc, gray, size, binding)
+            attempts[0]["numeric_grids"] = recover_numeric_grids(doc, gray, size, binding, vision=self.numeric_vision)
 
 
 def _caption_lines(path, region):
@@ -916,7 +917,7 @@ def _positioned_line_geometry(node) -> list[dict]:
 
 
 def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, serialize,
-                 *, vision: LocalVision | None = None) -> dict:
+                 *, vision: LocalVision | None = None, numeric_vision: LocalVision | None = None) -> dict:
     transform = page_view(source, fmt, index, view)
     uri = f"urn:sha256:{sha}#page={index}"
     with view.open("rb") as stream:
@@ -941,7 +942,7 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
     analyzers = [CorpusOCR(vision) if isinstance(analyzer, OCRAnalyzer) else analyzer
                  for analyzer in create_default_pipeline() if analyzer.manifest.name not in LOCAL_ANALYZERS_EXCLUDED]
     ocr = next(i for i, analyzer in enumerate(analyzers) if isinstance(analyzer, CorpusOCR))
-    analyzers.insert(ocr + 1, CorpusCaptionedTables())
+    analyzers.insert(ocr + 1, CorpusCaptionedTables(numeric_vision))
     diagram = next(i for i, analyzer in enumerate(analyzers) if analyzer.manifest.name == "DiagramDetectorAnalyzer")
     analyzers.insert(diagram + 1, CorpusFigureCaptions())
     if fmt == "pdf":

@@ -52,9 +52,9 @@ class LocalVision:
         return self.url, self.model, _PROMPT_HASH
 
 
-def local_vision() -> LocalVision | None:
-    host = os.environ.get("KAE_CORPUS_VISION_URL", "").strip().rstrip("/")
-    model = os.environ.get("KAE_CORPUS_VISION_MODEL", "").strip()
+def local_vision(prefix: str = "KAE_CORPUS_VISION") -> LocalVision | None:
+    host = os.environ.get(f"{prefix}_URL", "").strip().rstrip("/")
+    model = os.environ.get(f"{prefix}_MODEL", "").strip()
     if not host and not model:
         return None
     try:

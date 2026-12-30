@@ -1,0 +1,54 @@
+import numpy as np
+
+from src.corpus import numeric_vision
+from src.corpus.vision_ocr import LocalVision
+
+
+def _table(headers, values):
+    rows = ("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in (headers, values))
+    return "<table>" + "".join(rows) + "</table>"
+
+
+def test_numeric_vision_requires_observed_column_alignment():
+    headers = ["11", "", "13", "14"]
+    correct = _table(["11", "12", "13", "14"], ["1", "2", "3", "4"])
+    shifted = _table(["12", "13", "14", "15"], ["1", "2", "3", "4"])
+    assert numeric_vision._numeric_rows(correct, headers, labelled=False) == ["1", "2", "3", "4"]
+    assert numeric_vision._numeric_rows(shifted, headers, labelled=False) is None
+    assert numeric_vision._numeric_rows(correct.replace("<td>2", '<td colspan="2">2'),
+                                        headers, labelled=False) is None
+    malformed = correct.replace("<td>4</td></tr>", "<td>4</tr></td>")
+    assert numeric_vision._numeric_rows(malformed, headers, labelled=False) is None
+
+
+def test_mixed_fraction_requires_unambiguous_corroboration():
+    table = numeric_vision._readings("-71/2°")
+    assert table == {"−71/2°", "−7½°"}
+    assert numeric_vision._agreement(table, table) is None
+    cropped = numeric_vision._readings(r"$$- 7 ^{1} / _{2} ^{\circ}$$")
+    assert numeric_vision._agreement(table, cropped) == "−7½°"
+    assert numeric_vision._readings("-1/2°") == {"−½°"}
+    assert not numeric_vision._readings("1\n2")
+    rows = numeric_vision._numeric_rows(_table(["1"], ["1<br>2"]), ["1"], labelled=False)
+    assert not numeric_vision._readings(rows[0])
+    assert numeric_vision._readings("-71/2°", mixed=True) == {"−7½°"}
+    assert numeric_vision._readings("+3/2°", mixed=True, prior="+3½") == {"+3½°"}
+    assert numeric_vision._readings(r"+3^{\prime}/_{2}^{\circ}", mixed=True, prior="+3½") == {"+3½°"}
+    assert not numeric_vision._readings(r"+3^{\prime}/_{2}^{\circ}", mixed=True)
+
+
+def test_numeric_reread_keeps_unconfirmed_model_reading_out_of_cell(monkeypatch):
+    grid = [[(20 * i, 40 * row, 20 * (i + 1), 40 * (row + 1)) for i in range(6)] for row in range(2)]
+    values = [["Day", "1", "2", "3", "4", "5"], ["Temperature", "", "−8", "−1°", "0°", ""]]
+    replies = iter([
+        _table(values[0], ["Temperature", "-6°", "-8°", "-1°", "0°", "+2°"]),
+        _table(["1", "2", "3", "4"], ["-6°", "-8", "-1°", "0°"]),
+        "-8", "-8",
+        None,
+        "+3°", None,
+    ])
+    monkeypatch.setattr(numeric_vision, "_submit", lambda *_args: next(replies))
+    audit = numeric_vision.reread_numeric_cells(
+        np.full((80, 120), 240, np.uint8), grid, values, LocalVision("http://127.0.0.1:11437", "ocr"))
+    assert values[1] == ["Temperature", "−6°", "−8", "−1°", "0°", ""]
+    assert audit == {"status": "unavailable", "columns": [1]}

@@ -10,6 +10,7 @@ import numpy as np
 from src.analyzers.table.boxes import BoxCell, BoxGrid, _table_from_box_grid
 from src.corpus.local_ocr import read_crop, read_fraction_digits
 from src.corpus.math_ocr import _read_digit, _shape, bevelled_fraction_crops
+from src.corpus.numeric_vision import reread_numeric_cells
 from src.krm.identity import derive_composite_id
 from src.krm.models import ContainerUnit, NormalizedRect, UnknownBlock
 from src.krm.traversal import walk
@@ -340,7 +341,7 @@ def _read_cell_half(gray):
     h, w = gray.shape
     tile = gray[round(.13 * h):round(.91 * h), round(.06 * w):round(.94 * w)]
     if min(tile.shape) < 12:
-        return ""
+        return "", False
     _, raw = cv2.threshold(tile, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(raw)
     kept = [i for i, (_, _, width, height, area) in enumerate(stats[1:], 1)
@@ -348,26 +349,32 @@ def _read_cell_half(gray):
     ink = np.isin(labels, kept).astype(np.uint8)
     height = max((d - b for _, b, _, d in _glyph_boxes(ink)), default=0)
     if height < 8:
-        return ""
+        return "", False
     sign, left = _printed_sign(ink, height)
     if not sign:
-        return ""
+        return "", False
     degree_at = _printed_degree(ink, height)
     ys, xs = np.nonzero(ink[:, left:degree_at or None])
     if not xs.size:
-        return ""
+        return "", False
     start = left + int(xs.min())
     crop = tile[ys.min():ys.max() + 1, start:left + xs.max() + 1]
     readings = []
+    mixed = 0
     for contrast in (9, 6, 14):
         part = bevelled_fraction_crops(crop, contrast)
         if part is None:
             continue
+        prefix = crop[:, :part.left]
+        if prefix.shape[1] >= .32 * height:
+            _, prefix_ink = cv2.threshold(prefix, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+            if any(d - b >= .61 * height and c - a >= .19 * height
+                   for a, b, c, d in _glyph_boxes(prefix_ink)):
+                mixed += 1
         numerator = _read_fraction_cell_digit(part.numerator)
         denominator = _read_fraction_cell_digit(part.denominator)
         if (numerator, denominator) != ("1", "2"):
             continue
-        prefix = crop[:, :part.left]
         whole = ""
         if prefix.shape[1] >= .32 * height:
             whole = read_fraction_digits(prefix)
@@ -378,7 +385,7 @@ def _read_cell_half(gray):
             degree_at = any(_degree_ring(tail, box, height) for box in _glyph_boxes(tail)
                             if box[1] <= ys.min() + .30 * height)
         readings.append(sign + whole + "½" + ("°" if degree_at else ""))
-    return readings[0] if len(readings) >= 2 and len(set(readings)) == 1 else ""
+    return (readings[0] if len(readings) >= 2 and len(set(readings)) == 1 else ""), mixed >= 2
 
 
 def _read_number(tile, header):
@@ -490,6 +497,7 @@ def _read_grid(gray, grid, audit):
     boxes = list(_cell_crops(grid, gray.shape))
     result = []
     digits = {}
+    mixed_cells = set()
     for index, row in enumerate(boxes):
         values = []
         for column, (x0, y0, x1, y1) in enumerate(row):
@@ -508,7 +516,10 @@ def _read_grid(gray, grid, audit):
                     _numeric_examples(tile, value, digits)
                 elif index == 1:
                     value = _select_cell_number(value, *_read_cell_parts(tile, digits))
-                    value = _read_cell_half(gray[y0:y1, x0:x1]) or value
+                    half, mixed = _read_cell_half(gray[y0:y1, x0:x1])
+                    value = half or value
+                    if mixed:
+                        mixed_cells.add(column)
                 values.append(value)
         result.append(values)
         audit.append({"recognized": sum(bool(value) for value in values), "cells": len(row)})
@@ -525,7 +536,7 @@ def _read_grid(gray, grid, audit):
                     values[column + 1] = ""
     if sum(bool(value) for value in result[1][1:]) < max(2, .20 * (len(boxes[1]) - 1)):
         return None
-    return boxes, result
+    return boxes, result, mixed_cells
 
 
 def _insert_grid(container, gray, page_width, offset, boxes, values, page_size):
@@ -587,7 +598,7 @@ def _insert_grid(container, gray, page_width, offset, boxes, values, page_size):
     return True
 
 
-def recover_numeric_grids(doc, gray, page_size, binding_cut=None):
+def recover_numeric_grids(doc, gray, page_size, binding_cut=None, *, vision=None):
     height, width = gray.shape
     cut = round(width * binding_cut / 1000) if binding_cut else None
     spans = [(0, cut), (cut, width)] if cut else [(0, width)]
@@ -603,8 +614,11 @@ def recover_numeric_grids(doc, gray, page_size, binding_cut=None):
             reading = _read_grid(side, grid, candidate["rows"])
             if reading is None:
                 continue
+            boxes, values, mixed_cells = reading
+            if vision:
+                candidate["vision"] = reread_numeric_cells(side, boxes, values, vision, mixed_cells=mixed_cells)
             for container in containers:
-                if _insert_grid(container, side, width, offset, *reading, page_size):
+                if _insert_grid(container, side, width, offset, boxes, values, page_size):
                     candidate["inserted"] = True
                     break
     return audit

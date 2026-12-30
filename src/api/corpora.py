@@ -243,6 +243,7 @@ def corpus_router(bridge, serialize):
     publication_lock = asyncio.Lock()
     build_revision = os.environ.get("KAE_CORPUS_BUILD_REVISION", "unversioned-working-tree")
     vision = local_vision()
+    numeric_vision = local_vision("KAE_CORPUS_NUMERIC_VISION")
 
     async def enqueue(record: dict) -> None:
         await bridge.submit_kae_job("corpus_" + record["kind"], {
@@ -342,11 +343,16 @@ def corpus_router(bridge, serialize):
                     identity = [sha, index, "extract.v6", build_revision, fitz.VersionBind, "tess-rus-eng"]
                     if vision:
                         identity.append(vision.cache_identity)
+                    if numeric_vision:
+                        identity.append(("numeric_vision", numeric_vision.url, numeric_vision.model))
                     cache_key = digest(identity)
                     extracted = store.cached_page(cache_key)
                     if extracted is None:
                         def process():
                             with tempfile.TemporaryDirectory(prefix="kae-page-") as work:
+                                if numeric_vision:
+                                    return extract_page(source, fmt, sha, index, Path(work) / "page.pdf", serialize,
+                                                        vision=vision, numeric_vision=numeric_vision)
                                 if vision:
                                     return extract_page(source, fmt, sha, index, Path(work) / "page.pdf", serialize,
                                                         vision=vision)
@@ -359,6 +365,8 @@ def corpus_router(bridge, serialize):
                                          "failures": [["page", f"{type(exc).__name__}: {exc}"]]}
                     cacheable = not any(batch["status"] == "unavailable" for entry in extracted["ocr"]
                                         for batch in entry.get("vision", {}).get("attempts", []))
+                    cacheable &= not any(grid.get("vision", {}).get("status") == "unavailable"
+                                         for entry in extracted["ocr"] for grid in entry.get("numeric_grids", ()))
                     if not store.checkpoint(key, attempt, sha, index, extracted, cache_key if cacheable else None):
                         return {"run_id": key}
                     completed.add((sha, index))
