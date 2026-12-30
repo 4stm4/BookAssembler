@@ -198,6 +198,58 @@ def test_uncaptioned_numeric_grid_keeps_rows_and_isolated_cell_boxes(monkeypatch
     assert label.is_tombstoned and not after.is_tombstoned
 
 
+def test_numeric_grid_traces_the_outer_rule_when_the_header_band_is_truncated():
+    rules = np.zeros((800, 500), np.uint8)
+    cv2.line(rules, (25, 234), (470, 220), 1, 3)
+    cv2.line(rules, (25, 260), (470, 256), 1, 3)
+    grid = numeric_grid.NumericGrid([25, 225, 266, 307, 348, 389, 430, 470], [251, 259, 314], rules)
+
+    tops = numeric_grid._short_header_tops(grid)
+    assert tops is not None
+    header, body = numeric_grid._cell_crops(grid, rules.shape, header_tops=tops)
+
+    for left, y0, right, _ in header[1:]:
+        expected = 234 - 14 * ((left + right) / 2 - 25) / 445
+        assert abs(y0 - expected) <= 3
+    assert all(cell[3] - cell[1] >= 24 for cell in header[1:])
+    assert body[-1][1] == header[-1][3]
+
+
+def test_numeric_headers_select_a_confirmed_alignment_without_filling_unread_cells():
+    observed = [{1}, {2, 3}, {3}, {4, 5}, set(), {6}]
+    assert numeric_grid._aligned_headers(observed, .6, .7) == ["1", "2", "3", "4", "", "6"]
+    ambiguous = [{1, 2}, {2, 3}, {3, 4}, {4, 5}]
+    assert numeric_grid._aligned_headers(ambiguous, .6, .7) is None
+
+
+def test_numeric_cell_reads_the_parenthesis_and_separates_the_raised_marker(monkeypatch):
+    tile = np.full((70, 150), 255, np.uint8)
+    cv2.putText(tile, "738", (14, 53), cv2.FONT_HERSHEY_SIMPLEX, 1.2, 0, 2)
+    cv2.putText(tile, "3)", (91, 39), cv2.FONT_HERSHEY_SIMPLEX, .66, 0, 2)
+    answers = iter([("3)", 91), ("738", 89), ("738", 88)])
+    monkeypatch.setattr(numeric_grid, "read_crop", lambda *a, **kw: next(answers))
+    monkeypatch.setattr(numeric_grid, "_read_fraction_cell_digit", lambda image: "3")
+
+    assert numeric_grid._read_cell_note(tile, "") == "738³)"
+
+
+def test_joined_note_uses_the_measured_parenthesis_and_two_digit_crops(monkeypatch):
+    ink = np.zeros((36, 80), np.uint8)
+    boxes = [(3, 3, 16, 28), (22, 2, 35, 28), (39, 3, 52, 28), (54, 0, 76, 34)]
+    ink[3:14, 54:61] = 1
+    for y in range(34):
+        right = round(75 - .037 * (y - 17) ** 2)
+        ink[y, right - 2:right + 1] = 1
+    answers = iter([("3", 66), ("3", 61)])
+    monkeypatch.setattr(numeric_grid, "read_crop", lambda *a, **kw: next(answers))
+
+    assert numeric_grid._touching_note(ink, boxes) == (54, "3")
+
+    ink[:, 61:] = 0
+    ink[:34, 73:76] = 1
+    assert numeric_grid._touching_note(ink, boxes) is None
+
+
 def test_temperature_sign_is_recognized_from_the_ink_before_the_digit():
     ink = np.zeros((44, 70), np.uint8)
     ink[24:27, 12:31] = 1

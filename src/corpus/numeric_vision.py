@@ -77,6 +77,7 @@ def _numeric_rows(text, headers, *, labelled, minimum=.6):
 _MARKS = str.maketrans("–—-º⁄", "−−−°/")
 _ALLOWED = re.compile(r"[+−]?(?:[0-9]{1,4}(?:[.,/][0-9]{1,4})?|[0-9]{0,4}½)°?(?:[¹²³⁴⁵⁶⁷⁸⁹]\))?")
 _RAISED = str.maketrans("123456789", "¹²³⁴⁵⁶⁷⁸⁹")
+_NOTE_SUFFIX = re.compile(r"[¹²³⁴⁵⁶⁷⁸⁹]\)$")
 
 
 def _readings(text, *, mixed=False, prior=""):
@@ -87,7 +88,7 @@ def _readings(text, *, mixed=False, prior=""):
     if "\n" in text or "\r" in text:
         return set()
     text = re.sub(r"\\(?:mathrm|text)\s*\{\s*([0-9]+)\s*}", r"\1", text).translate(_MARKS)
-    text = re.sub(r"<sup>([0-9°]+)</sup>", r"^{\1}", text, flags=re.I)
+    text = re.sub(r"<sup>([0-9°]+\)?)</sup>", r"^{\1}", text, flags=re.I)
     text = re.sub(r"<sub>([0-9]+)</sub>", r"_{\1}", text, flags=re.I)
     text = re.sub(r"(?<=\d)\s+1\s*/\s*2", "½", text)
     text = re.sub(r"\s+", "", text)
@@ -135,6 +136,11 @@ def _cell_view(gray, box, *, tight):
         return tile
     tile = cv2.normalize(tile, None, 0, 255, cv2.NORM_MINMAX)
     return cv2.copyMakeBorder(tile, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
+
+
+def _note_view(gray, box):
+    tile = _label_view(gray, box)
+    return cv2.copyMakeBorder(tile, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255)
 
 
 def _view_of_columns(gray, boxes, start, end):
@@ -202,7 +208,11 @@ def reread_numeric_cells(gray, boxes, values, provider, *, mixed_cells=(), weak_
     for index, proposal in enumerate(rows[1][1:], start=1):
         args = {"mixed": index in mixed_cells, "prior": body[index]}
         supported = _readings(proposal, **args)
-        if (not supported or body[index] in supported) and head[index]:
+        known_note = _NOTE_SUFFIX.search(body[index])
+        if known_note:
+            supported = {reading for reading in supported if _NOTE_SUFFIX.search(reading)}
+        note_hint = not body[index] and bool(re.search(r"\d[^\n]{0,16}(?:\)|\^\{[1-9]\})$", proposal))
+        if ((not supported and not note_hint) or body[index] in supported) and head[index]:
             continue
         number, cell = compact(index)
         if not head[index]:
@@ -217,16 +227,21 @@ def reread_numeric_cells(gray, boxes, values, provider, *, mixed_cells=(), weak_
             if confirmed:
                 head[index] = expected
                 header_updates.append(index)
-        if not supported or body[index] in supported:
+        if (not supported and not note_hint) or body[index] in supported:
             continue
         neighboring = _readings(cell, **args)
+        if known_note or note_hint:
+            neighboring = {reading for reading in neighboring if _NOTE_SUFFIX.search(reading)}
+            supported = {reading for reading in supported if _NOTE_SUFFIX.search(reading)}
         value = _agreement(supported, neighboring)
         if not value:
-            tight = _cell_view(gray, boxes[1][index], tight=True)
+            tight = _note_view(gray, boxes[1][index]) if note_hint else _cell_view(gray, boxes[1][index], tight=True)
             wide = _cell_view(gray, boxes[1][index], tight=False)
             first = _readings(request(tight, "Formula Recognition:", 45), **args)
             second = _readings(request(wide, "Text Recognition:", 45), **args)
             value = _agreement(supported, neighboring, first, second)
+        if value and (known_note or note_hint) and not _NOTE_SUFFIX.search(value):
+            continue
         if not value:
             continue
         if value != body[index]:

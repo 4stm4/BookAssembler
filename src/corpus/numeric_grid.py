@@ -106,12 +106,39 @@ def _grids(gray):
         yield NumericGrid(columns, [start, divider[0], stop], horizontal)
 
 
-def _cell_crops(grid, shape):
+def _short_header_tops(grid):
+    top, divider, bottom = grid.edges
+    body = bottom - divider
+    if divider - top >= .48 * body:
+        return None
+    # The dense band can start on the divider when only a few vertical
+    # rules survive in the header. Trace the outer rule across the narrow
+    # columns before using that band's height to crop printed identifiers.
+    low, high = max(0, divider - round(.95 * body)), divider - round(.31 * body)
+    samples = []
+    for left, right in zip(grid.columns[1:], grid.columns[2:]):
+        pad = max(2, round(.12 * (right - left)))
+        scores = grid.horizontal[low:high, left + pad:right - pad].mean(axis=1)
+        if hits := _rule_rows(grid.horizontal, left + pad, right - pad, low, high, minimum=.68):
+            samples.append(((left + right) / 2, max(hits, key=lambda y: scores[y - low])))
+    if len(samples) < .65 * (len(grid.columns) - 2):
+        return None
+    slopes = [(y1 - y0) / (x1 - x0) for i, (x0, y0) in enumerate(samples)
+              for x1, y1 in samples[i + 1:]]
+    slope = median(slopes)
+    intercept = median(y - slope * x for x, y in samples)
+    if abs(slope) > .09 or any(abs(y - slope * x - intercept) > .13 * body for x, y in samples):
+        return None
+    return [max(0, round(slope * (left + right) / 2 + intercept))
+            for left, right in zip(grid.columns, grid.columns[1:])]
+
+
+def _cell_crops(grid, shape, *, header_tops=None):
     height, width = shape
     gh, gw = grid.horizontal.shape
-    for top, bottom in zip(grid.edges, grid.edges[1:]):
+    for index, (top, bottom) in enumerate(zip(grid.edges, grid.edges[1:])):
         row = []
-        for left, right in zip(grid.columns, grid.columns[1:]):
+        for column, (left, right) in enumerate(zip(grid.columns, grid.columns[1:])):
             pad = max(2, round(.09 * (right - left)))
             inner = grid.horizontal[:, left + pad:right - pad]
             edges = []
@@ -123,6 +150,8 @@ def _cell_crops(grid, shape):
                 selected = min(hits, key=lambda i: abs(low + i - guess)) if len(hits) else guess - low
                 edges.append(low + selected)
             a, b = edges
+            if index == 0 and header_tops is not None:
+                a = header_tops[column]
             if b - a < 8:
                 a, b = top, bottom
             row.append((round(left * width / gw), round(a * height / gh),
@@ -132,6 +161,7 @@ def _cell_crops(grid, shape):
 
 _NUMBER = re.compile(r"[+−]?(?:[0-9]{1,4}(?:[.,/][0-9]+)?|[0-9]{0,4}½)°?")
 _NUMERIC_GLYPHS = str.maketrans("–—-º⁄₀₁₂₃₄₅₆₇₈₉", "−−−°/0123456789")
+_NOTE_DIGITS = str.maketrans("123456789", "¹²³⁴⁵⁶⁷⁸⁹")
 
 
 def _isolate_ink(tile, *, darker=False):
@@ -415,6 +445,80 @@ def _glyph_boxes(ink):
     return sorted((int(x), int(y), int(x + w), int(y + h)) for x, y, w, h, area in stats[1:] if area >= 4)
 
 
+def _separate_note(ink, boxes):
+    if not 4 <= len(boxes) <= 6:
+        return None
+    body, (a, b, c, d), (x0, y0, x1, y1) = boxes[:-2], boxes[-2], boxes[-1]
+    height = median(bottom - top for _, top, _, bottom in body)
+    baseline = median(box[3] for box in body)
+    if (height < 8 or any(abs(box[3] - baseline) > .20 * height or box[2] > a for box in body)
+            or not .34 * height <= d - b <= .82 * height or d > baseline - .15 * height
+            or not (c <= x0 <= c + .42 * height and .38 * height <= y1 - y0 <= 1.15 * height
+                    and x1 - x0 <= .50 * height and y0 <= b + .25 * height)):
+        return None
+    marker = 255 - 255 * ink[min(b, y0):max(d, y1), a:x1]
+    raw, score = read_crop(marker, mode=8, language="eng", whitelist="123456789)")
+    if not re.fullmatch(r"[1-9]\)", raw) or score < 55:
+        return None
+    digit = _read_fraction_cell_digit(255 - 255 * ink[b:d, a:c])
+    return (a, digit) if digit == raw[0] else None
+
+
+def _touching_note(ink, boxes):
+    if len(boxes) < 3:
+        return None
+    right = max(box[2] for box in boxes)
+    a, b, c, d = next(box for box in boxes if box[2] == right)
+    main = [box for box in boxes if box[2] <= a]
+    if len(main) < 2:
+        return None
+    height = median(sorted((box[3] - box[1] for box in main), reverse=True)[:2])
+    baseline = max(box[3] for box in main)
+    width, span = c - a, d - b
+    if (height < 8 or not 1.13 * height <= span <= 1.63 * height or not .58 * height <= width <= 1.10 * height
+            or d - baseline < .16 * height):
+        return None
+    suffix = ink[b:d, a:c]
+    # The closing parenthesis has a rightward bulge, including when its
+    # upper stroke touches the raised digit. Measure the outer contour so
+    # OCR can see the digit both with and without that stroke.
+    outer = np.where(suffix, np.arange(width), -1).max(axis=1)
+    band = max(2, span // 6)
+    first, middle, last = median(outer[:band]), median(outer[span // 3:2 * span // 3]), median(outer[-band:])
+    if first < 0 or last < 0 or middle - max(first, last) < .14 * width:
+        return None
+    edge = round(first) - max(1, round(.08 * width))
+    above = suffix[:round(.60 * height), :edge]
+    if edge < 5 or np.count_nonzero(above) < 8:
+        return None
+    narrow = suffix[:, :edge - max(1, round(.08 * width))]
+    raw, score = read_crop(255 - 255 * narrow, mode=8, language="eng", whitelist="123456789")
+    digit, digit_score = read_crop(255 - 255 * above, mode=7, language="eng", whitelist="123456789")
+    if not re.fullmatch(r"[1-9]", digit) or raw != digit or min(score, digit_score) < 50:
+        return None
+    return a, digit
+
+
+def _read_cell_note(tile, prior):
+    """Read a raised digit only when the accompanying parenthesis is visible."""
+    ink = (_isolate_ink(tile) < 128).astype(np.uint8)
+    boxes = _glyph_boxes(ink)
+    note = _separate_note(ink, boxes) or _touching_note(ink, boxes)
+    if note is None:
+        return ""
+    position, digit = note
+    plain = _ink_image(ink[:, :position])
+    if plain is None:
+        return ""
+    options = {"language": "eng", "whitelist": "0123456789"}
+    main, main_score = read_crop(plain, mode=7, **options)
+    other, other_score = read_crop(plain, mode=8, **options)
+    if (1 <= len(main) <= 4 and main.isdecimal() and main == other
+            and min(main_score, other_score) >= 55 and (not prior or main == prior)):
+        return main + digit.translate(_NOTE_DIGITS) + ")"
+    return ""
+
+
 def _numeric_examples(tile, value, digits):
     for darker in (False, True):
         ink = (_isolate_ink(tile, darker=darker) < 128).astype(np.uint8)
@@ -493,11 +597,29 @@ def _read_printed_number(tile, digits, *, darker=False):
     return sign + "".join(body) + fraction + ("°" if degree else "")
 
 
+def _aligned_headers(candidates, minimum, agreement):
+    offsets = [number - index for index, readings in enumerate(candidates) for number in readings]
+    if not offsets:
+        return None
+    counts = {offset: offsets.count(offset) for offset in set(offsets)}
+    top = max(counts.values())
+    best = [offset for offset, count in counts.items() if count == top]
+    if (len(best) != 1 or top < minimum * len(candidates)
+            or top < agreement * sum(bool(readings) for readings in candidates)):
+        return None
+    offset, = best
+    return [str(offset + index) if offset + index in readings else ""
+            for index, readings in enumerate(candidates)]
+
+
 def _read_grid(gray, grid, audit, *, allow_vision=False):
-    boxes = list(_cell_crops(grid, gray.shape))
+    header_tops = _short_header_tops(grid)
+    boxes = list(_cell_crops(grid, gray.shape, header_tops=header_tops))
+    former_header = next(_cell_crops(grid, gray.shape)) if header_tops is not None else None
     result = []
     digits = {}
     mixed_cells = set()
+    candidates = []
     for index, row in enumerate(boxes):
         values = []
         for column, (x0, y0, x1, y1) in enumerate(row):
@@ -521,29 +643,39 @@ def _read_grid(gray, grid, audit, *, allow_vision=False):
                 values.append(value.rstrip(" .") + "." if value and confidence >= 25 else "")
             else:
                 value = _read_number(tile, index == 0)
-                if index == 0 and value:
-                    _numeric_examples(tile, value, digits)
+                if index == 0:
+                    observations = {int(value)} if value.isdecimal() else set()
+                    if former_header and y0 < former_header[column][1] - py:
+                        left, top, right, bottom = former_header[column]
+                        pad = max(2, round(.10 * (bottom - top)))
+                        former = _read_number(gray[top + pad:bottom - pad, left + px:right - px], header=True)
+                        if former.isdecimal():
+                            observations.add(int(former))
+                    candidates.append(observations)
                 elif index == 1:
                     value = _select_cell_number(value, *_read_cell_parts(tile, digits))
                     half, mixed = _read_cell_half(gray[y0:y1, x0:x1])
                     value = half or value
                     if mixed:
                         mixed_cells.add(column)
+                    if not value or value.isdecimal():
+                        margin = max(2, round(.05 * (x1 - x0)))
+                        value = _read_cell_note(gray[y0 + py:y1 - py, x0 + margin:x1 - margin], value) or value
                 values.append(value)
         result.append(values)
         audit.append({"recognized": sum(bool(value) for value in values), "cells": len(row)})
         if index == 0:
-            numbers = [(i, int(value)) for i, value in enumerate(values[1:]) if value.isdecimal()]
-            # A row of consecutively printed identifiers independently
-            # confirms the image geometry. Never fill unread cells from it.
-            offsets = [number - i for i, number in numbers]
-            sequence = max(offsets, key=offsets.count, default=None)
             minimum = .33 if allow_vision else .6
-            if len(numbers) < minimum * (len(row) - 1) or offsets.count(sequence) < .7 * len(numbers):
+            agreement = .55 if allow_vision and former_header else .7
+            identifiers = _aligned_headers(candidates, minimum, agreement)
+            if identifiers is None:
                 return None
-            for column, number in numbers:
-                if number - column != sequence:
-                    values[column + 1] = ""
+            for value, observed, (x0, y0, x1, y1) in zip(identifiers, values[1:], row[1:], strict=True):
+                if value and value == observed:
+                    px = max(2, round(.11 * (x1 - x0)))
+                    py = max(2, round(.10 * (y1 - y0)))
+                    _numeric_examples(gray[y0 + py:y1 - py, x0 + px:x1 - px], value, digits)
+            values[1:] = identifiers
     if not allow_vision and sum(bool(value) for value in result[1][1:]) < max(2, .20 * (len(boxes[1]) - 1)):
         return None
     return boxes, result, mixed_cells
