@@ -43,7 +43,7 @@ from src.corpus.printed_math import (locate_unread_indices, restore_printed_math
                                      restore_scan_symbols)
 from src.corpus.ruled_scan import is_scan_table_caption, recover_captioned_tables
 from src.corpus.scan_figures import read_paired_scale
-from src.corpus.scan_footnotes import footnote_groups, has_footnote_rule, read_footnote
+from src.corpus.scan_footnotes import footnote_groups, has_footnote_rule, read_footnote, refine_note_words
 from src.corpus.text import is_numbered_folio, nfc, normalize_block
 from src.corpus.vision_ocr import LocalVision, reread_spread
 from src.corpus.word_grid import CorpusWordGrids
@@ -713,13 +713,16 @@ class CorpusScanFootnotes(BaseAnalyzer):
         if not self.vision or not doc.metadata.get("corpus_ocr_attempts") or not (path := resolve_source_path(doc)):
             return
         for container in [node for node in walk(doc) if isinstance(node, ContainerUnit) and not node.is_tombstoned]:
-            table = max((node.visual_layout.bounding_box for node in container.children
+            table = max((node for node in container.children
                          if isinstance(node, TableBlock) and not node.is_tombstoned and node.visual_layout
-                         and node.visual_layout.bounding_box), key=lambda box: box.y1, default=None)
-            if table and .70 <= table.y1 <= .91:
+                         and node.visual_layout.bounding_box), key=lambda node: node.visual_layout.bounding_box.y1,
+                        default=None)
+            if table and .70 <= table.visual_layout.bounding_box.y1 <= .91:
                 self._recover(path, container, table)
 
-    def _recover(self, path, container, table):
+    def _recover(self, path, container, block_table):
+        table = block_table.visual_layout.bounding_box
+        table_text = " ".join(block_text(part) for row in block_table.grid for cell in row for part in cell.content)
         lines = []
         for block in container.children:
             if not isinstance(block, (UnknownBlock, ParagraphBlock)) or block.is_tombstoned:
@@ -741,9 +744,31 @@ class CorpusScanFootnotes(BaseAnalyzer):
             region = self._bounds(geometry)
             crop = NormalizedRect(max(0, region.x0 - .005), max(0, region.y0 - .006),
                                   min(1, region.x1 + .005), min(1, region.y1 + .005))
-            value = read_footnote(self._raster(path, crop), self.vision, index)
+            raster = self._raster(path, crop)
+            value = read_footnote(raster, self.vision, index)
             if value and value.startswith(f"{index}) "):
+                value = self._refine(value, group, crop, raster, table_text)
                 self._replace(container, group, region, value)
+
+    @staticmethod
+    def _refine(value, group, crop, gray, table_text):
+        lines = [(line["inline"].metadata or {}).get("source_words") for line in group]
+        if not all(lines):
+            return value
+        starts, words = set(), []
+        for row in lines:
+            starts.add(len(words))
+            words.extend(row)
+        height, width = gray.shape
+
+        def tile(word, index):
+            a, b, c, d = word["bbox"]
+            x0, x1 = (round(width * (x - crop.x0) / (crop.x1 - crop.x0))
+                      for x in (a - (.007 if index in starts else .002), c + .001))
+            y0, y1 = (round(height * (y - crop.y0) / (crop.y1 - crop.y0)) for y in (b - .004, d + .003))
+            return gray[max(0, y0):y1, max(0, x0):x1]
+
+        return refine_note_words(value, words, tile, table_text)
 
     @staticmethod
     def _raster(path, region):

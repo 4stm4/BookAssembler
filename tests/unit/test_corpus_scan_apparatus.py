@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 import cv2
 import numpy as np
 
@@ -24,6 +26,20 @@ def test_paired_scale_uses_measured_ticks_and_two_observations(monkeypatch):
     assert scan_figures.read_paired_scale(gray, object())[0] == [(value, value) for value in values]
 
 
+def test_scale_contours_require_both_loops_of_a_joined_eight():
+    tile = np.full((50, 76), 255, np.uint8)
+    cv2.rectangle(tile, (17, 10), (35, 46), 0, -1)
+    cv2.ellipse(tile, (26, 19), (3, 3), 0, 0, 360, 255, -1)
+    cv2.ellipse(tile, (28, 36), (4, 5), 0, 0, 360, 255, -1)
+    cv2.rectangle(tile, (42, 15), (62, 46), 0, -1)
+    cv2.ellipse(tile, (51, 29), (6, 8), 0, 0, 360, 255, -1)
+    cv2.line(tile, (14, 44), (62, 44), 0, 2)
+
+    assert scan_figures._looped_digits(tile) == "80"
+    cv2.line(tile, (17, 36), (29, 36), 255, 2)
+    assert scan_figures._looped_digits(tile) is None
+
+
 def test_footnote_rule_and_grouping_keep_distinct_indented_markers():
     tile = np.full((65, 550), 255, np.uint8)
     cv2.line(tile, (28, 18), (125, 24), 0, 2)
@@ -45,6 +61,63 @@ def test_footnote_reread_accepts_consistent_numbers_only(monkeypatch):
     assert scan_footnotes.read_footnote(gray, object(), 2) == note
     replies = iter([note, note.replace("9", "8")])
     assert scan_footnotes.read_footnote(gray, object(), 2) is None
+
+
+def test_footnote_refines_readings_using_independent_word_crops(monkeypatch):
+    text = "2) До опыта раствора остыват до 20 градусов."
+    words = [{"text": word} for word in "2) До опыта раствор медленно остывал до 29 градусоз.".split()]
+    known = {"раствор", "медленно", "остывал", "градусов"}
+    monkeypatch.setattr(scan_footnotes, "russian_dictionary", lambda: nullcontext(known.__contains__))
+    optical = {"раствор": 61, "медленно": 58}
+
+    def crop(word, index):
+        return word["text"] if index in (3, 4) else np.ones((18, 35), np.uint8)
+
+    def read(word):
+        if isinstance(word, str):
+            return [(word, optical.get(word, 0))]
+        return [("остывал", 76), ("градусоз", 70)]
+
+    monkeypatch.setattr(scan_footnotes, "_word_readings", read)
+    assert scan_footnotes.refine_note_words(text, words, crop, "") == (
+        "2) До опыта раствор медленно остывал до 20 градусов."
+    )
+    optical["медленно"] = 20
+    assert scan_footnotes.refine_note_words(text, words, crop, "") == text
+
+
+def test_high_resolution_word_ocr_also_checks_area_sampled_views(monkeypatch):
+    gray = np.full((75, 160), 240, np.uint8)
+    calls = []
+
+    def read(tile, *, mode, language):
+        calls.append((tile.shape, mode, language))
+        return ("давил", 78) if tile.shape[0] < gray.shape[0] else ("", 0)
+
+    monkeypatch.setattr(scan_footnotes, "read_crop", read)
+    readings = scan_footnotes._word_readings(gray)
+    assert readings == [("", 0)] * 4 + [("давил", 78)] * 2
+    assert all(shape[0] < 75 and mode == 7 and language == "rus" for shape, mode, language in calls[-2:])
+
+
+def test_footnote_confirms_repeat_units_with_table_and_optical_evidence(monkeypatch):
+    gray = np.full((33, 100), 245, np.uint8)
+    stroke = [(4, 26), (10, 9), (17, 23), (23, 9), (30, 26)]
+    for dx in (0, 33):
+        cv2.polylines(gray, [np.array([(x + dx, y) for x, y in stroke])], False, 15, 2, cv2.LINE_AA)
+    cv2.circle(gray, (70, 26), 2, 15, -1, cv2.LINE_AA)
+    text = "2) Высота 89 мл."
+    words = [{"text": word} for word in "2) Высота 89 иль.".split()]
+    monkeypatch.setattr(scan_footnotes, "russian_dictionary", lambda: nullcontext(None))
+
+    def crop(_word, _index):
+        return gray
+
+    assert scan_footnotes.refine_note_words(text, words, crop, "(в мм.)") == "2) Высота 89 мм."
+    assert scan_footnotes.refine_note_words(text, words, crop, "") == text
+    gray[:, 33:64] = 245
+    cv2.line(gray, (37, 9), (62, 26), 15, 2, cv2.LINE_AA)
+    assert scan_footnotes.refine_note_words(text, words, crop, "(в мм.)") == text
 
 
 def test_classified_footnote_exports_its_printed_marker_and_body():

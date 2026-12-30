@@ -90,6 +90,54 @@ def _shuffled_labels(gray, rows, pitch, provider):
     return {index: (left, right) for index, (right, left) in zip(order, parser.rows, strict=True)}
 
 
+def _looped_digits(tile):
+    """Distinguish a looped eight from a two when a tick touches its baseline."""
+    height, width = tile.shape
+    if height < 14 or width < 20:
+        return None
+    threshold, _ = cv2.threshold(tile, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    votes = 0
+    for contrast in (.87, 1, 1.07):
+        ink = (tile <= threshold * contrast).astype(np.uint8)
+        contours, hierarchy = cv2.findContours(ink, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if hierarchy is None:
+            continue
+        holes = []
+        for contour, (_, _, _, parent) in zip(contours, hierarchy[0], strict=True):
+            if parent < 0:
+                continue
+            x, y, w, h = cv2.boundingRect(contour)
+            if not .075 * height <= h <= .54 * height or not .055 * height <= w <= .42 * height:
+                continue
+            cx, cy = x + w / 2, y + h / 2
+            if .18 * width <= cx <= .87 * width and cv2.contourArea(contour) >= .003 * height**2:
+                holes.append((cx, cy, w, h, parent))
+        zeros = [hole for hole in holes if hole[2] >= .17 * height and hole[3] >= .27 * height]
+        if not zeros:
+            continue
+        cx, cy, w, _, _ = max(zeros)
+        lobes = sorted((h for h in holes if cx - .64 * height < h[0] <= cx - .13 * height), key=lambda h: h[1])
+        if len(lobes) != 2:
+            continue
+        upper, lower = lobes
+        if (upper[4] == lower[4] and upper[1] < cy < lower[1]
+                and .20 * height <= lower[1] - upper[1] <= .59 * height
+                and abs(lower[0] - upper[0]) <= .26 * height
+                and max(upper[2], lower[2]) <= 1.24 * w):
+            votes += 1
+    return "80" if votes >= 2 else None
+
+
+def _contour_pair(gray, row, pitch):
+    width = gray.shape[1]
+    values = []
+    for y, (start, end) in zip(row, ((.12, .31), (.66, .85)), strict=True):
+        # Keep a few pixels of the tick to retain a loop closed against it.
+        tile = gray[y - round(.27 * pitch):y + round(.05 * pitch), round(start * width):round(end * width)]
+        values.append(_looped_digits(tile))
+    return values[0] if values[0] and values[0] == values[1] else None
+
+
 def read_paired_scale(gray, provider):
     """Return only labels corroborated by separate readings of the printed scale."""
     if provider is None or min(gray.shape) < 60 or not (layout := _ticks(gray)):
@@ -121,6 +169,10 @@ def read_paired_scale(gray, provider):
         pair = crosscheck.get(index)
         if pair and pair[0] == pair[1] and pair[0] in {a, b}:
             verified.append(pair)
+            continue
+        if (len(a) == len(b) == 2 and a[1:] == b[1:]
+                and (shaped := _contour_pair(gray, rows[index], pitch)) in {a, b}):
+            verified.append((shaped, shaped))
             continue
         for side, other in enumerate((b, a)):
             x, end = (round(f * width) for f in bounds[side])
