@@ -372,11 +372,24 @@ def reprocessed_evidence(page):
         previous_line = None
         if region:
             for row in page["units"]:
-                box = row["refs"][0].get("bbox")
-                if (not box or row["reason"] not in {None, "FIGURE_REQUIRED"}
-                        or not row["text"].strip() or row.get("gold")):
+                ref = row["refs"][0]
+                box = ref.get("bbox")
+                if not box or row.get("gold"):
                     continue
                 if any(same_reviewer(edit, anchor["gold"]) for edit in row["transforms"]):
+                    continue
+                if row["reason"] == "VISUAL_ONLY" and (reading := row.get("figure_ocr")):
+                    if intersection(region, box) >= .88 * area(box):
+                        candidates.append((row["unit_id"], reading, reading))
+                    continue
+                if row["reason"] not in {None, "FIGURE_REQUIRED"} or not row["text"].strip():
+                    continue
+                if ref.get("extraction_method") == "scan_footnote_ocr":
+                    overlap = intersection(region, box)
+                    if overlap > .5 * area(box) and not any(
+                        other and intersection(other, box) > overlap for other in other_regions
+                    ):
+                        candidates.append((row["unit_id"], row["text"], row["source_text"]))
                     continue
                 matches = figure_dependent if row["reason"] == "FIGURE_REQUIRED" else candidates
                 grid = row.get("table") if row.get("role") == "table" else None

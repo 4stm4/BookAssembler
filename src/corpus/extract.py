@@ -42,6 +42,8 @@ from src.corpus.ocr_layout import flatten_scan_light, scan_text_angle, shadowed_
 from src.corpus.printed_math import (locate_unread_indices, restore_printed_math, restore_scan_indices,
                                      restore_scan_symbols)
 from src.corpus.ruled_scan import is_scan_table_caption, recover_captioned_tables
+from src.corpus.scan_figures import read_paired_scale
+from src.corpus.scan_footnotes import footnote_groups, has_footnote_rule, read_footnote
 from src.corpus.text import is_numbered_folio, nfc, normalize_block
 from src.corpus.vision_ocr import LocalVision, reread_spread
 from src.corpus.word_grid import CorpusWordGrids
@@ -49,7 +51,7 @@ from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
 from src.krm.identity import derive_composite_id, derive_source_id
 from src.krm.models import (BlankPageBlock, CaptionBlock, CodeBlock, ContainerUnit, EphemeraBlock,
-                            FigureBlock, FormulaBlock, ListItemBlock, NormalizedRect, ParagraphBlock, StyledTextSpan,
+                            FigureBlock, FootnoteBlock, FormulaBlock, ListItemBlock, NormalizedRect, ParagraphBlock, StyledTextSpan,
                             TableBlock, TableCell, TextLineInline, UnknownBlock, VisualLayout)
 from src.krm.traversal import walk
 
@@ -697,6 +699,81 @@ class CorpusCaptionedTables(BaseAnalyzer):
             attempts[0]["numeric_grids"] = recover_numeric_grids(doc, gray, size, binding, vision=self.numeric_vision)
 
 
+class CorpusScanFootnotes(BaseAnalyzer):
+    def __init__(self, vision):
+        super().__init__(AnalyzerManifest(
+            name="CorpusScanFootnotes", version="1.0.0", description="Reread printed footnotes below scan tables",
+            depends_on=["CorpusCaptionedTables"],
+            krm_permissions={KRMPermission.READ, KRMPermission.INSERT,
+                             KRMPermission.MUTATE_ATTRIBUTES, KRMPermission.TOMBSTONE},
+        ))
+        self.vision = vision
+
+    def run(self, doc, rg, kg, context=None):
+        if not self.vision or not doc.metadata.get("corpus_ocr_attempts") or not (path := resolve_source_path(doc)):
+            return
+        for container in [node for node in walk(doc) if isinstance(node, ContainerUnit) and not node.is_tombstoned]:
+            table = max((node.visual_layout.bounding_box for node in container.children
+                         if isinstance(node, TableBlock) and not node.is_tombstoned and node.visual_layout
+                         and node.visual_layout.bounding_box), key=lambda box: box.y1, default=None)
+            if table and .70 <= table.y1 <= .91:
+                self._recover(path, container, table)
+
+    def _recover(self, path, container, table):
+        lines = []
+        for block in container.children:
+            if not isinstance(block, (UnknownBlock, ParagraphBlock)) or block.is_tombstoned:
+                continue
+            for inline in block.inlines:
+                box = inline.visual_layout and inline.visual_layout.bounding_box
+                if box and table.y1 + .017 <= box.y0 and table.x0 - .015 <= box.x0 and box.x1 <= table.x1 + .017:
+                    lines.append({"block": block, "inline": inline, "box": box,
+                                  "text": "".join(span.text for span in inline.spans)})
+        groups = footnote_groups(lines)
+        if not groups:
+            return
+        rule = NormalizedRect(max(0, table.x0 - .008), table.y1 + .003,
+                              min(1, table.x1 + .008), groups[0][0]["box"].y0 + .003)
+        if not has_footnote_rule(self._raster(path, rule)):
+            return
+        for index, group in enumerate(groups, 1):
+            geometry = [line["box"] for line in group]
+            region = self._bounds(geometry)
+            crop = NormalizedRect(max(0, region.x0 - .005), max(0, region.y0 - .006),
+                                  min(1, region.x1 + .005), min(1, region.y1 + .005))
+            value = read_footnote(self._raster(path, crop), self.vision, index)
+            if value and value.startswith(f"{index}) "):
+                self._replace(container, group, region, value)
+
+    @staticmethod
+    def _raster(path, region):
+        raster = _ocr_image(path, 0, region, 2600, 8, scale_to_clip=True)
+        return np.frombuffer(raster.samples, dtype=np.uint8).reshape(raster.height, raster.width)
+
+    @staticmethod
+    def _bounds(boxes):
+        return NormalizedRect(min(box.x0 for box in boxes), min(box.y0 for box in boxes),
+                              max(box.x1 for box in boxes), max(box.y1 for box in boxes))
+
+    def _replace(self, container, group, region, value):
+        first = group[0]["block"]
+        layout = VisualLayout(region, page_or_screen_index=0)
+        note = ParagraphBlock(id=derive_composite_id("scan-footnote", first.id, str(region.y0)),
+                              parent_container_id=container.id, provenance_info=first.provenance_info,
+                              inlines=[TextLineInline(spans=[StyledTextSpan(text=value)], visual_layout=layout)],
+                              visual_layout=layout, metadata={"extraction_method": "scan_footnote_ocr"})
+        container.children.insert(container.children.index(first), note)
+        for line in group:
+            block, inline = line["block"], line["inline"]
+            block.inlines = [item for item in block.inlines if item is not inline]
+            if block.inlines:
+                boxes = [item.visual_layout.bounding_box for item in block.inlines if item.visual_layout]
+                if boxes and block.visual_layout:
+                    block.visual_layout.bounding_box = self._bounds(boxes)
+            else:
+                block.is_tombstoned = True
+
+
 def _caption_lines(path, region):
     raster = _ocr_image(path, 0, region, 1600, 8, scale_to_clip=True)
     try:
@@ -725,12 +802,29 @@ def _caption_lines(path, region):
 class CorpusFigureCaptions(BaseAnalyzer):
     """Read omitted figure numbers in the narrow band below a scanned diagram."""
 
-    def __init__(self):
+    def __init__(self, vision=None):
         super().__init__(AnalyzerManifest(
             name="CorpusFigureCaptions", version="1.0.0", description="Read scan figure captions",
             depends_on=["DiagramDetectorAnalyzer"],
             krm_permissions={KRMPermission.READ, KRMPermission.INSERT, KRMPermission.MUTATE_ATTRIBUTES},
         ))
+        self.vision = vision
+
+    def _read_scale(self, path, figure, box):
+        if not self.vision or box.y1 - box.y0 < 4 * (box.x1 - box.x0):
+            return
+        raster = _ocr_image(path, 0, box, 2600, 8, scale_to_clip=True)
+        gray = np.frombuffer(raster.samples, dtype=np.uint8).reshape(raster.height, raster.width)
+        if not (scale := read_paired_scale(gray, self.vision)):
+            return
+        readings, caption_top = scale
+        value, confidence = read_crop(gray[caption_top:], mode=6, language="rus+eng")
+        if confidence < 75 or not _FIGURE_NUMBER.match(value):
+            return
+        text = " ".join(cell for row in readings for cell in row) + "\n" + value
+        figure.metadata["scan_figure_text"] = text
+        if not figure.alt_text:
+            figure.alt_text = text
 
     def run(self, doc, rg, kg, context=None):
         if not any(attempt.get("raw_lines") for attempt in doc.metadata.get("corpus_ocr_attempts", [])):
@@ -740,9 +834,11 @@ class CorpusFigureCaptions(BaseAnalyzer):
             return
         for container in [node for node in walk(doc) if isinstance(node, ContainerUnit) and not node.is_tombstoned]:
             for figure in list(container.children):
-                if (not isinstance(figure, FigureBlock) or figure.is_tombstoned or figure.caption_id
-                        or not figure.visual_layout or not (box := figure.visual_layout.bounding_box)
-                        or box.x1 - box.x0 < .085 or box.y1 >= .96):
+                if (not isinstance(figure, FigureBlock) or figure.is_tombstoned or not figure.visual_layout
+                        or not (box := figure.visual_layout.bounding_box)):
+                    continue
+                self._read_scale(path, figure, box)
+                if figure.caption_id or box.x1 - box.x0 < .085 or box.y1 >= .96:
                     continue
                 top = max(box.y0, box.y1 - .005)
                 bottom = min(.995, box.y1 + .057)
@@ -868,6 +964,8 @@ def _node_text(node) -> tuple[str, str]:
         ) for row in node.grid)
     if isinstance(node, CodeBlock):
         return "code", node.code_text
+    if isinstance(node, FootnoteBlock):
+        return "prose", " ".join(part for part in (node.marker, node.text) if part)
     if isinstance(node, FigureBlock):
         return "visual", ""
     if isinstance(node, EphemeraBlock):
@@ -964,8 +1062,9 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
                  for analyzer in create_default_pipeline() if analyzer.manifest.name not in LOCAL_ANALYZERS_EXCLUDED]
     ocr = next(i for i, analyzer in enumerate(analyzers) if isinstance(analyzer, CorpusOCR))
     analyzers.insert(ocr + 1, CorpusCaptionedTables(numeric_vision))
+    analyzers.insert(ocr + 2, CorpusScanFootnotes(vision))
     diagram = next(i for i, analyzer in enumerate(analyzers) if analyzer.manifest.name == "DiagramDetectorAnalyzer")
-    analyzers.insert(diagram + 1, CorpusFigureCaptions())
+    analyzers.insert(diagram + 1, CorpusFigureCaptions(vision))
     if fmt == "pdf":
         analyzers.insert(-1, CorpusRuledTables())
         order = next(i for i, analyzer in enumerate(analyzers) if analyzer.manifest.name == "PageOrderAnalyzer")
@@ -988,7 +1087,7 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
                if isinstance(node, ListItemBlock) and node.marker and node.content}
     table_children = {part.id for table in nodes if isinstance(table, TableBlock) and not table.is_tombstoned
                       for row in table.grid for cell in row for part in walk(cell)}
-    structural = (ContainerUnit, ParagraphBlock, UnknownBlock, CodeBlock, FormulaBlock,
+    structural = (ContainerUnit, ParagraphBlock, FootnoteBlock, UnknownBlock, CodeBlock, FormulaBlock,
                   TableBlock, FigureBlock, EphemeraBlock, CaptionBlock, BlankPageBlock)
     for node in nodes:
         if not isinstance(node, structural) or node.is_tombstoned or node.id in table_children:
@@ -1050,6 +1149,8 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
                 row["review_flags"] = ["inline_math"]
         if isinstance(node, TableBlock):
             row["table"] = [[_table_cell(cell) for cell in line] for line in node.grid]
+        if isinstance(node, FigureBlock) and (reading := (node.metadata or {}).get("scan_figure_text")):
+            row["figure_ocr"] = reading
         rows.append(row)
     if fmt == "djvu" and not blocked:
         rows = join_scan_wraps(rows, gray, read_crop)
