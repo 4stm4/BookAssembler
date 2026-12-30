@@ -1,10 +1,11 @@
+import cv2
 import numpy as np
 
 from src.analyzers.reading_order import ReadingOrderAnalyzer
 from src.corpus.extract import (CorpusFigureCaptions, CorpusOCR, _accept_spread_page, _keep_uncovered_folios, _math_spread,
                                 _reading_nodes, _requires_figure, _spread_angle)
 from src.corpus import extract
-from src.corpus.ocr_layout import shadowed_binding, spread_gutter, spread_regions
+from src.corpus.ocr_layout import flatten_scan_light, scan_text_angle, shadowed_binding, spread_gutter, spread_regions
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
 from src.krm.models import (CaptionBlock, ContainerUnit, FigureBlock, KnowledgeDocument, ListBlock, ListItemBlock, NormalizedRect,
@@ -128,6 +129,20 @@ def test_shadowed_binding_recovers_fused_lines_without_cutting_printed_words():
     assert shadowed_binding(fused, rule) is None
     crossing = _line("continuous", 432, 180, 553, 198)
     assert shadowed_binding([*fused, {**crossing, "source_words": [crossing]}], gray) is None
+
+
+def test_ink_projection_recovers_scan_angle_under_uneven_lighting():
+    page = np.full((640, 480), 255, np.uint8)
+    for y in range(150, 510, 24):
+        for x in range(70, 400, 17):
+            cv2.rectangle(page, (x, y), (x + 8, y + 8), 45, -1)
+    matrix = cv2.getRotationMatrix2D((240, 320), 2, 1)
+    paper = cv2.warpAffine(page, matrix, (480, 640), borderValue=255)
+    shaded = (paper * np.linspace(.56, .95, 480)).astype(np.uint8)
+    normalized = flatten_scan_light(shaded)
+
+    assert normalized[100, 55] > 240
+    assert abs(scan_text_angle(normalized) + 2) < .4
 
 
 def test_spread_skew_is_estimated_from_long_printed_lines():

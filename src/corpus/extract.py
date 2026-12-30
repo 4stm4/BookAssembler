@@ -38,7 +38,7 @@ from src.corpus.math_ocr import (bevelled_fraction_crops, display_equal_sign, di
                                 hocr_lines, matching_fraction_digits, math_repairs, merge_math_lines, positioned_math_words,
                                 reread_display_groups, reread_display_symbols, reread_equations)
 from src.corpus.numeric_grid import recover_numeric_grids
-from src.corpus.ocr_layout import shadowed_binding, spread_gutter, spread_regions
+from src.corpus.ocr_layout import flatten_scan_light, scan_text_angle, shadowed_binding, spread_gutter, spread_regions
 from src.corpus.printed_math import (locate_unread_indices, restore_printed_math, restore_scan_indices,
                                      restore_scan_symbols)
 from src.corpus.ruled_scan import is_scan_table_caption, recover_captioned_tables
@@ -282,8 +282,12 @@ def _read_raised_digit(ink):
     return result.stdout.decode("ascii", errors="ignore").strip()
 
 
-def _math_ocr(image, baseline: list[dict], *, segmentation: str = "3", equations: bool = False, angle: float = 0):
+def _math_ocr(image, baseline: list[dict], *, segmentation: str = "3", equations: bool = False, angle: float = 0,
+              flatten: bool = False):
     gray = np.frombuffer(image.samples, dtype=np.uint8).reshape(image.height, image.width)
+    if flatten:
+        gray = flatten_scan_light(gray)
+        angle = scan_text_angle(gray) or angle
     inverse = None
     if angle:
         size = np.array([image.width, image.height])
@@ -291,13 +295,13 @@ def _math_ocr(image, baseline: list[dict], *, segmentation: str = "3", equations
         expanded = np.ceil(np.abs(transform[:, :2]) @ size).astype(int)
         transform[:, 2] += (expanded - size) / 2
         gray = cv2.warpAffine(gray, transform, tuple(expanded), borderValue=255)
+        inverse = cv2.invertAffineTransform(transform)
+    png = image.tobytes("png")
+    if flatten or angle:
         ok, encoded = cv2.imencode(".png", gray)
         if not ok:
             return None
         png = encoded.tobytes()
-        inverse = cv2.invertAffineTransform(transform)
-    else:
-        png = image.tobytes("png")
     lines = _tesseract_hocr(png, "rus+eng", segmentation, 90)
     # A sharper raster may still make page segmentation worse. Retain the
     # original OCR if the retry loses a significant part of its coverage.
@@ -329,9 +333,10 @@ def _math_ocr(image, baseline: list[dict], *, segmentation: str = "3", equations
 
 
 def _try_math_ocr(image, recognized: list[dict], *, segmentation: str = "3", equations: bool = False,
-                  angle: float = 0) -> list[dict]:
+                  angle: float = 0, flatten: bool = False) -> list[dict]:
     try:
-        return _math_ocr(image, recognized, segmentation=segmentation, equations=equations, angle=angle) or []
+        return _math_ocr(image, recognized, segmentation=segmentation, equations=equations, angle=angle,
+                         **({"flatten": True} if flatten else {})) or []
     except (OSError, subprocess.SubprocessError, ParseError):
         return []
 
@@ -382,6 +387,18 @@ def _keep_uncovered_folios(side, detail):
     return [*top, *detail, *bottom]
 
 
+def _shadowed_prose_side(image, side, start, end, angle):
+    baseline = [row for row in side if len(re.findall(r"[а-яёА-ЯЁ]{3,}", row["text"])) >= 3]
+    if len(baseline) < 8:
+        return []
+    for segmentation in ("3", "4"):
+        detail = _remap_ocr_lines(_try_math_ocr(image, baseline, segmentation=segmentation,
+                                               angle=angle, flatten=True), start, end)
+        if _accept_spread_page(baseline, detail):
+            return detail
+    return []
+
+
 def _spread_angle(lines, height, width):
     slopes = []
     for line in lines:
@@ -418,7 +435,11 @@ def _math_spread(path, page, region, lines, cut, *, equations=True, image_shape=
             detail = _remap_ocr_lines(uniform, start, end)
         if angle and not _accept_spread_page(side, detail):
             detail = _remap_ocr_lines(_try_math_ocr(image, side, equations=equations), start, end)
-        if _accept_spread_page(side, detail):
+        accepted = _accept_spread_page(side, detail)
+        if not accepted and not equations and image_shape is not None:
+            detail = _shadowed_prose_side(image, side, start, end, angle)
+            accepted = bool(detail)
+        if accepted:
             recognized.extend(_keep_uncovered_folios(side, detail))
             improved += 1
         else:

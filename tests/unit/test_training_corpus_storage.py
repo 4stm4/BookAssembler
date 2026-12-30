@@ -7,6 +7,24 @@ from src.corpus.review import Worksheet, reprocessed_evidence, worksheet_changes
 from src.corpus.storage import Conflict, Store
 
 
+def test_reprocessed_table_uses_measured_cells_for_nested_reference():
+    def reference(key, box):
+        return {"unit_id": key, "refs": [{"bbox": box}], "gold": {"text": "reference", "reviewer": "independent"}}
+
+    region = reference("row-fragment", [100, 145, 310, 160])
+    full = reference("full-table", [0, 0, 450, 235])
+    row = {"unit_id": "table", "role": "table", "reason": None, "transforms": [],
+           "text": "Reading\t10\t20\t30", "refs": full["refs"], "table": [[
+               {"text": text, "bbox": [left, 125, left + 100, 175]}
+               for left, text in zip(range(0, 400, 100), ["Reading", "10", "20", "30"], strict=True)
+           ]]}
+
+    whole, fragment = reprocessed_evidence({"units": [row], "reprocessed_gold": [full, region]})
+    assert whole["text"] == "Reading 10 20 30"
+    assert fragment["text"] == "10 20"
+    assert fragment["gold"] == region["gold"]
+
+
 def test_T02_T03_matching_names_have_no_effect_on_source_identity(tmp_path):
     root = tmp_path / "root"
     root.mkdir()

@@ -3,6 +3,40 @@
 from __future__ import annotations
 
 import numpy as np
+import cv2
+
+
+def flatten_scan_light(gray):
+    """Remove paper shading while retaining dark strokes and their coordinates."""
+    size = max(9, round(.025 * gray.shape[1])) | 1
+    background = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((size, size), np.uint8))
+    return cv2.divide(gray, np.maximum(background, 1), scale=255)
+
+
+def scan_text_angle(gray):
+    """Estimate the angle from aligned ink rather than already segmented OCR lines."""
+    height, width = gray.shape
+    # Leave out the edges, where the dark binding and scanner border can
+    # outweigh the printed lines. Work at a bounded resolution.
+    core = gray[height // 5:4 * height // 5, width // 8:7 * width // 8]
+    if min(core.shape) < 50:
+        return 0.0
+    scale = min(1, 850 / max(core.shape))
+    core = cv2.resize(core, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    ink = (core < 170).astype(np.uint8)
+    if ink.mean() < .01:
+        return 0.0
+    center = (ink.shape[1] / 2, ink.shape[0] / 2)
+
+    def sharpness(angle):
+        matrix = cv2.getRotationMatrix2D(center, angle, 1)
+        aligned = cv2.warpAffine(ink, matrix, ink.shape[::-1], flags=cv2.INTER_NEAREST)
+        projection = aligned.sum(axis=1, dtype=np.float32)
+        return float(np.square(np.diff(projection)).sum())
+
+    coarse = max(np.arange(-5, 5.1, .5), key=sharpness)
+    angle = max(np.arange(coarse - .4, coarse + .41, .1), key=sharpness)
+    return float(angle) if .45 <= abs(angle) <= 5 and sharpness(angle) > 1.18 * sharpness(0) else 0.0
 
 
 def _gutter(lines: list[dict], low: float, high: float, width: int) -> float | None:

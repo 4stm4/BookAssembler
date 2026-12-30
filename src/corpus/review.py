@@ -10,7 +10,7 @@ from src.analyzers.access import positioned_text
 from src.corpus.math_layout import exercise_text
 from src.corpus.inventory import digest
 from src.corpus.storage import Conflict, Store
-from src.corpus.text import nfc
+from src.corpus.text import nfc, normalize_block
 
 Critical = Literal["numbers", "formula", "orthography", "negation", "layout"]
 Reviewer = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
@@ -317,7 +317,8 @@ def _neighboring_bottom_line(line: _RegionLine, previous: _RegionLine | None,
     # complete line already ends a clause, the clipped start below it is
     # weaker evidence. Check adjacency even across OCR block boundaries.
     return bool(previous and previous.ends_clause
-                and region[1] <= previous.y0 < previous.y1 <= line.y0 <= previous.y1 + height
+                and region[1] <= previous.y0 < line.y0
+                and previous.y1 - .35 * height <= line.y0 <= previous.y1 + height
                 and max(line.x0, previous.x0) < min(line.x1, previous.x1))
 
 
@@ -335,6 +336,28 @@ def _closer_line_region(line: _RegionLine, region: list[int], other_regions: lis
         if distance - abs((box[1] + box[3]) / 2 - center) >= .3 * height:
             return True
     return False
+
+
+def _positioned_table_region(grid, region):
+    lines = []
+    for row in grid:
+        cells = []
+        for cell in row:
+            if not (box := cell.get("bbox")) or not (box[0] < box[2] and box[1] < box[3]):
+                continue
+            # A thin horizontal reference may cover the glyphs while
+            # excluding the cell's padding and both of its printed rules.
+            text = cell["text"].strip()
+            if not text or not 2 * region[1] <= box[1] + box[3] < 2 * region[3]:
+                continue
+            overlap = min(box[2], region[2]) - max(box[0], region[0])
+            numeric = not any(char.isalpha() for char in text)
+            if (numeric and 2 * region[0] <= box[0] + box[2] < 2 * region[2]
+                    or overlap >= .9 * (box[2] - box[0])):
+                cells.append(text)
+        if cells:
+            lines.append(" ".join(cells))
+    return "\n".join(lines)
 
 
 def reprocessed_evidence(page):
@@ -356,6 +379,11 @@ def reprocessed_evidence(page):
                 if any(same_reviewer(edit, anchor["gold"]) for edit in row["transforms"]):
                     continue
                 matches = figure_dependent if row["reason"] == "FIGURE_REQUIRED" else candidates
+                grid = row.get("table") if row.get("role") == "table" else None
+                if grid and any(cell.get("bbox") for line in grid for cell in line):
+                    if text := _positioned_table_region(grid, region):
+                        matches.append((row["unit_id"], text, text))
+                    continue
                 # Preserve the normal rendered block when an assessment
                 # region contains it. Word positions are needed when a
                 # small rectangle cuts into a larger OCR paragraph.
@@ -376,7 +404,9 @@ def reprocessed_evidence(page):
                             previous_line = line
                     if texts:
                         raw = "\n".join(texts)
-                        part = exercise_text(texts) if exercise else raw
+                        part = exercise_text(texts) if exercise else normalize_block(
+                            raw, soft_lines=row.get("role") in {"prose", "definition", "theorem", "proof",
+                                                              "example", "remark", "rule", "answer", "solution"})
                         matches.append((row["unit_id"], part, raw))
                     continue
                 if intersection(region, box) * 10 < area(box) * 9:

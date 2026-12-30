@@ -493,7 +493,7 @@ def _read_printed_number(tile, digits, *, darker=False):
     return sign + "".join(body) + fraction + ("°" if degree else "")
 
 
-def _read_grid(gray, grid, audit):
+def _read_grid(gray, grid, audit, *, allow_vision=False):
     boxes = list(_cell_crops(grid, gray.shape))
     result = []
     digits = {}
@@ -508,6 +508,15 @@ def _read_grid(gray, grid, audit):
             if wide:
                 value, confidence = read_crop(tile, mode=6, language="rus")
                 value = value.strip(" |")
+                if allow_vision and (confidence < 65 or re.search(r"[^А-Яа-яЁё\s.(),\-]", value)):
+                    # The padding used to isolate digits can cut the
+                    # first or last letter of a label flush to the rule.
+                    inset = max(2, round(.025 * (x1 - x0)))
+                    wide_tile = gray[y0 + py:y1 - py, x0 + inset:x1 - inset]
+                    wider, score = read_crop(wide_tile, mode=6, language="rus")
+                    wider = wider.strip(" |")
+                    if score >= max(58, confidence) and re.fullmatch(r"[А-Яа-яЁё\s.(),\-]{4,80}", wider):
+                        value, confidence = wider, score
                 value = re.sub(r"(?<=[а-яёА-ЯЁ])-\s+(?=[а-яё])", "", value)
                 values.append(value.rstrip(" .") + "." if value and confidence >= 25 else "")
             else:
@@ -529,12 +538,13 @@ def _read_grid(gray, grid, audit):
             # confirms the image geometry. Never fill unread cells from it.
             offsets = [number - i for i, number in numbers]
             sequence = max(offsets, key=offsets.count, default=None)
-            if len(numbers) < .6 * (len(row) - 1) or offsets.count(sequence) < .7 * len(numbers):
+            minimum = .33 if allow_vision else .6
+            if len(numbers) < minimum * (len(row) - 1) or offsets.count(sequence) < .7 * len(numbers):
                 return None
             for column, number in numbers:
                 if number - column != sequence:
                     values[column + 1] = ""
-    if sum(bool(value) for value in result[1][1:]) < max(2, .20 * (len(boxes[1]) - 1)):
+    if not allow_vision and sum(bool(value) for value in result[1][1:]) < max(2, .20 * (len(boxes[1]) - 1)):
         return None
     return boxes, result, mixed_cells
 
@@ -611,12 +621,22 @@ def recover_numeric_grids(doc, gray, page_size, binding_cut=None, *, vision=None
         for grid in _grids(preview):
             candidate = {"rows": [], "inserted": False}
             audit.append(candidate)
-            reading = _read_grid(side, grid, candidate["rows"])
+            reading = _read_grid(side, grid, candidate["rows"], allow_vision=vision is not None)
             if reading is None:
                 continue
             boxes, values, mixed_cells = reading
             if vision:
-                candidate["vision"] = reread_numeric_cells(side, boxes, values, vision, mixed_cells=mixed_cells)
+                known = sum(bool(value) for value in values[0][1:])
+                columns = len(values[0]) - 1
+                weak = known < .6 * columns
+                candidate["vision"] = reread_numeric_cells(side, boxes, values, vision, mixed_cells=mixed_cells,
+                                                          weak_grid=weak)
+                # The two views must restore the same minimum header
+                # coverage required to insert a native numeric table.
+                if weak and sum(bool(value) for value in values[0][1:]) < .6 * columns:
+                    continue
+                if sum(bool(value) for value in values[1][1:]) < max(2, .20 * columns):
+                    continue
             for container in containers:
                 if _insert_grid(container, side, width, offset, boxes, values, page_size):
                     candidate["inserted"] = True

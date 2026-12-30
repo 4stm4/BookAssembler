@@ -6,6 +6,7 @@ import re
 import cv2
 
 from src.agents import call_infer
+from src.corpus.local_ocr import read_crop
 
 
 class _Rows(HTMLParser):
@@ -53,7 +54,7 @@ class _Rows(HTMLParser):
             self.table = False
 
 
-def _numeric_rows(text, headers, *, labelled):
+def _numeric_rows(text, headers, *, labelled, minimum=.6):
     if not text or len(text) > 10000:
         return None
     parser = _Rows()
@@ -62,17 +63,20 @@ def _numeric_rows(text, headers, *, labelled):
     length = len(headers) + int(labelled)
     if parser.invalid or parser.table or len(parser.rows) != 2 or any(len(row) != length for row in parser.rows):
         return None
-    first, second = (row[int(labelled):] for row in parser.rows)
-    if sum(bool(value) for value in headers) < .6 * len(headers):
+    first = parser.rows[0][int(labelled):]
+    if sum(bool(value) for value in headers) < minimum * len(headers):
         return None
     if any(not actual.isdecimal() or (expected and expected != actual)
            for expected, actual in zip(headers, first, strict=True)):
         return None
-    return second
+    if minimum < .6 and (len(first) < 2 or any(int(b) != int(a) + 1 for a, b in zip(first, first[1:]))):
+        return None
+    return parser.rows
 
 
 _MARKS = str.maketrans("–—-º⁄", "−−−°/")
-_ALLOWED = re.compile(r"[+−]?(?:[0-9]{1,4}(?:[.,/][0-9]{1,4})?|[0-9]{0,4}½)°?")
+_ALLOWED = re.compile(r"[+−]?(?:[0-9]{1,4}(?:[.,/][0-9]{1,4})?|[0-9]{0,4}½)°?(?:[¹²³⁴⁵⁶⁷⁸⁹]\))?")
+_RAISED = str.maketrans("123456789", "¹²³⁴⁵⁶⁷⁸⁹")
 
 
 def _readings(text, *, mixed=False, prior=""):
@@ -88,6 +92,8 @@ def _readings(text, *, mixed=False, prior=""):
     text = re.sub(r"(?<=\d)\s+1\s*/\s*2", "½", text)
     text = re.sub(r"\s+", "", text)
     text = re.sub(r"(?:\^\{(?:\\circ|0|o|°)\}|\^(?:\\circ|0|o|°)|⁰)$", "°", text)
+    text = re.sub(r"\^\{([1-9])(\))?\}(\))?$", lambda m: m[1].translate(_RAISED) + ")"
+                  if m[2] or m[3] else m[0], text)
     # A numeral 1 in a small raised fraction can be transcribed as a
     # prime. Use it only to confirm an independently read mixed half.
     prefix = re.fullmatch(r"([+−]?[0-9]+)½°?", prior)
@@ -148,7 +154,22 @@ def _agreement(*observations):
     return best[0] if high >= 2 and len(best) == 1 else None
 
 
-def reread_numeric_cells(gray, boxes, values, provider, *, mixed_cells=()):
+def _label(text):
+    text = (text or "").strip(" -–—|")
+    text = re.sub(r"(?<=[А-Яа-яЁё])-\s+(?=[а-яё])", "", text)
+    text = re.sub(r"\s+", " ", text).rstrip(" .·")
+    if re.fullmatch(r"[А-Яа-яЁё. ()\-]{4,80}", text) and re.search(r"[А-Яа-яЁё]{3}", text):
+        return text
+    return ""
+
+
+def _label_view(gray, box):
+    x0, y0, x1, y1 = box
+    dx, dy = max(2, round(.02 * (x1 - x0))), max(2, round(.09 * (y1 - y0)))
+    return gray[y0 + dy:y1 - dy, x0 + dx:x1 - dx]
+
+
+def reread_numeric_cells(gray, boxes, values, provider, *, mixed_cells=(), weak_grid=False):
     """Reread a measured grid, checking both printed column identifiers and independent crops."""
     head, body = values
     if not 6 <= len(head) <= 18:
@@ -162,23 +183,43 @@ def reread_numeric_cells(gray, boxes, values, provider, *, mixed_cells=()):
         return answer
 
     text = request(_view_of_columns(gray, boxes, 0, len(head)), "Table Recognition:", 430)
-    proposals = _numeric_rows(text, head[1:], labelled=True)
-    if proposals is None:
+    rows = _numeric_rows(text, head[1:], labelled=True, minimum=.33 if weak_grid else .6)
+    if rows is None:
         return {"status": "unavailable" if text is None else "unmatched_grid"}
     updated = []
+    header_updates = []
     compact_views = {}
-    for index, proposal in enumerate(proposals, start=1):
-        args = {"mixed": index in mixed_cells, "prior": body[index]}
-        supported = _readings(proposal, **args)
-        if not supported or body[index] in supported:
-            continue
+
+    def compact(index):
         start = 1 + ((index - 1) // 4) * 4
         end = min(len(head), start + 4)
         if start not in compact_views:
             text = request(_view_of_columns(gray, boxes, start, end), "Table Recognition:", 200)
-            compact_views[start] = _numeric_rows(text, head[start:end], labelled=False)
-        compact = compact_views[start]
-        neighboring = _readings(compact[index - start], **args) if compact else set()
+            compact_views[start] = _numeric_rows(text, head[start:end], labelled=False, minimum=.33)
+        part = compact_views[start]
+        return (part[0][index - start], part[1][index - start]) if part else (None, None)
+
+    for index, proposal in enumerate(rows[1][1:], start=1):
+        args = {"mixed": index in mixed_cells, "prior": body[index]}
+        supported = _readings(proposal, **args)
+        if (not supported or body[index] in supported) and head[index]:
+            continue
+        number, cell = compact(index)
+        if not head[index]:
+            expected = rows[0][index]
+            confirmed = number == expected
+            if number is None:
+                tile = _label_view(gray, boxes[0][index])
+                native, confidence = read_crop(tile, mode=8, language="eng", whitelist="0123456789")
+                confirmed = native == expected and confidence >= 58
+                if not confirmed:
+                    confirmed = _readings(request(tile, "Text Recognition:", 18)) == {expected}
+            if confirmed:
+                head[index] = expected
+                header_updates.append(index)
+        if not supported or body[index] in supported:
+            continue
+        neighboring = _readings(cell, **args)
         value = _agreement(supported, neighboring)
         if not value:
             tight = _cell_view(gray, boxes[1][index], tight=True)
@@ -191,4 +232,14 @@ def reread_numeric_cells(gray, boxes, values, provider, *, mixed_cells=()):
         if value != body[index]:
             body[index] = value
             updated.append(index)
-    return {"status": "unavailable" if unavailable else "received", "columns": updated}
+    for index, row in enumerate(values):
+        proposed = _label(rows[index][0])
+        current = _label(row[0])
+        if proposed and proposed != current and (current or weak_grid):
+            independent = _label(request(_label_view(gray, boxes[index][0]), "Text Recognition:", 50))
+            if proposed == independent:
+                row[0] = proposed + ("." if row[0].endswith(".") else "")
+    audit = {"status": "unavailable" if unavailable else "received", "columns": updated}
+    if header_updates:
+        audit["header_columns"] = header_updates
+    return audit
