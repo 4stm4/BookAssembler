@@ -11,7 +11,7 @@ from src.analyzers.table.boxes import BoxCell, BoxGrid, _table_from_box_grid
 from src.corpus.local_ocr import read_crop, read_fraction_digits
 from src.corpus.math_ocr import _read_digit, _shape, bevelled_fraction_crops
 from src.corpus.numeric_vision import reread_numeric_cells
-from src.corpus.table_labels import read_leader_label, read_short_leader_label
+from src.corpus.table_labels import read_leader_label, read_short_leader_label, read_sloped_row_labels
 from src.krm.identity import derive_composite_id
 from src.krm.models import ContainerUnit, NormalizedRect, UnknownBlock
 from src.krm.traversal import walk
@@ -783,6 +783,18 @@ def recover_numeric_grids(doc, gray, page_size, binding_cut=None, *, vision=None
                     )
                 if label:
                     row[0] = label
+            if scan_label is not None and re.search(r"-[\s.]*$", values[0][0]):
+                x0, top, x1, divider = boxes[0][0]
+                _, _, _, bottom = boxes[1][0]
+                tile = scan_label(NormalizedRect((offset + x0) / width, top / height,
+                                                 (offset + x1) / width, bottom / height))
+                recovered = read_sloped_row_labels(tile, (divider - top) / (bottom - top))
+                if recovered:
+                    labels, separator = recovered
+                    low, high = sorted(round(top + fraction * (bottom - top)) for fraction in separator)
+                    boxes[0][0] = x0, top, x1, high
+                    boxes[1][0] = x0, low, x1, bottom
+                    values[0][0], values[1][0] = labels
             for container in containers:
                 if _insert_grid(container, side, width, offset, boxes, values, page_size):
                     candidate["inserted"] = True

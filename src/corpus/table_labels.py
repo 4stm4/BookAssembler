@@ -1,6 +1,7 @@
 """Read table labels with printed dot leaders and short italic units."""
 
 import re
+from collections import defaultdict
 from statistics import median
 
 import cv2
@@ -12,6 +13,87 @@ from src.corpus.ocr_layout import flatten_scan_light
 
 _UNIT = re.compile(r"\([а-яё]\s+([а-яё])\.\)$", re.I)
 _SHORT_LEADER = re.compile(r"([а-яё]+(?:\s+[а-яё]+){1,4})\s*([.·…–—\-\s]+)", re.I)
+_ROW_LABEL = re.compile(r"[а-яё]+(?:\s+[а-яё]+){1,4}", re.I)
+
+
+def _sloped_divider(gray, prior):
+    """Locate a rule that descends beyond the numeric row's global boundary."""
+    height, width = gray.shape
+    _, ink = cv2.threshold(flatten_scan_light(gray), 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    segments = cv2.HoughLinesP(ink, 1, np.pi / 360, max(15, round(.34 * width)),
+                              minLineLength=.58 * width, maxLineGap=.12 * width)
+    if segments is None:
+        return None
+    ruled = []
+    for x0, y0, x1, y1 in segments.reshape(-1, 4):
+        dx = x1 - x0
+        if dx == 0 or abs(y1 - y0) > .22 * abs(dx):
+            continue
+        slope = (y1 - y0) / dx
+        start = y0 - slope * x0
+        end = start + slope * width
+        middle = (start + end) / 2
+        if (prior + .055 <= middle / height <= min(.73, prior + .27)
+                and 0 < min(start, end) < max(start, end) + 1 < height):
+            ruled.append((abs(dx), start, end))
+    if not ruled:
+        return None
+    length, start, end = max(ruled)
+    agreement = [(a, b) for span, a, b in ruled if span >= .75 * length
+                 and max(abs(a - start), abs(b - end)) <= .033 * height]
+    return tuple(round(median(positions)) for positions in zip(*agreement, strict=True))
+
+
+def _clean_label_tile(tile):
+    flat = flatten_scan_light(tile)
+    height, width = flat.shape
+    _, ink = cv2.threshold(flat, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    horizontal = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(9, round(.48 * width))), np.uint8))
+    vertical = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((max(9, round(.64 * height)), 1), np.uint8))
+    rules = cv2.dilate(horizontal | vertical, np.ones((3, 3), np.uint8))
+    return np.where(rules, 255, tile)
+
+
+def _read_sloped_band(band, *, header, known):
+    readings = defaultdict(set)
+    insets = ((.024, .024), (.061, .061)) if header else ((.012, .019), (.016, .028))
+    for left, right in insets:
+        a, b = (max(2, round(value * band.shape[1])) for value in (left, right))
+        tile = band[:, a:-b]
+        cleaned = _clean_label_tile(tile)
+        reduced = cv2.resize(tile, None, fx=.68, fy=.68, interpolation=cv2.INTER_AREA)
+        for view, mode in ((tile, 6), (tile, 11), (cleaned, 6),
+                           (flatten_scan_light(cleaned), 6), (reduced, 6)):
+            text, confidence = read_crop(view, mode=mode, language="rus")
+            if confidence < 57:
+                continue
+            text = re.sub(r"(?<=[а-яё])-\s+(?:[|‚']\s*)?(?=[а-яё])", "", text, flags=re.I)
+            text = " ".join(text.strip(" |'‘’=_—–-").split())
+            value = text.rstrip(" .·…—–-")
+            if not _ROW_LABEL.fullmatch(value) or not all(known(word.casefold()) for word in value.split()):
+                continue
+            if header and not text.endswith("."):
+                continue
+            readings[value + ("." if header else "")].add(left)
+    accepted = [value for value, crops in readings.items() if len(crops) >= 2]
+    return accepted[0] if len(accepted) == 1 else None
+
+
+def read_sloped_row_labels(gray, divider):
+    """Reread both labels across a physically measured, tilted dividing rule."""
+    if min(gray.shape) < 45 or not (separator := _sloped_divider(gray, divider)):
+        return None
+    height = gray.shape[0]
+    first = gray[round(.06 * height):min(separator) - round(.018 * height)]
+    second = gray[max(separator) + round(.022 * height):round(.96 * height)]
+    if min(first.shape[0], second.shape[0]) < .20 * height:
+        return None
+    with russian_dictionary() as known:
+        if known is None:
+            return None
+        labels = [_read_sloped_band(band, header=index == 0, known=known)
+                  for index, band in enumerate((first, second))]
+    return (labels, tuple(y / height for y in separator)) if all(labels) else None
 
 
 def read_short_leader_label(tiles):

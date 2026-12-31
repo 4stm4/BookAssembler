@@ -56,3 +56,17 @@ def test_short_leader_requires_support_from_two_independent_crops(monkeypatch):
 
     responses = iter(["Расход воды...", "Расход воды...", "", "Расход воды.", "", ""])
     assert table_labels.read_short_leader_label([tile, tile[:, 3:-3]]) is None
+
+
+def test_sloped_label_divider_uses_the_local_rule_to_restore_both_bands(monkeypatch):
+    tile = np.full((240, 220), 250, np.uint8)
+    cv2.line(tile, (0, 128), (219, 108), 20, 2)
+    words = {"номер", "группы", "скорость", "потока"}
+    monkeypatch.setattr(table_labels, "russian_dictionary", lambda: nullcontext(words.__contains__))
+    values = iter(["Номер груп- | пы."] * 10 + ["Скорость потока . . -"] * 10)
+    monkeypatch.setattr(table_labels, "read_crop", lambda *_a, **_kw: (next(values), 80))
+
+    labels, divider = table_labels.read_sloped_row_labels(tile, .38)
+    assert labels == ["Номер группы.", "Скорость потока"]
+    assert .51 < divider[0] < .55 and .43 < divider[1] < .47
+    assert table_labels.read_sloped_row_labels(tile, .51) is None

@@ -103,6 +103,36 @@ def test_binding_reread_accepts_prose_with_inline_notation_and_a_short_conjuncti
     assert line["text"].endswith("1-го ноября")
 
 
+def test_cropped_prose_corrects_a_contextual_preposition_and_an_unknown_word(monkeypatch):
+    line = {"text": "Надо па оси измерить липин", "bbox": [80, 250, 452, 269], "source_words": [
+        {"text": text, "bbox": [a, 250, a + 30, 269]} for text, a in zip(
+            "Надо па оси измерить липин".split(), (80, 160, 205, 262, 422), strict=True)
+    ]}
+    known = {"надо", "па", "на", "оси", "измерить", "линии"}
+    monkeypatch.setattr(scan_prose, "russian_dictionary", lambda: nullcontext(known.__contains__))
+    monkeypatch.setattr(scan_prose, "_word_view", lambda tile: [(str(tile), 90)])
+
+    def render(box):
+        return "на" if box[0] == 159 else "линии"
+
+    assert scan_prose.restore_cropped_prose([line], 494, render) == 2
+    assert line["text"] == "Надо на оси измерить линии"
+    assert line["source_words"][1]["bbox"] == [160, 250, 190, 269]
+
+
+def test_split_stem_repair_needs_the_rest_of_the_word_and_two_crops(monkeypatch):
+    stem = {"text": "(осторов-", "bbox": [434, 250, 480, 267]}
+    tail = {"text": "ный", "bbox": [90, 271, 130, 288]}
+    known = {"осторожный"}.__contains__
+    monkeypatch.setattr(scan_prose, "_word_view", lambda tile: [(str(tile), 88)])
+
+    def render(box):
+        return "осторож" if box[0] > 400 else "ный"
+
+    assert scan_prose._confirmed_split_stem(stem, tail, render, known) == "(осторож-"
+    assert scan_prose._confirmed_split_stem(stem, {**tail, "text": "день"}, render, known) is None
+
+
 def test_scanned_standard_masthead_does_not_create_a_table():
     from src.analyzers.table import TableDetectorAnalyzer
     from src.krm.models import TableBlock
