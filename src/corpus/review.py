@@ -267,6 +267,38 @@ class _RegionLine:
     ends_clause: bool
 
 
+def _right_edge_word(line, following, selected, region):
+    words = line["source_words"]
+    if len(selected) < 2 or selected[-1] is not words[-2]:
+        return None
+    tail = words[-1]
+    if not tail["text"].strip(".,;:!?)]»").isalpha():
+        return None
+    left, top, right, bottom = (value * 1_000_000 for value in tail["bbox"])
+    edge = region[2]
+    height = bottom - top
+    previous_end = selected[-1]["bbox"][2] * 1_000_000
+    if height <= 0 or right <= left or left - previous_end > height:
+        return None
+    if left < edge < right and 4 * (edge - left) >= right - left:
+        if 2 * (min(bottom, region[3]) - max(top, region[1])) >= height:
+            return tail
+    if not (left >= edge and previous_end > edge and right - left <= 1.75 * height
+            and following and selected[0] is words[0]):
+        return None
+    # A bracketed aside can continue on a short second line. A narrow
+    # right margin on its first line may cut through the last two words.
+    # Both ends of the aside must be present before completing the tail.
+    start = words[0]["bbox"][0] * 1_000_000
+    next_box = [v * 1_000_000 for v in following["bbox"]]
+    if (words[0]["text"].startswith("(") and ")" not in line["text"]
+            and following["text"].rstrip(" .,!?").endswith(")")
+            and abs(next_box[0] - start) <= height and top < next_box[1] <= bottom + 2 * height
+            and intersection(next_box, region) >= .8 * area(next_box) and edge - start >= .88 * (right - start)):
+        return tail
+    return None
+
+
 def _positioned_region_lines(unit: dict, region: list[int]) -> list[_RegionLine] | None:
     """Read the physical portion of a word-positioned OCR block in a region."""
     lines = unit.get("line_geometry", [])
@@ -295,6 +327,10 @@ def _positioned_region_lines(unit: dict, region: list[int]) -> list[_RegionLine]
             upper = median((3 * w["bbox"][1] + w["bbox"][3]) / 4 for w in words) * 1_000_000
             if not region[1] <= upper < region[3]:
                 continue
+            if unit.get("role") == "prose" and line.get("source_words") and not line.get("exercise_layout"):
+                following = lines[ordinal + 1] if ordinal + 1 < len(lines) else None
+                if tail := _right_edge_word(line, following, words, region):
+                    words.append(tail)
             end = words[-1]["text"].rstrip("»”\"')]")
             out.append(_RegionLine(
                 ordinal,
@@ -417,6 +453,7 @@ def _footnote_marker_in_region(row, region):
 def reprocessed_evidence(page):
     """Compare an unchanged gold reference with replacement units in its original scan area."""
     anchors = page.get("reprocessed_gold", [])
+    by_id = {row["unit_id"]: row for row in page["units"]}
     occupied = [row["refs"][0]["bbox"] for row in page["units"] if row.get("gold")]
     occupied.extend(entry["bbox"] for entry in page.get("missing_gold", []))
     for anchor in anchors:
@@ -495,8 +532,19 @@ def reprocessed_evidence(page):
                     previous_line = positioned[-1]
         reason = None if candidates else "FIGURE_REQUIRED" if figure_dependent else "OCR_MISSING_REGION"
         evidence = candidates or figure_dependent
+        separator = "\n"
+        if region and len(candidates) > 1:
+            rows = [by_id[unit_id] for unit_id, _, _ in evidence]
+            refs = [row["refs"][0] for row in rows]
+            if (refs[0]["bbox"][1] < region[1] and refs[-1]["bbox"][3] > region[3]
+                    and all(row.get("role") == "prose" and ref.get("extraction_method") == "tesseract"
+                            and not any(line.get("exercise_layout") for line in row.get("line_geometry", []))
+                            for row, ref in zip(rows, refs, strict=True))):
+                # The anchor begins and ends within paragraphs, so section
+                # segmentation between them is not an inline OCR character.
+                separator = " "
         yield {**anchor, "reason": reason,
-               "text": "\n".join(text for _, text, _ in evidence),
+               "text": separator.join(text for _, text, _ in evidence),
                "source_text": "\n".join(raw for _, _, raw in evidence),
                "reprocessed_unit_ids": [unit_id for unit_id, _, _ in evidence]}
 

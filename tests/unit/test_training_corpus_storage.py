@@ -183,6 +183,43 @@ def positioned_unit(unit_id, text, top, bottom, *, left=.12, right=.52):
             "line_geometry": [{"source_words": [{"text": text, "bbox": [left, top, right, bottom]}]}]}
 
 
+@pytest.mark.parametrize(("edge", "expected"), [
+    (822_000, "сложить общую сумму"),
+    (815_000, "сложить общую"),
+    (795_000, "сложить общую"),
+])
+def test_region_keeps_an_observed_fragment_of_its_last_word(edge, expected):
+    row = positioned_unit("prose", "сложить общую сумму", .30, .32, left=.61, right=.85)
+    row["role"] = "prose"
+    row["line_geometry"][0]["source_words"] = [
+        {"text": value, "bbox": [left, .30, right, .32]}
+        for value, left, right in (("сложить", .61, .70), ("общую", .71, .80), ("сумму", .81, .85))]
+    anchor = {"unit_id": "reference", "refs": [{"bbox": [600_000, 298_000, edge, 322_000]}],
+              "gold": {"text": "Separate transcription", "reviewer": "independent"}}
+    result, = reprocessed_evidence({"units": [row], "reprocessed_gold": [anchor]})
+    assert result["text"] == expected
+
+
+def test_region_completes_short_tail_only_inside_a_two_line_aside():
+    row = positioned_unit("prose", "(сравните фигуры, которые мы видели ранее).", .30, .343, right=.55)
+    row["role"] = "prose"
+    first = [("(сравните", .12, .25), ("фигуры,", .27, .40), ("которые", .43, .521), ("мы", .527, .55)]
+    final = [("видели", .12, .23), ("ранее).", .24, .34)]
+    row["line_geometry"] = [
+        {"text": " ".join(value for value, _, _ in words), "bbox": [.12, y0, words[-1][2], y1],
+         "source_words": [{"text": value, "bbox": [left, y0, right, y1]} for value, left, right in words]}
+        for words, y0, y1 in ((first, .30, .316), (final, .325, .343))]
+    anchor = {"unit_id": "reference", "refs": [{"bbox": [120_000, 299_000, 508_000, 343_000]}],
+              "gold": {"text": "Separate transcription", "reviewer": "independent"}}
+    page = {"units": [row], "reprocessed_gold": [anchor]}
+    result, = reprocessed_evidence(page)
+    assert result["text"] == row["text"]
+
+    anchor["refs"][0]["bbox"][3] = 320_000
+    result, = reprocessed_evidence(page)
+    assert result["text"] == "(сравните фигуры, которые"
+
+
 def test_exercise_regions_choose_the_nearest_display_line_in_an_overlap():
     first = positioned_unit("first", "x²+1=5", .400, .422)
     second = positioned_unit("second", "y²+5=9", .425, .447)

@@ -156,6 +156,39 @@ def test_split_stem_repair_needs_the_rest_of_the_word_and_two_crops(monkeypatch)
     assert scan_prose._confirmed_split_stem(stem, {**tail, "text": "день"}, render, known) is None
 
 
+def test_prose_negation_requires_two_crops_with_the_same_neighbor(monkeypatch):
+    tokens = "(ве сравнивайте эти углы).".split()
+    line = {"text": " ".join(tokens), "bbox": [80, 250, 470, 269], "source_words": [
+        _line(word, x, 250, x + 30, 269) for word, x in zip(tokens, (80, 160, 205, 262), strict=True)]}
+    monkeypatch.setattr(scan_prose, "russian_dictionary", lambda: nullcontext(lambda _: True))
+    monkeypatch.setattr(scan_prose, "_word_view", lambda tile: [(tile, 90)])
+    assert scan_prose.restore_cropped_prose([line], 494, lambda _: "не вычисляйте") == 0
+    assert scan_prose.restore_cropped_prose([line], 494, lambda _: "не сравнивайте") == 1
+    assert line["text"] == "(не сравнивайте эти углы)."
+
+
+def test_optically_confirmed_adverb_can_be_missing_from_the_ocr_dictionary(monkeypatch):
+    tokens = "решать нужно геометрическая, если возможно".split()
+    line = {"text": " ".join(tokens), "bbox": [80, 250, 470, 269], "source_words": [
+        _line(word, x, 250, x + 30, 269) for word, x in zip(tokens, (80, 160, 205, 262, 310), strict=True)]}
+    monkeypatch.setattr(scan_prose, "russian_dictionary", lambda: nullcontext(set(tokens).__contains__))
+    monkeypatch.setattr(scan_prose, "_word_view", lambda tile: [(tile, 90)])
+    assert scan_prose.restore_cropped_prose([line], 494, lambda _: "нужно геометрически,") == 1
+    assert line["text"] == "решать нужно геометрически, если возможно"
+
+
+def test_prose_reference_requires_a_physically_raised_digit(monkeypatch):
+    words = [_line("Линия", 40, 250, 80, 269), _line("1).", 81, 245, 100, 267)]
+    line = {"text": "Линия 1).", "source_words": words}
+    ink = np.zeros((50, 50), dtype=np.uint8)
+    boxes = [(7, 10, 17, 44), (21, 10, 31, 45), (34, 34, 40, 38)]
+    monkeypatch.setattr(scan_prose, "_ink_at", lambda *a, **kw: (ink, boxes))
+    assert scan_prose.restore_prose_marks([line], lambda: ink) == 0
+    boxes[0] = (7, 11, 17, 28)
+    assert scan_prose.restore_prose_marks([line], lambda: ink) == 1
+    assert line["text"] == "Линия ¹)."
+
+
 def test_scanned_standard_masthead_does_not_create_a_table():
     from src.analyzers.table import TableDetectorAnalyzer
     from src.krm.models import TableBlock

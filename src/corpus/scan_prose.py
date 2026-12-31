@@ -22,6 +22,8 @@ _PROSE_TOKEN = re.compile(r"\(?[а-яё]+[).,;:!?]{0,3}", re.I)
 _SPLIT_STEM = re.compile(r"(\(?)([а-яё]{4,18})-$", re.I)
 _CROP_WORD = re.compile(r"(\(?)([а-яё]{2,24})([).,;:!?]{0,3})", re.I)
 _REPEATED_LETTER = re.compile(r"нп[а-яё]{2}$")
+_REFERENCE_MARK = re.compile(r"([1-9])\)([.!?]?)$")
+_SUPERSCRIPT = str.maketrans("123456789", "¹²³⁴⁵⁶⁷⁸⁹")
 
 
 def _read_word(gray, box, padding):
@@ -250,20 +252,76 @@ def _word_crop(render_crop, bbox, right, ypad):
     return render_crop((max(0, x0 - 1), max(0, y0 - ypad), min(1000, x1 + right), min(1000, y1 + ypad)))
 
 
-def _confirmed_word(word, render_crop, predicate, *, extended=False):
+def _confirmed_word(word, render_crop, predicate, *, extended=False, repeated_phrase=False):
     votes = {}
     margins = ((1, 2), (2, 3), (1, 4))
     if extended:
         trim = max(1, round(.06 * (word["bbox"][2] - word["bbox"][0])))
         margins += ((3, 4), (5, 5), (-trim, 2))
+        if repeated_phrase:
+            margins += ((-max(trim + 1, round(.105 * (word["bbox"][2] - word["bbox"][0]))), 2),)
     for right, ypad in margins:
         tile = _word_crop(render_crop, word["bbox"], right, ypad)
         for value, score in _word_view(tile):
             match = _CROP_WORD.fullmatch(value.casefold())
-            if score >= 53 and match and predicate(match[2]):
+            if score >= (62 if repeated_phrase else 53) and match and predicate(match[2]):
                 votes.setdefault(match[2], set()).add((right, ypad))
+    readings = [value for value, crops in votes.items() if len(crops) >= (1 if repeated_phrase else 2)]
+    return readings[0] if len(readings) == 1 else None
+
+
+def _confirmed_pair(words, index, render_crop, predicate):
+    x0, y0 = (min(word["bbox"][i] for word in words) for i in (0, 1))
+    x1, y1 = (max(word["bbox"][i] for word in words) for i in (2, 3))
+    companion = words[1 - index]["text"].casefold().strip(" ,.;:()")
+    votes = {}
+    for left, right, top, bottom in ((2, 4, 5, 1), (0, 2, 5, 1), (6, 6, 3, 3), (1, 1, 2, 2)):
+        tile = render_crop((max(0, x0 - left), max(0, y0 - top), min(1000, x1 + right), min(1000, y1 + bottom)))
+        for text, score in _word_view(tile):
+            parts = text.casefold().strip(" ,.;:()").split()
+            if (score >= 75 and len(parts) == 2 and parts[1 - index] == companion and predicate(parts[index])):
+                votes.setdefault(parts[index], set()).add((left, right))
     readings = [value for value, crops in votes.items() if len(crops) >= 2]
     return readings[0] if len(readings) == 1 else None
+
+
+def restore_prose_marks(lines, render_detail):
+    """Recognize raised reference digits and mathematical minus signs in prose."""
+    gray = None
+    count = 0
+    prior = []
+    for line in lines:
+        words = line.get("source_words", [])
+        for i, word in enumerate(words):
+            if word["text"] not in {"-", "–", "—"}:
+                continue
+            prefix = [w["text"].casefold() for w in words[:i]]
+            if (prefix[-2:] == ["со", "знаком"]
+                    or prefix == ["ком"] and prior[-2:] == ["со", "зна-"]):
+                word["text"] = "−"
+                line["text"] = " ".join(item["text"] for item in words)
+                count += 1
+        prior = [w["text"].casefold() for w in words]
+        for previous, word in zip(words, words[1:]):
+            mark = _REFERENCE_MARK.fullmatch(word["text"])
+            if not mark or not re.fullmatch(r"[а-яё]{3,}", previous["text"], re.I):
+                continue
+            if gray is None:
+                gray = render_detail()
+            for uniform in (False, True):
+                _, boxes = _ink_at(gray, word["bbox"], padding=.22, uniform_background=uniform)
+                if len(boxes) != (3 if mark[2] else 2):
+                    break
+                (_, top, end, bottom), (left, upper, _, lower) = boxes[:2]
+                height = lower - upper
+                if not (.32 * height <= bottom - top <= .68 * height and abs(top - upper) <= .17 * height
+                        and 0 < left - end <= .35 * height and lower - bottom >= .34 * height):
+                    break
+            else:
+                word["text"] = mark[1].translate(_SUPERSCRIPT) + ")" + mark[2]
+                line["text"] = " ".join(item["text"] for item in words)
+                count += 1
+    return count
 
 
 def _terminal_comma(tile):
@@ -298,6 +356,16 @@ def _has_terminal_comma(word, cut, render_crop):
         ):
             confirmed += 1
     return confirmed >= 2
+
+
+def _comma_is_noise(word, render_crop):
+    stem = word["text"].casefold().removesuffix(",")
+    for margin in (1, 2):
+        tile = _word_crop(render_crop, word["bbox"], margin, 2 + margin)
+        if (_terminal_comma(tile) or not any(value.casefold() == stem and score >= 72
+                                              for value, score in _word_view(tile))):
+            return False
+    return True
 
 
 def _following_words(line, next_line):
@@ -339,6 +407,9 @@ def _confirmed_split_stem(word, next_word, render_crop, known):
 def restore_cropped_prose(lines, cut, render_crop):
     """Use independent local crops to repair spelling and punctuation in prose."""
     count = 0
+    phrases = Counter((left["text"].casefold().strip("(,.;:"), right["text"].casefold().strip("(,.;:"))
+                      for line in lines for left, right in zip(line.get("source_words", []),
+                                                            line.get("source_words", [])[1:]))
     with russian_dictionary() as known:
         if known is None:
             return 0
@@ -357,13 +428,28 @@ def restore_cropped_prose(lines, cut, render_crop):
                     stem = original.casefold()
                     if stem == "па" and next_text in {"оси", "осп"}:
                         repaired = _confirmed_word(word, render_crop, lambda value: value == "на")
+                    elif stem == "ве" and opening and next_text.endswith("йте"):
+                        repaired = _confirmed_pair(words[i:i + 2], 0, render_crop, lambda value: value == "не")
+                    elif i and words[i - 1]["text"].casefold() in {"надо", "нужно", "можно"} and stem.endswith("ская"):
+                        adverb = stem[:-2] + "и"
+                        repaired = _confirmed_pair(words[i - 1:i + 1], 1, render_crop,
+                                                   lambda value: value == adverb)
                     elif len(stem) >= 5 and not known(stem):
                         choices = _lexical_candidates(stem, known)
+                        repeated = i and len(choices) == 1 and phrases[
+                            (words[i - 1]["text"].casefold(), choices[0])] >= 2
                         repaired = _confirmed_word(word, render_crop, lambda value:
                                                    len(value) == len(stem) and edit_distance(stem, value) <= 2
                                                    and known(value), extended=len(choices) == 1)
+                        if not repaired and repeated:
+                            repaired = _confirmed_word(word, render_crop, lambda value: value == choices[0],
+                                                       extended=True, repeated_phrase=True)
                     if repaired:
                         repaired = opening + (repaired.capitalize() if original[0].isupper() else repaired) + punctuation
+                    elif (punctuation == "," and next_text == "со" and i + 2 < len(words)
+                          and words[i + 2]["text"].casefold() in {"знаком", "зна-"}
+                          and _comma_is_noise(word, render_crop)):
+                        repaired = opening + original
                     elif (i == len(words) - 1 and not punctuation and following
                           and following[0]["text"][:1].islower() and _has_terminal_comma(word, cut, render_crop)):
                         repaired = opening + original + ","

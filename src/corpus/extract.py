@@ -46,7 +46,8 @@ from src.corpus.scan_coordinates import restore_scan_coordinates
 from src.corpus.scan_figures import read_paired_scale
 from src.corpus.scan_footnotes import (footnote_groups, has_footnote_rule, is_rule_only, positioned_marker,
                                       read_footnote, refine_note_words)
-from src.corpus.scan_prose import restore_binding_ends, restore_cropped_prose, restore_scan_prose
+from src.corpus.scan_prose import (restore_binding_ends, restore_cropped_prose, restore_prose_marks,
+                                  restore_scan_prose)
 from src.corpus.text import is_numbered_folio, nfc, normalize_block
 from src.corpus.vision_ocr import LocalVision, reread_spread
 from src.corpus.word_grid import CorpusWordGrids
@@ -590,6 +591,8 @@ def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None 
             details["verified_cropped_prose"] = repaired
     if not math_layout and (repaired := restore_scan_prose(recognized, render_symbol_detail)):
         details["verified_prose_words"] = repaired
+    if not math_layout and (repaired := restore_prose_marks(recognized, render_symbol_detail)):
+        details["verified_prose_marks"] = repaired
     if not math_layout and (repaired := restore_scan_coordinates(recognized, render_symbol_detail)):
         details["verified_coordinate_notation"] = repaired
     if any("=" in line["text"] for line in recognized):
