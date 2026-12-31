@@ -9,6 +9,7 @@ import numpy as np
 
 from src.corpus.local_ocr import read_crop, russian_dictionary
 from src.corpus.ocr_layout import flatten_scan_light
+from src.corpus.text import edit_distance
 
 
 _UNIT = re.compile(r"\([а-яё]\s+([а-яё])\.\)$", re.I)
@@ -216,3 +217,65 @@ def read_leader_label(tile):
     if unit and _repeated_unit(tile, ink, boxes, baseline, size, unit[1]):
         value = value[:unit.end(1)] + unit[1] + value[unit.end(1):]
     return value
+
+
+def _label_key(value):
+    return re.sub(r"[^а-яё0-9]", "", value.casefold())
+
+
+def _unhyphenated_lines(label, first, second):
+    # The canonical label has already been corroborated by isolated OCR of
+    # the label column. A legible last word and distinct baselines can anchor
+    # the break even when the earlier word is noisy in whole-page OCR.
+    prefix, _, tail = label.rpartition(" ")
+    observed = _label_key("".join(word["text"] for word in first))
+    expected = _label_key(prefix)
+    if (len(expected) < 5 or edit_distance(expected, observed) > .45 * max(len(expected), len(observed))
+            or _label_key(second[0]["text"]) != _label_key(tail)):
+        return None
+    top = median((w["bbox"][1] + w["bbox"][3]) / 2 for w in first)
+    below = second[0]["bbox"]
+    height = max(below[3] - below[1], median(w["bbox"][3] - w["bbox"][1] for w in first))
+    if .60 * height <= (below[1] + below[3]) / 2 - top <= 1.9 * height:
+        return prefix, tail, 1
+    return None
+
+
+def _hyphenated_lines(label, first, second):
+    prefix = " ".join(word["text"] for word in first)
+    if not prefix.endswith("-") or not label.casefold().startswith(prefix[:-1].casefold()):
+        return None
+    tail = label[len(prefix) - 1:]
+    if not tail or not tail[0].islower():
+        return None
+    expected = _label_key(tail)
+    choices = []
+    observed = ""
+    for end in range(1, min(len(second), len(tail.split()) + 2) + 1):
+        token = _label_key(second[end - 1]["text"])
+        if token:
+            observed += token
+            choices.append((edit_distance(expected, observed), end))
+    choices.sort()
+    if not choices or choices[0][0] > max(1, len(expected) // 5):
+        return None
+    if len(choices) > 1 and choices[0][0] == choices[1][0]:
+        return None
+    return prefix, tail, choices[0][1]
+
+
+def positioned_wrapped_label(label, lines):
+    """Locate a two-line label using the physical OCR word boxes."""
+    for first, second in zip(lines, lines[1:]):
+        match = _hyphenated_lines(label, first, second) or _unhyphenated_lines(label, first, second)
+        if not match:
+            continue
+        prefix, tail, end = match
+        reading = []
+        for value, words in ((prefix, first), (tail, second[:end])):
+            boxes = [word["bbox"] for word in words]
+            bounds = (min(box[0] for box in boxes), min(box[1] for box in boxes),
+                      max(box[2] for box in boxes), max(box[3] for box in boxes))
+            reading.append({"text": value, "bbox": [round(v * 1_000_000) for v in bounds]})
+        return reading
+    return []

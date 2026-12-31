@@ -11,7 +11,8 @@ from src.analyzers.table.boxes import BoxCell, BoxGrid, _table_from_box_grid
 from src.corpus.local_ocr import read_crop, read_fraction_digits
 from src.corpus.math_ocr import _read_digit, _shape, bevelled_fraction_crops
 from src.corpus.numeric_vision import reread_numeric_cells
-from src.corpus.table_labels import read_leader_label, read_short_leader_label, read_sloped_row_labels
+from src.corpus.table_labels import (positioned_wrapped_label, read_leader_label,
+                                     read_short_leader_label, read_sloped_row_labels)
 from src.krm.identity import derive_composite_id
 from src.krm.models import ContainerUnit, NormalizedRect, UnknownBlock
 from src.krm.traversal import walk
@@ -682,7 +683,7 @@ def _read_grid(gray, grid, audit, *, allow_vision=False):
     return boxes, result, mixed_cells
 
 
-def _insert_grid(container, gray, page_width, offset, boxes, values, page_size):
+def _insert_grid(container, gray, page_width, offset, boxes, values, page_size, *, leader_rows=()):
     height = gray.shape[0]
 
     def source_rect(box):
@@ -691,7 +692,7 @@ def _insert_grid(container, gray, page_width, offset, boxes, values, page_size):
 
     rect = source_rect((boxes[0][0][0], min(b[1] for b in boxes[0]), boxes[0][-1][2],
                         max(b[3] for b in boxes[-1])))
-    covered = {}
+    covered, measured_lines = {}, []
     for block in container.children:
         if not isinstance(block, UnknownBlock) or block.is_tombstoned:
             continue
@@ -702,6 +703,7 @@ def _insert_grid(container, gray, page_width, offset, boxes, values, page_size):
             if (rect.x0 - .004 <= box.x0 and box.x1 <= rect.x1 + .004
                     and rect.y0 <= (box.y0 + box.y1) / 2 <= rect.y1):
                 matched.append(id(line))
+                measured_lines.append((box.y0, (line.metadata or {}).get("source_words") or []))
         if matched:
             covered[id(block)] = matched
     if not covered:
@@ -718,6 +720,13 @@ def _insert_grid(container, gray, page_width, offset, boxes, values, page_size):
         for c, cell in enumerate(row):
             cell.visual_layout.bounding_box = source_rect(boxes[r][c])
             cell.content[0].inlines[0].spans[0].text = values[r][c]
+            if c == 0 and r in leader_rows:
+                bounds = cell.visual_layout.bounding_box
+                lines = [[w for w in words if bounds.x0 <= (w["bbox"][0] + w["bbox"][2]) / 2 < bounds.x1
+                          and bounds.y0 <= (w["bbox"][1] + w["bbox"][3]) / 2 < bounds.y1]
+                         for _, words in sorted(measured_lines, key=lambda row: row[0])]
+                if fragments := positioned_wrapped_label(values[r][c], [line for line in lines if line]):
+                    cell.metadata["positioned_label_lines"] = fragments
             if not values[r][c]:
                 cell.metadata["ocr_unread"] = True
     first = next(block for block in container.children if id(block) in covered)
@@ -770,6 +779,7 @@ def recover_numeric_grids(doc, gray, page_size, binding_cut=None, *, vision=None
                     continue
                 if sum(bool(value) for value in values[1][1:]) < max(2, .20 * columns):
                     continue
+            leader_rows = set()
             for index, (row, cells) in enumerate(zip(values, boxes, strict=True)):
                 x0, y0, x1, y1 = cells[0]
                 dx, dy = max(2, round(.023 * (x1 - x0))), max(2, round(.077 * (y1 - y0)))
@@ -783,6 +793,7 @@ def recover_numeric_grids(doc, gray, page_size, binding_cut=None, *, vision=None
                     )
                 if label:
                     row[0] = label
+                    leader_rows.add(index)
             if scan_label is not None and re.search(r"-[\s.]*$", values[0][0]):
                 x0, top, x1, divider = boxes[0][0]
                 _, _, _, bottom = boxes[1][0]
@@ -796,7 +807,7 @@ def recover_numeric_grids(doc, gray, page_size, binding_cut=None, *, vision=None
                     boxes[1][0] = x0, low, x1, bottom
                     values[0][0], values[1][0] = labels
             for container in containers:
-                if _insert_grid(container, side, width, offset, boxes, values, page_size):
+                if _insert_grid(container, side, width, offset, boxes, values, page_size, leader_rows=leader_rows):
                     candidate["inserted"] = True
                     break
     return audit

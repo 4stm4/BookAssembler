@@ -277,6 +277,47 @@ def test_region_preserves_printed_wrap_fragments_when_a_separate_region_contains
     assert [item["text"] for item in evidence] == ["отметки не прово-", "дятся)."]
 
 
+def test_reprocessed_table_region_uses_printed_lines_of_the_multiline_cell():
+    from src.corpus.table_labels import positioned_wrapped_label
+
+    first = [{"text": "По", "bbox": [.12, .790, .14, .806]},
+             {"text": "термо-", "bbox": [.15, .790, .22, .806]}]
+    second = [{"text": "меру", "bbox": [.13, .808, .18, .824]},
+              {"text": "(в", "bbox": [.18, .808, .20, .824]},
+              {"text": "мм)", "bbox": [.20, .808, .25, .824]},
+              {"text": "…", "bbox": [.25, .808, .26, .824]}]
+    label = "По термометру (в мм.)"
+    printed = positioned_wrapped_label(label, [first, second])
+    assert [line["text"] for line in printed] == ["По термо-", "метру (в мм.)"]
+    assert printed[1]["bbox"] == [130_000, 808_000, 250_000, 824_000]
+    unit = positioned_unit("table", label + " 21", .788, .826)
+    unit["role"] = "table"
+    unit["table"] = [[{"text": label, "bbox": [105_000, 772_000, 275_000, 828_000],
+                       "positioned_label_lines": printed},
+                      {"text": "21", "bbox": [275_000, 784_000, 330_000, 822_000]}]]
+    gold = {"text": "Independent transcription", "reviewer": "independent"}
+    anchors = [{"unit_id": name, "refs": [{"bbox": bounds}], "gold": gold} for name, bounds in (
+        ("tail", [120_000, 804_000, 340_000, 827_000]),
+        ("complete", [100_000, 770_000, 340_000, 827_000]),
+    )]
+
+    tail, complete = reprocessed_evidence({"units": [unit], "reprocessed_gold": anchors})
+    assert tail["text"] == "метру (в мм.)"
+    assert complete["text"] == label + " 21"
+
+
+def test_confirmed_table_label_can_break_between_words():
+    from src.corpus.table_labels import positioned_wrapped_label
+
+    first = [{"text": "Баромет ра", "bbox": [.12, .790, .22, .806]}]
+    second = [{"text": "воздуха...", "bbox": [.12, .810, .21, .824]}]
+    assert [item["text"] for item in positioned_wrapped_label(
+        "Барометр воздуха", [first, second]
+    )] == ["Барометр", "воздуха"]
+    second[0]["bbox"] = [.22, .790, .31, .806]
+    assert positioned_wrapped_label("Барометр воздуха", [first, second]) == []
+
+
 def test_T13_idempotency_is_transactional_after_process_reopen(tmp_path):
     store = Store(tmp_path)
     config = {"request_id": "unique", "profile_id": "clm_v1"}

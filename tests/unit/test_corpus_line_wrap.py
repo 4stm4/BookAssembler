@@ -25,6 +25,29 @@ def _row(text, words, bounds, ref_id, page=0, role="prose"):
     }
 
 
+def test_inline_wrap_joins_prose_problem_but_preserves_exercise_layout(monkeypatch):
+    monkeypatch.setattr(line_wrap, "russian_dictionary", lambda: nullcontext(bool))
+    monkeypatch.setattr(line_wrap, "_verify", lambda *_: ("расположен", {}))
+    first = _row("Найдите, где распо-", [{"text": "распо-", "bbox": [.78, .40, .90, .42]}],
+                 [.09, .40, .90, .42], "problem", role="problem")
+    second = _row("ложен зал.", [{"text": "ложен", "bbox": [.09, .421, .15, .44]}],
+                  [.09, .421, .40, .44], "continuation")
+    first["line_geometry"] += second["line_geometry"]
+    for key in ("source_text", "krm_text", "text"):
+        first[key] += "\n" + second[key]
+    gray = np.zeros((40, 80), np.uint8)
+
+    (result,) = line_wrap.join_scan_wraps([first], gray, None)
+    assert result["text"] == "Найдите, где расположен зал."
+    assert result["role"] == "problem"
+    assert result["source_text"] == first["text"]
+    assert result["line_geometry"] == first["line_geometry"]
+    assert result["transforms"][0]["original_words"] == ["распо-", "ложен"]
+
+    first["line_geometry"][1]["exercise_layout"] = True
+    assert line_wrap.join_scan_wraps([first], gray, None) == [first]
+
+
 def test_crop_confirmation_joins_neighbouring_russian_fragments_with_provenance(monkeypatch):
     monkeypatch.setattr(line_wrap, "russian_dictionary", lambda: nullcontext(None))
     gray = np.zeros((60, 120), np.uint8)
@@ -49,6 +72,27 @@ def test_crop_confirmation_joins_neighbouring_russian_fragments_with_provenance(
     indented = deepcopy(second)
     indented["line_geometry"][0]["bbox"] = [.25, .421, .40, .44]
     assert line_wrap.join_scan_wraps([first, indented], gray, lambda *a, **kw: None) == [first, indented]
+
+
+def test_damaged_wrap_requires_a_narrow_letter_and_independent_fragment_readings(monkeypatch):
+    gray = np.zeros((50, 100), np.uint8)
+    left = {"bbox": [.80, .40, .95, .42]}
+    right = {"bbox": [.08, .42, .18, .44]}
+    body = [(3 + 16 * i, 12, 16 + 16 * i, 30) for i in range(3)]
+    damaged = (51, 12, 60, 30)
+    mark = (63, 19, 70, 23)
+    known = {"потолок"}.__contains__
+
+    def raster(_gray, box, **_settings):
+        return gray, [*body, damaged, mark] if box[0] == 800 else body
+
+    monkeypatch.setattr(line_wrap, "_ink_at", raster)
+    replies = iter([("потг-", 80), ("лок", 90)] * 2)
+    result = line_wrap._damaged_wrap(gray, left, right, "потг", "лок", ".", lambda *a, **kw: next(replies), known)
+    assert result == ("потолок.", {"resolution": "dictionary_narrowed_glyph", "expected": "потглок"})
+
+    damaged = (51, 12, 64, 30)
+    assert line_wrap._damaged_wrap(gray, left, right, "потг", "лок", ".", None, known) is None
 
 
 def test_printed_dash_attached_to_a_letter_needs_a_horizontal_overhang():

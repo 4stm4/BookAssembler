@@ -13,6 +13,8 @@ from src.corpus.text import edit_distance, normalize_block
 _LEFT = re.compile(r"(\(?)([а-яё]{2,18})-$", re.I)
 _RIGHT = re.compile(r"([a-zа-яё]{2,18})([).,:;]{0,3})$", re.I)
 _RUSSIAN = re.compile(r"[а-яё]{5,26}", re.I)
+_PROSE_ROLES = {"prose", "problem"}
+_PROSE_WORD = re.compile(r"[а-яё]{3,}", re.I)
 _HOMOGLYPHS = str.maketrans("abcehkmoptxy", "авсенкмортху")
 _ALPHABET = "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
 
@@ -124,7 +126,7 @@ def _verify(gray, candidate, read_crop, is_word):
 
 
 def join_scan_wraps(rows, gray, read_crop):
-    if not any(row["role"] == "prose" and (row["text"].endswith("-")
+    if not any(row["role"] in _PROSE_ROLES and (row["text"].endswith("-")
                or any(line.get("text", "").endswith("-") for line in row["line_geometry"]))
                for row in rows):
         return rows
@@ -178,12 +180,64 @@ def _dash_joined_to_letter(ink, marks):
             and end.any(axis=0).mean() >= .85)
 
 
+def _narrowed_terminal(marks, stem, replacement):
+    glyphs = []
+    for x, y, u, v in marks:
+        if glyphs and x < glyphs[-1][2]:
+            a, b, c, d = glyphs.pop()
+            glyphs.append((a, min(b, y), max(c, u), max(d, v)))
+        else:
+            glyphs.append((x, y, u, v))
+    if len(glyphs) != len(stem):
+        return False
+    x, y, u, v = glyphs[-1]
+    return any(letter == replacement and .45 <= (u - x) / (c - a) <= .82
+               and .79 <= (v - y) / (d - b) <= 1.22
+               for letter, (a, b, c, d) in zip(stem[:-1], glyphs[:-1], strict=True))
+
+
+def _damaged_wrap(gray, a, b, stem, ending, punctuation, read_crop, known):
+    left, right = stem.casefold(), ending.casefold()
+    expected = left + right
+    if not _RUSSIAN.fullmatch(expected) or known(expected) or known(f"{left}-{right}"):
+        return None
+    choices = [letter for letter in _ALPHABET if letter != left[-1]
+               and known(left[:-1] + letter + right) and not known(left[:-1] + letter + "-" + right)]
+    if len(choices) != 1 or choices[0] not in left[:-1]:
+        return None
+    replacement, = choices
+    scores = []
+    for uniform in (False, True):
+        before, tail = _ink_at(gray, [round(v * 1000) for v in a["bbox"]],
+                               padding=.30, uniform_background=uniform)
+        after, head = _ink_at(gray, [round(v * 1000) for v in b["bbox"]],
+                              padding=.20, uniform_background=uniform)
+        if not _dash(tail) or not head or not _narrowed_terminal(tail[:-1], left, replacement):
+            return None
+        before_text, before_score = read_crop(255 - 255 * before, mode=7, language="rus")
+        after_text, after_score = read_crop(255 - 255 * after, mode=7, language="rus")
+        if (before_text.casefold().strip("(") != left + "-" or before_score < 20
+                or after_text.casefold().rstrip(").,:;") != right or after_score < 68):
+            return None
+        scores.append(before_score)
+    if max(scores) < 58:
+        return None
+    letter = replacement.upper() if stem.isupper() else replacement
+    return stem[:-1] + letter + ending + punctuation, {
+        "resolution": "dictionary_narrowed_glyph", "expected": expected,
+    }
+
+
 def _join_inline_wraps(row, gray, read_crop, known):
     lines = row["line_geometry"]
-    if not known or row["role"] != "prose" or row["reason"] or len(lines) < 2:
+    role = row["role"]
+    if not known or role not in _PROSE_ROLES or row["reason"] or len(lines) < 2:
+        return row
+    if role == "problem" and any(line.get("exercise_layout") or not _PROSE_WORD.search(line["text"])
+                                 for line in lines):
         return row
     texts = [line["text"] for line in lines]
-    if normalize_block("\n".join(texts), soft_lines=True) != row["text"]:
+    if normalize_block("\n".join(texts), soft_lines=role == "prose") != row["text"]:
         return row
     left_edge = min(line["bbox"][0] for line in lines)
     right_edge = max(line["bbox"][2] for line in lines)
@@ -203,6 +257,8 @@ def _join_inline_wraps(row, gray, read_crop, known):
         found = _verify(gray, (a, b, l[2], r[1], r[2]), read_crop, known)
         if not found and _confirmed_fragments(gray, a, l[2], r[1], known):
             found = (l[2] + r[1] + r[2], {})
+        if not found and role == "problem":
+            found = _damaged_wrap(gray, a, b, l[2], r[1], r[2], read_crop, known)
         if found:
             word, resolution = found
             repairs.append({"rule": "ocr_inline_wrap", "version": 1, "line": index,
@@ -215,7 +271,7 @@ def _join_inline_wraps(row, gray, read_crop, known):
     flags = sorted(set(row.get("review_flags", [])) | (
         {"dictionary_resolved"} if any("resolution" in repair for repair in repairs) else set()))
     return {**row, "refs": [ref, *row["refs"][1:]], "text": text,
-            "unit_id": digest(["kae.corpus.unit.v1", ref, row["krm_text"], text, "prose"]),
+            "unit_id": digest(["kae.corpus.unit.v1", ref, row["krm_text"], text, role]),
             "transforms": [*row["transforms"], *repairs], **({"review_flags": flags} if flags else {})}
 
 

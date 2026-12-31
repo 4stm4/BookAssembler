@@ -379,6 +379,11 @@ def _positioned_table_region(grid, region):
             # A thin horizontal reference may cover the glyphs while
             # excluding the cell's padding and both of its printed rules.
             text = cell["text"].strip()
+            if printed := cell.get("positioned_label_lines"):
+                chosen = [item["text"] for item in printed if _table_label_line_in_region(item["bbox"], region)]
+                if chosen:
+                    cells.append(text if len(chosen) == len(printed) else " ".join(chosen))
+                continue
             if not text or not 2 * region[1] <= box[1] + box[3] < 2 * region[3]:
                 continue
             overlap = min(box[2], region[2]) - max(box[0], region[0])
@@ -389,6 +394,12 @@ def _positioned_table_region(grid, region):
         if cells:
             lines.append(" ".join(cells))
     return "\n".join(lines)
+
+
+def _table_label_line_in_region(box, region):
+    overlap = min(box[2], region[2]) - max(box[0], region[0])
+    return (2 * region[1] <= box[1] + box[3] < 2 * region[3]
+            and overlap >= .9 * (box[2] - box[0]))
 
 
 def _footnote_marker_in_region(row, region):
@@ -468,8 +479,10 @@ def reprocessed_evidence(page):
                     if texts:
                         raw = "\n".join(text for _, text in texts)
                         rendered = render_inline_wraps(texts, row["transforms"])
+                        problem_wrap = row.get("role") == "problem" and any(
+                            t.get("rule") == "ocr_inline_wrap" for t in row["transforms"])
                         part = exercise_text(rendered) if exercise else normalize_block(
-                            "\n".join(rendered), soft_lines=row.get("role") in {"prose", "definition", "theorem", "proof",
+                            "\n".join(rendered), soft_lines=problem_wrap or row.get("role") in {"prose", "definition", "theorem", "proof",
                                                               "example", "remark", "rule", "answer", "solution"})
                         matches.append((row["unit_id"], part, raw))
                     continue

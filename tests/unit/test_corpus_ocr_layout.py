@@ -38,6 +38,29 @@ def test_scan_prose_uses_local_optical_agreement_and_keeps_word_box(monkeypatch)
     assert words[1]["text"] == "давлепие,"
 
 
+def test_scan_prose_checks_the_crossbar_of_repeated_letters(monkeypatch):
+    known = {"здесь", "линия"}
+    monkeypatch.setattr(scan_prose, "russian_dictionary", lambda: nullcontext(known.__contains__))
+    gray = np.full((90, 260), 255, np.uint8)
+    for x in range(30, 151, 20):
+        for dx in (0, 14):
+            cv2.line(gray, (x + dx, 30), (x + dx, 55), 0, 2)
+        cv2.line(gray, (x, 42), (x + 14, 42), 0, 3)
+    box = [110, 320, 639, 633]
+    words = [{"text": value, "bbox": box} for value in ("Здесь", "длинпая", "линия")]
+    row = {"text": "Здесь длинпая линия", "source_words": words}
+
+    assert scan_prose.restore_scan_prose([row], lambda: gray) == 1
+    assert row["text"] == "Здесь длинная линия"
+    assert words[1]["bbox"] == box
+
+    words[1]["text"] = "длинпая"
+    gray[40:45, 112:123] = 255
+    gray[29:32, 112:123] = 0
+    assert scan_prose.restore_scan_prose([row], lambda: gray) == 0
+    assert words[1]["text"] == "длинпая"
+
+
 def test_coordinate_ocr_uses_measured_axis_glyphs_only_in_mathematical_context(monkeypatch):
     shape = np.full((24, 24), .25, np.float32)
     glyphs = {"х-ов": (shape, False), "7-ов.": (shape, True), "1-ов": (shape, True),

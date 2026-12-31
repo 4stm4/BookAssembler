@@ -10,15 +10,18 @@ import numpy as np
 
 from src.corpus.local_ocr import read_crop, russian_dictionary
 from src.corpus.ocr_layout import flatten_scan_light
+from src.corpus.printed_math import _ink_at
+from src.corpus.scan_coordinates import _shape_distance
 from src.corpus.text import edit_distance
 
 
 _WORD = re.compile(r"([а-яё]{5,24})([.,;:!?]?)$", re.I)
 _CONFUSABLE = {"н": "пи", "п": "н", "и": "н"}
 _BINDING_WORD = re.compile(r"([а-яё]{2,22}|\d{1,6})([.,;:]?)", re.I)
-_PROSE_TOKEN = re.compile(r"[а-яё]+[.,;:]?", re.I)
+_PROSE_TOKEN = re.compile(r"\(?[а-яё]+[).,;:!?]{0,3}", re.I)
 _SPLIT_STEM = re.compile(r"(\(?)([а-яё]{4,18})-$", re.I)
-_CROP_WORD = re.compile(r"([а-яё]{2,24})([.,;:]?)", re.I)
+_CROP_WORD = re.compile(r"(\(?)([а-яё]{2,24})([).,;:!?]{0,3})", re.I)
+_REPEATED_LETTER = re.compile(r"нп[а-яё]{2}$")
 
 
 def _read_word(gray, box, padding):
@@ -33,8 +36,49 @@ def _read_word(gray, box, padding):
     return [read_crop(tile, mode=mode, language="rus") for mode in (7, 8)]
 
 
+def _repeated_letter(gray, box):
+    for uniform in (False, True):
+        ink, boxes = _ink_at(gray, box, padding=.08, uniform_background=uniform)
+        if len(boxes) < 6:
+            return False
+        height = median(d - b for _, b, _, d in boxes)
+        glyphs = []
+        for a, b, c, d in boxes:
+            if d - b < .68 * height:
+                continue
+            if glyphs and a < glyphs[-1][2]:
+                x, y, u, v = glyphs.pop()
+                glyphs.append((x, min(b, y), max(c, u), max(d, v)))
+            else:
+                glyphs.append((a, b, c, d))
+        if len(glyphs) < 5:
+            return False
+        left, right = glyphs[-4:-2]
+        a, b, c, d = left
+        x, y, u, v = right
+        if not (0 < x - c <= .34 * height and abs(d - v) <= .18 * height
+                and .85 <= (c - a) / (u - x) <= 1.18):
+            return False
+        shapes = []
+        for x0, y0, x1, y1 in (left, right):
+            tile = ink[y0:y1, x0:x1].astype(np.float32)
+            shape = cv2.resize(tile, (24, 24), interpolation=cv2.INTER_AREA)
+            if shape[7:17, 7:17].mean() < .18:
+                return False
+            shapes.append(cv2.GaussianBlur(shape, (5, 5), .9))
+        if _shape_distance(*shapes) > .19:
+            return False
+    return True
+
+
+def _lexical_candidates(value, known):
+    choices = {value[:i] + alternative + value[i + 1:] for i, letter in enumerate(value)
+               for alternative in _CONFUSABLE.get(letter, "")}
+    return [choice for choice in choices if known(choice)]
+
+
 def restore_scan_prose(lines, render_detail):
-    """Require a dictionary correction and optical agreement on the source crop."""
+    """Corroborate spelling with independent rereads or matching printed glyphs."""
     detail = reduced = None
     restored = 0
     with russian_dictionary() as known:
@@ -48,15 +92,22 @@ def restore_scan_prose(lines, render_detail):
                 match = _WORD.fullmatch(word["text"])
                 if not match or known(value := match[1].casefold()):
                     continue
-                choices = {value[:i] + alternative + value[i + 1:] for i, letter in enumerate(value)
-                           for alternative in _CONFUSABLE.get(letter, "")}
-                lexical = [choice for choice in choices if known(choice)]
-                if len(lexical) != 1:
+                lexical = _lexical_candidates(value, known)
+                repeated = not lexical and not match[2] and _REPEATED_LETTER.search(value)
+                if len(lexical) != 1 and not repeated:
                     continue
-                expected, = lexical
                 if detail is None:
                     detail = render_detail()
+                if repeated:
+                    if _repeated_letter(detail, word["bbox"]):
+                        i = repeated.start() + 1
+                        word["text"] = match[1][:i] + "н" + match[1][i + 1:]
+                        line["text"] = " ".join(item["text"] for item in words)
+                        restored += 1
+                    continue
+                if reduced is None:
                     reduced = cv2.resize(detail, None, fx=.88, fy=.88, interpolation=cv2.INTER_AREA)
+                expected, = lexical
                 votes = set()
                 for image in (detail, reduced):
                     for padding in (1, 2, 3):
@@ -199,14 +250,18 @@ def _word_crop(render_crop, bbox, right, ypad):
     return render_crop((max(0, x0 - 1), max(0, y0 - ypad), min(1000, x1 + right), min(1000, y1 + ypad)))
 
 
-def _confirmed_word(word, render_crop, predicate):
+def _confirmed_word(word, render_crop, predicate, *, extended=False):
     votes = {}
-    for right, ypad in ((1, 2), (2, 3), (1, 4)):
+    margins = ((1, 2), (2, 3), (1, 4))
+    if extended:
+        trim = max(1, round(.06 * (word["bbox"][2] - word["bbox"][0])))
+        margins += ((3, 4), (5, 5), (-trim, 2))
+    for right, ypad in margins:
         tile = _word_crop(render_crop, word["bbox"], right, ypad)
         for value, score in _word_view(tile):
             match = _CROP_WORD.fullmatch(value.casefold())
-            if score >= 53 and match and predicate(match[1]):
-                votes.setdefault(match[1], set()).add((right, ypad))
+            if score >= 53 and match and predicate(match[2]):
+                votes.setdefault(match[2], set()).add((right, ypad))
     readings = [value for value, crops in votes.items() if len(crops) >= 2]
     return readings[0] if len(readings) == 1 else None
 
@@ -260,9 +315,9 @@ def _following_words(line, next_line):
 def _confirmed_split_stem(word, next_word, render_crop, known):
     before = _SPLIT_STEM.fullmatch(word["text"])
     following = _CROP_WORD.fullmatch(next_word["text"])
-    if not before or not following or not following[1][0].islower():
+    if not before or not following or following[1] or not following[2][0].islower():
         return None
-    stem, ending = before[2].casefold(), following[1].casefold()
+    stem, ending = before[2].casefold(), following[2].casefold()
     if known(stem + ending) or known(stem + "-" + ending):
         return None
     width = word["bbox"][2] - word["bbox"][0]
@@ -289,7 +344,8 @@ def restore_cropped_prose(lines, cut, render_crop):
             return 0
         for index, line in enumerate(lines):
             words = line.get("source_words", [])
-            if sum(bool(_PROSE_TOKEN.fullmatch(word["text"])) for word in words) < 4:
+            prose = [word["text"] for word in words if _PROSE_TOKEN.fullmatch(word["text"])]
+            if len(prose) < 4 and not (len(prose) >= 2 and any("(" in value and ")" in value for value in prose)):
                 continue
             following = _following_words(line, lines[index + 1] if index + 1 < len(lines) else None)
             for i, word in enumerate(words):
@@ -297,18 +353,20 @@ def restore_cropped_prose(lines, cut, render_crop):
                 next_text = words[i + 1]["text"].casefold() if i + 1 < len(words) else ""
                 repaired = None
                 if native:
-                    stem = native[1].casefold()
+                    opening, original, punctuation = native.groups()
+                    stem = original.casefold()
                     if stem == "па" and next_text in {"оси", "осп"}:
                         repaired = _confirmed_word(word, render_crop, lambda value: value == "на")
                     elif len(stem) >= 5 and not known(stem):
+                        choices = _lexical_candidates(stem, known)
                         repaired = _confirmed_word(word, render_crop, lambda value:
                                                    len(value) == len(stem) and edit_distance(stem, value) <= 2
-                                                   and known(value))
+                                                   and known(value), extended=len(choices) == 1)
                     if repaired:
-                        repaired = (repaired.capitalize() if native[1][0].isupper() else repaired) + native[2]
-                    elif (i == len(words) - 1 and not native[2] and following
+                        repaired = opening + (repaired.capitalize() if original[0].isupper() else repaired) + punctuation
+                    elif (i == len(words) - 1 and not punctuation and following
                           and following[0]["text"][:1].islower() and _has_terminal_comma(word, cut, render_crop)):
-                        repaired = native[1] + ","
+                        repaired = opening + original + ","
                 elif i == len(words) - 1 and following:
                     repaired = _confirmed_split_stem(word, following[0], render_crop, known)
                 if repaired:

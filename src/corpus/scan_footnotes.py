@@ -51,6 +51,23 @@ def has_footnote_rule(gray):
                                      for x0, y0, x1, y1 in lines.reshape(-1, 4))
 
 
+def is_rule_only(gray):
+    """Confirm that a small OCR box contains a ruling stroke and no print."""
+    height, width = gray.shape
+    if height < 12 or width < 4 * height:
+        return False
+    _, ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    trace = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((1, max(3, round(.018 * width))), np.uint8))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(trace)
+    for index, (_, _, span, rise, _) in enumerate(stats[1:], 1):
+        if span < .70 * width or rise > .35 * height:
+            continue
+        on_rule = int(ink[labels == index].sum())
+        if on_rule >= .91 * ink.sum():
+            return True
+    return False
+
+
 def _read(provider, image, number):
     scale = min(1, 1550 / max(image.shape))
     image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)

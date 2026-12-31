@@ -9,6 +9,14 @@ from src.corpus.review import reprocessed_evidence
 from src.krm.models import FootnoteBlock, NormalizedRect
 
 
+def test_rule_only_leaves_text_in_the_gap_under_a_table():
+    gray = np.full((60, 400), 255, np.uint8)
+    cv2.line(gray, (26, 18), (375, 28), 0, 3)
+    assert scan_footnotes.is_rule_only(gray)
+    cv2.putText(gray, "21", (41, 52), cv2.FONT_HERSHEY_SIMPLEX, .89, 0, 2)
+    assert not scan_footnotes.is_rule_only(gray)
+
+
 def test_paired_scale_uses_measured_ticks_and_two_observations(monkeypatch):
     gray = np.full((800, 158), 255, np.uint8)
     for y in [40, *(110 + 45 * i for i in range(7)), 617]:

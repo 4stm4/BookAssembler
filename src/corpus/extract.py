@@ -44,7 +44,7 @@ from src.corpus.printed_math import (locate_unread_indices, restore_printed_math
 from src.corpus.ruled_scan import is_scan_table_caption, recover_captioned_tables
 from src.corpus.scan_coordinates import restore_scan_coordinates
 from src.corpus.scan_figures import read_paired_scale
-from src.corpus.scan_footnotes import (footnote_groups, has_footnote_rule, positioned_marker,
+from src.corpus.scan_footnotes import (footnote_groups, has_footnote_rule, is_rule_only, positioned_marker,
                                       read_footnote, refine_note_words)
 from src.corpus.scan_prose import restore_binding_ends, restore_cropped_prose, restore_scan_prose
 from src.corpus.text import is_numbered_folio, nfc, normalize_block
@@ -757,7 +757,7 @@ class CorpusScanFootnotes(BaseAnalyzer):
     def _recover(self, path, container, block_table):
         table = block_table.visual_layout.bounding_box
         table_text = " ".join(block_text(part) for row in block_table.grid for cell in row for part in cell.content)
-        lines = []
+        lines, rules = [], []
         for block in container.children:
             if not isinstance(block, (UnknownBlock, ParagraphBlock)) or block.is_tombstoned:
                 continue
@@ -766,6 +766,10 @@ class CorpusScanFootnotes(BaseAnalyzer):
                 if box and table.y1 + .017 <= box.y0 and table.x0 - .015 <= box.x0 and box.x1 <= table.x1 + .017:
                     lines.append({"block": block, "inline": inline, "box": box,
                                   "text": "".join(span.text for span in inline.spans)})
+                elif (box and table.y1 < box.y0 <= table.y1 + .030
+                      and table.x0 - .005 <= box.x0 < table.x0 + .06 * (table.x1 - table.x0)
+                      and box.x1 - box.x0 < .26 * (table.x1 - table.x0)):
+                    rules.append({"block": block, "inline": inline, "box": box})
         groups = footnote_groups(lines)
         if not groups:
             return
@@ -773,6 +777,13 @@ class CorpusScanFootnotes(BaseAnalyzer):
                               min(1, table.x1 + .008), groups[0][0]["box"].y0 + .003)
         if not has_footnote_rule(self._raster(path, rule)):
             return
+        for line in rules:
+            box = line["box"]
+            if box.y1 <= groups[0][0]["box"].y0 + .003:
+                region = NormalizedRect(max(0, box.x0 - .003), box.y0 - .003,
+                                        min(1, box.x1 + .003), min(1, box.y1 + .002))
+                if is_rule_only(self._raster(path, region)):
+                    self._drop_lines([line])
         for index, group in enumerate(groups, 1):
             geometry = [line["box"] for line in group]
             region = self._bounds(geometry)
@@ -826,7 +837,10 @@ class CorpusScanFootnotes(BaseAnalyzer):
                               inlines=[TextLineInline(spans=[StyledTextSpan(text=value)], visual_layout=layout)],
                               visual_layout=layout, metadata=metadata)
         container.children.insert(container.children.index(first), note)
-        for line in group:
+        self._drop_lines(group)
+
+    def _drop_lines(self, lines):
+        for line in lines:
             block, inline = line["block"], line["inline"]
             block.inlines = [item for item in block.inlines if item is not inline]
             if block.inlines:
@@ -1064,7 +1078,8 @@ def _table_cell(cell):
     metadata = cell.metadata or {}
     return {"row_span": cell.row_span, "column_span": cell.col_span,
             "text": " ".join(block_text(part) for part in cell.content), "bbox": _source_bbox(cell),
-            **{key: metadata[key] for key in ("grid_row", "grid_col", "ocr_reread", "ocr_lines", "ocr_unread")
+            **{key: metadata[key] for key in ("grid_row", "grid_col", "ocr_reread", "ocr_lines", "ocr_unread",
+                                               "positioned_label_lines")
                if key in metadata}}
 
 
