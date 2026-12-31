@@ -1,16 +1,17 @@
 """Verify OCR words split into two neighbouring prose blocks."""
 
 import re
+from statistics import median
 
 import numpy as np
 
 from src.corpus.inventory import digest
 from src.corpus.local_ocr import russian_dictionary
 from src.corpus.printed_math import _dash, _ink_at
-from src.corpus.text import edit_distance
+from src.corpus.text import edit_distance, normalize_block
 
-_LEFT = re.compile(r"([а-яё]{2,18})-$", re.I)
-_RIGHT = re.compile(r"([a-zа-яё]{2,18})([.,:;]?)$", re.I)
+_LEFT = re.compile(r"(\(?)([а-яё]{2,18})-$", re.I)
+_RIGHT = re.compile(r"([a-zа-яё]{2,18})([).,:;]{0,3})$", re.I)
 _RUSSIAN = re.compile(r"[а-яё]{5,26}", re.I)
 _HOMOGLYPHS = str.maketrans("abcehkmoptxy", "авсенкмортху")
 _ALPHABET = "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
@@ -35,7 +36,7 @@ def _candidate(left, right):
     pitch = max(y1 - y0, d - b)
     if not (x1 >= .89 and a <= min(.20, x0 + .012) and .60 * pitch <= b - y0 <= 1.75 * pitch):
         return None
-    return word, next_word, left_match[1], right_match[1], right_match[2]
+    return word, next_word, left_match[2], right_match[1], right_match[2]
 
 
 def _tile(ink, boxes):
@@ -82,7 +83,7 @@ def _verify(gray, candidate, read_crop, is_word):
     for baseline, mode in ((False, 8), (True, 8), (False, 7)) if is_word else ((False, 8),):
         image = _stitch(left_tile, right_tile, baseline=baseline)
         text, score = read_crop(image, mode=mode, language="rus")
-        word = text.rstrip(".,:;")
+        word = text.rstrip(").,:;")
         if not _RUSSIAN.fullmatch(word) or text not in {word, word + punctuation}:
             continue
         if word[0].isupper() != stem[0].isupper() or (not stem.isupper() and word[1:] != word[1:].lower()):
@@ -113,7 +114,7 @@ def _verify(gray, candidate, read_crop, is_word):
         with_dash, dashed_score = read_crop(_stitch(_tile(before, tail), right_tile), mode=8, language="rus")
         if not with_dash.strip() or dashed_score <= 0:
             continue
-        dashed_word = with_dash.rstrip(".,:;")
+        dashed_word = with_dash.rstrip(").,:;")
         if "-" in dashed_word and dashed_score >= min(score - 5, 60):
             continue
         if "-" not in dashed_word and (dashed_score < 68 or edit_distance(dashed_word.casefold(), word.casefold()) > 1):
@@ -123,10 +124,99 @@ def _verify(gray, candidate, read_crop, is_word):
 
 
 def join_scan_wraps(rows, gray, read_crop):
-    if not any(row["role"] == "prose" and row["text"].endswith("-") for row in rows):
+    if not any(row["role"] == "prose" and (row["text"].endswith("-")
+               or any(line.get("text", "").endswith("-") for line in row["line_geometry"]))
+               for row in rows):
         return rows
     with russian_dictionary() as is_word:
-        return _join_scan_wraps(rows, gray, read_crop, is_word)
+        repaired = [_join_inline_wraps(row, gray, read_crop, is_word) for row in rows]
+        return _join_scan_wraps(repaired, gray, read_crop, is_word)
+
+
+def render_inline_wraps(lines, transforms):
+    """Join only when both physical lines are present in the selected text."""
+    repairs = {item["line"]: item for item in transforms if item.get("rule") == "ocr_inline_wrap"}
+    previous = None
+    output = []
+    for index, text in lines:
+        if previous is not None and index == previous + 1 and (repair := repairs.get(previous)):
+            tail, head = repair["original_words"]
+            boundary = text[len(head):len(head) + 1]
+            if output[-1].endswith(tail) and text.startswith(head) and boundary in {"", " "}:
+                output[-1] = output[-1][:-len(tail)] + repair["text"] + text[len(head):]
+                previous = index
+                continue
+        output.append(text)
+        previous = index
+    return output
+
+
+def _confirmed_fragments(gray, word, left, right, known):
+    spelling = left + right
+    if (not _RUSSIAN.fullmatch(spelling) or not known(spelling.casefold())
+            or known(f"{left}-{right}".casefold()) or known(left.casefold()) and known(right.casefold())):
+        return False
+    bbox = [round(v * 1000) for v in word["bbox"]]
+    for uniform in (True, False):
+        ink, marks = _ink_at(gray, bbox, padding=.20, uniform_background=uniform)
+        if _dash(marks) or _dash_joined_to_letter(ink, marks):
+            return True
+    return False
+
+
+def _dash_joined_to_letter(ink, marks):
+    if len(marks) < 3:
+        return False
+    height = median(d - b for _, b, _, d in marks[:-1])
+    x0, y0, x1, y1 = marks[-1]
+    if x1 - x0 < 1.25 * height or not .65 * height <= y1 - y0 <= 1.25 * height:
+        return False
+    end = ink[y0:y1, x1 - max(3, round(.34 * height)):x1]
+    occupied = np.flatnonzero(end.any(axis=1))
+    return (len(occupied) > 0 and occupied[-1] - occupied[0] <= .38 * height
+            and .24 * height <= occupied.mean() <= .76 * height
+            and end.any(axis=0).mean() >= .85)
+
+
+def _join_inline_wraps(row, gray, read_crop, known):
+    lines = row["line_geometry"]
+    if not known or row["role"] != "prose" or row["reason"] or len(lines) < 2:
+        return row
+    texts = [line["text"] for line in lines]
+    if normalize_block("\n".join(texts), soft_lines=True) != row["text"]:
+        return row
+    left_edge = min(line["bbox"][0] for line in lines)
+    right_edge = max(line["bbox"][2] for line in lines)
+    repairs = []
+    for index, (left, right) in enumerate(zip(lines, lines[1:])):
+        if not (tail := left.get("source_words")) or not (head := right.get("source_words")):
+            continue
+        a, b = tail[-1], head[0]
+        l, r = _LEFT.fullmatch(a["text"]), _RIGHT.fullmatch(b["text"])
+        if not l or not r or not r[1][0].islower():
+            continue
+        x0, y0, x1, y1 = left["bbox"]
+        a0, b0, _, b1 = right["bbox"]
+        height = max(y1 - y0, b1 - b0)
+        if x1 < right_edge - height or a0 > left_edge + .45 * height or not .55 * height <= b0 - y0 <= 1.8 * height:
+            continue
+        found = _verify(gray, (a, b, l[2], r[1], r[2]), read_crop, known)
+        if not found and _confirmed_fragments(gray, a, l[2], r[1], known):
+            found = (l[2] + r[1] + r[2], {})
+        if found:
+            word, resolution = found
+            repairs.append({"rule": "ocr_inline_wrap", "version": 1, "line": index,
+                            "original_words": [a["text"], b["text"]], "text": l[1] + word,
+                            "word_boxes": [a["bbox"], b["bbox"]], **resolution})
+    if not repairs:
+        return row
+    text = " ".join(render_inline_wraps(enumerate(texts), repairs))
+    ref = {**row["refs"][0], "output_span": [0, len(text)]}
+    flags = sorted(set(row.get("review_flags", [])) | (
+        {"dictionary_resolved"} if any("resolution" in repair for repair in repairs) else set()))
+    return {**row, "refs": [ref, *row["refs"][1:]], "text": text,
+            "unit_id": digest(["kae.corpus.unit.v1", ref, row["krm_text"], text, "prose"]),
+            "transforms": [*row["transforms"], *repairs], **({"review_flags": flags} if flags else {})}
 
 
 def _join_scan_wraps(rows, gray, read_crop, is_word):
@@ -142,6 +232,8 @@ def _join_scan_wraps(rows, gray, read_crop, is_word):
             continue
         word, resolution = verified
         tail, head = candidate[:2]
+        if tail["text"].startswith("("):
+            word = "(" + word
         text = left["text"][:-len(tail["text"])] + word + right["text"][len(head["text"]):]
         first, second = left["refs"][0], right["refs"][0]
         a, b, c, d = first["bbox"]
@@ -155,10 +247,12 @@ def _join_scan_wraps(rows, gray, read_crop, is_word):
                      **resolution}
         extra_flags = ["dictionary_resolved"] if resolution else []
         flags = sorted(set(left.get("review_flags", []) + right.get("review_flags", []) + extra_flags))
+        right_transforms = [{**item, "line": item["line"] + len(left["line_geometry"])}
+                            if item.get("rule") == "ocr_inline_wrap" else item for item in right["transforms"]]
         merged = {**left, "refs": [ref], "text": text, "source_text": source, "krm_text": value,
                   "unit_id": digest(["kae.corpus.unit.v1", ref, value, text, "prose"]),
                   "line_geometry": left["line_geometry"] + right["line_geometry"],
-                  "transforms": left["transforms"] + right["transforms"] + [transform]}
+                  "transforms": left["transforms"] + right_transforms + [transform]}
         if flags:
             merged["review_flags"] = flags
         else:

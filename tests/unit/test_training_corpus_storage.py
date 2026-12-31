@@ -257,6 +257,26 @@ def test_region_ignores_clipped_tail_above_a_numbered_section():
     assert evidence["text"] == heading["text"]
 
 
+def test_region_preserves_printed_wrap_fragments_when_a_separate_region_contains_the_tail():
+    unit = positioned_unit("joined", "отметки не", .36, .38, right=.90)
+    left = positioned_unit("left", "прово-", .49, .51, right=.90)
+    right = positioned_unit("right", "дятся).", .51, .53, right=.153)
+    for row in (unit, left, right):
+        for line in row["line_geometry"]:
+            line["bbox"] = line["source_words"][0]["bbox"]
+    unit["line_geometry"] += left["line_geometry"] + right["line_geometry"]
+    unit["refs"][0].update(bbox=[120_000, 360_000, 900_000, 530_000], extraction_method="tesseract")
+    unit["role"] = "prose"
+    unit["text"] = "отметки не проводятся)."
+    unit["transforms"] = [{"rule": "ocr_inline_wrap", "line": 1,
+                           "original_words": ["прово-", "дятся)."], "text": "проводятся)."}]
+    gold = {"text": "Independent transcription", "reviewer": "independent"}
+    anchors = [{"unit_id": "top", "refs": [{"bbox": [120_000, 350_000, 900_000, 516_000]}], "gold": gold},
+               {"unit_id": "tail", "refs": [{"bbox": [120_000, 510_000, 152_000, 530_000]}], "gold": gold}]
+    evidence = reprocessed_evidence({"units": [unit], "reprocessed_gold": anchors})
+    assert [item["text"] for item in evidence] == ["отметки не прово-", "дятся)."]
+
+
 def test_T13_idempotency_is_transactional_after_process_reopen(tmp_path):
     store = Store(tmp_path)
     config = {"request_id": "unique", "profile_id": "clm_v1"}

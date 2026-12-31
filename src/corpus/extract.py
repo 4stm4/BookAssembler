@@ -42,10 +42,11 @@ from src.corpus.ocr_layout import flatten_scan_light, scan_text_angle, shadowed_
 from src.corpus.printed_math import (locate_unread_indices, restore_printed_math, restore_scan_indices,
                                      restore_scan_symbols)
 from src.corpus.ruled_scan import is_scan_table_caption, recover_captioned_tables
+from src.corpus.scan_coordinates import restore_scan_coordinates
 from src.corpus.scan_figures import read_paired_scale
 from src.corpus.scan_footnotes import (footnote_groups, has_footnote_rule, positioned_marker,
                                       read_footnote, refine_note_words)
-from src.corpus.scan_prose import restore_scan_prose
+from src.corpus.scan_prose import restore_binding_ends, restore_scan_prose
 from src.corpus.text import is_numbered_folio, nfc, normalize_block
 from src.corpus.vision_ocr import LocalVision, reread_spread
 from src.corpus.word_grid import CorpusWordGrids
@@ -573,8 +574,22 @@ def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None 
         details["verified_indices"] = repaired
     if unread := locate_unread_indices(gray, recognized, _read_raised_digit, render_detail=render_symbol_detail):
         details["unread_indices"] = unread
+    if binding is not None and not math_layout:
+        frame = region or NormalizedRect(0, 0, 1, 1)
+
+        def render_binding_word(box):
+            a, b, c, d = (coord / 1000 for coord in box)
+            clip = NormalizedRect(frame.x0 + a * (frame.x1 - frame.x0), frame.y0 + b * (frame.y1 - frame.y0),
+                                  frame.x0 + c * (frame.x1 - frame.x0), frame.y0 + d * (frame.y1 - frame.y0))
+            image = _ocr_image(path, page, clip, 500, 8, scale_to_clip=True)
+            return np.frombuffer(image.samples, dtype=np.uint8).reshape(image.height, image.width)
+
+        if repaired := restore_binding_ends(recognized, cut, render_binding_word):
+            details["verified_binding_word_ends"] = repaired
     if not math_layout and (repaired := restore_scan_prose(recognized, render_symbol_detail)):
         details["verified_prose_words"] = repaired
+    if not math_layout and (repaired := restore_scan_coordinates(recognized, render_symbol_detail)):
+        details["verified_coordinate_notation"] = repaired
     if any("=" in line["text"] for line in recognized):
         attempts = []
         recognized = reread_display_groups(render_symbol_detail, recognized, cut, _read_display, attempts)

@@ -6,7 +6,7 @@ import numpy as np
 from src.analyzers.reading_order import ReadingOrderAnalyzer
 from src.corpus.extract import (CorpusFigureCaptions, CorpusOCR, _accept_spread_page, _keep_uncovered_folios, _math_spread,
                                 _reading_nodes, _requires_figure, _spread_angle)
-from src.corpus import extract, scan_prose
+from src.corpus import extract, scan_coordinates, scan_prose
 from src.corpus.ocr_layout import flatten_scan_light, scan_text_angle, shadowed_binding, spread_gutter, spread_regions
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
@@ -36,6 +36,71 @@ def test_scan_prose_uses_local_optical_agreement_and_keeps_word_box(monkeypatch)
                         lambda image, _box, pad: [("давление", 80)] if image.shape == gray.shape and pad == 1 else [])
     assert scan_prose.restore_scan_prose([row], lambda: gray) == 0
     assert words[1]["text"] == "давлепие,"
+
+
+def test_coordinate_ocr_uses_measured_axis_glyphs_only_in_mathematical_context(monkeypatch):
+    shape = np.full((24, 24), .25, np.float32)
+    glyphs = {"х-ов": (shape, False), "7-ов.": (shape, True), "1-ов": (shape, True),
+              "2-08.": (shape, False), "Z-OB": (shape, False),
+              "z-ов": (np.zeros_like(shape), False)}
+    monkeypatch.setattr(scan_coordinates, "_axis_glyph", lambda _gray, word: glyphs[word["text"]])
+    monkeypatch.setattr(scan_coordinates, "_character", lambda *_args: "y")
+    monkeypatch.setattr(scan_coordinates, "_cross", lambda *_args: True)
+    before = ["на оси х-ов и оси 7-ов.", "на оси же 1-ов и осп 2-08.",
+              "координата 1 равна -|- 4°.", "группы 2-08.", "на оси Z-OB и оси z-ов"]
+    row = [{"text": text,
+            "source_words": [{"text": word, "bbox": [50 * i, 100, 50 * i + 40, 120]}
+                             for i, word in enumerate(text.split())]} for text in before]
+    scan_coordinates.restore_scan_coordinates(row, lambda: np.zeros((50, 50), np.uint8))
+    assert [line["text"] for line in row] == [
+        "на оси x-ов и оси y-ов.", "на оси же y-ов и оси x-ов.",
+        "координата y равна +4°.", "группы 2-08.", "на оси x-ов и оси z-ов",
+    ]
+    assert row[2]["source_words"][-1]["bbox"] == [150, 100, 240, 120]
+
+
+def test_binding_crop_recovers_a_clipped_word_without_crossing_the_fold(monkeypatch):
+    old = "Проведите на бумаге линию через не"
+    line = {"text": old, "bbox": [118, 335, 468, 354],
+            "source_words": [{"text": text, "bbox": [left, 335, right, 354]} for text, left, right in zip(
+                old.split(), [118, 190, 213, 290, 363, 452], [184, 208, 285, 354, 425, 468], strict=True)]}
+    safe = {"него", "не", "через"}
+    monkeypatch.setattr(scan_prose, "russian_dictionary", lambda: nullcontext(safe.__contains__))
+    monkeypatch.setattr(scan_prose, "_extended_ink", lambda _tile, box, _last: box[2] - 1)
+    monkeypatch.setattr(scan_prose, "_binding_observations", lambda _tile: iter([("него", ""), ("нет", "")]))
+    crops = []
+
+    def render(box):
+        crops.append(box)
+        return np.full((30, 40), 245, np.uint8)
+
+    assert scan_prose.restore_binding_ends([line], 490, render) == 1
+    assert line["text"] == "Проведите на бумаге линию через него"
+    assert 468 < line["source_words"][-1]["bbox"][2] < 490
+    assert max(box[2] for box in crops) < 490
+
+
+def test_binding_number_punctuation_has_to_descend_below_the_baseline():
+    tile = np.full((100, 90), 245, np.uint8)
+    cv2.line(tile, (25, 17), (25, 68), 15, 4)
+    cv2.line(tile, (16, 28), (25, 17), 15, 4)
+    cv2.line(tile, (18, 68), (31, 68), 15, 4)
+    cv2.line(tile, (52, 79), (44, 87), 15, 3)
+    assert scan_prose._punctuation_below_number(tile, 39)
+    tile[74:93, 40:60] = 245
+    cv2.circle(tile, (49, 66), 4, 15, -1)
+    assert not scan_prose._punctuation_below_number(tile, 39)
+
+
+def test_binding_reread_accepts_prose_with_inline_notation_and_a_short_conjunction(monkeypatch):
+    tokens = ["а", "координата", "y", "равна-|-4.", "Следовательно,", "1-го", "нояб."]
+    line = {"text": " ".join(tokens), "bbox": [100, 300, 472, 320],
+            "source_words": [{"text": text, "bbox": [100 + 54 * i, 300, 148 + 54 * i, 320]}
+                             for i, text in enumerate(tokens)]}
+    monkeypatch.setattr(scan_prose, "russian_dictionary", lambda: nullcontext(lambda _word: True))
+    monkeypatch.setattr(scan_prose, "_binding_end", lambda *_args: ("ноября", 480))
+    assert scan_prose.restore_binding_ends([line], 494, lambda _: None) == 1
+    assert line["text"].endswith("1-го ноября")
 
 
 def test_scanned_standard_masthead_does_not_create_a_table():

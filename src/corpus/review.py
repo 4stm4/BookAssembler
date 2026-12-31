@@ -10,6 +10,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 from src.analyzers.access import positioned_text
 from src.corpus.math_layout import exercise_text
 from src.corpus.inventory import digest
+from src.corpus.line_wrap import render_inline_wraps
 from src.corpus.storage import Conflict, Store
 from src.corpus.text import nfc, normalize_block
 
@@ -257,6 +258,7 @@ def recovered_missing_gold(page):
 
 @dataclass(frozen=True)
 class _RegionLine:
+    ordinal: int
     text: str
     x0: float
     y0: float
@@ -272,7 +274,7 @@ def _positioned_region_lines(unit: dict, region: list[int]) -> list[_RegionLine]
             or any(t.get("rule") == "correct" and t.get("from") != t.get("to") for t in unit["transforms"])):
         return None
     out = []
-    for line in lines:
+    for ordinal, line in enumerate(lines):
         positioned = line.get("source_words", [])
         if not positioned:
             box = [round(value * 1_000_000) for value in line.get("bbox", [])]
@@ -295,6 +297,7 @@ def _positioned_region_lines(unit: dict, region: list[int]) -> list[_RegionLine]
                 continue
             end = words[-1]["text"].rstrip("»”\"')]")
             out.append(_RegionLine(
+                ordinal,
                 positioned_text(words),
                 min(word["bbox"][0] for word in words) * 1_000_000,
                 median(word["bbox"][1] for word in words) * 1_000_000,
@@ -319,15 +322,28 @@ def _neighboring_bottom_line(line: _RegionLine, previous: _RegionLine | None,
         return False
     # A line whose middle lies beyond the cut can start the next region.
     # Keep it shared when both regions cover its body.
-    if region[3] <= line.y0 + height / 2 and any(
-        box and box[0] <= line.x0 and line.x1 <= box[2] and box[1] <= line.y0 and line.y1 <= box[3]
-        for box in other_regions
+    if region[3] <= line.y0 + height / 2 and _contained_line(
+        [line.x0, line.y0, line.x1, line.y1], other_regions
     ):
         return True
     # A clipped continuation may belong to the current region. When a
     # complete line already ends a clause, the clipped start below it is
     # weaker evidence. Check adjacency even across OCR block boundaries.
     return adjacent_clause
+
+
+def _contained_line(line, regions):
+    surface = area(line)
+    return surface > 0 and any(region and intersection(line, region) >= .9 * surface for region in regions)
+
+
+def _wrapped_tail_outside_region(unit, region, other_regions):
+    lines = unit.get("line_geometry", [])
+    if len(lines) < 2 or not any(item.get("rule") == "ocr_inline_wrap" and item["line"] == len(lines) - 2
+                                for item in unit["transforms"]):
+        return False
+    tail = [round(value * 1_000_000) for value in lines[-1]["bbox"]]
+    return region[3] <= (tail[1] + tail[3]) / 2 and _contained_line(tail, other_regions)
 
 
 def _closer_line_region(line: _RegionLine, region: list[int], other_regions: list) -> bool:
@@ -432,6 +448,7 @@ def reprocessed_evidence(page):
                 exercise = any(line.get("exercise_layout") for line in row.get("line_geometry", []))
                 by_word = (row["refs"][0].get("extraction_method") != "tesseract"
                            or intersection(region, box) * 10 < area(box) * 9
+                           or _wrapped_tail_outside_region(row, region, other_regions)
                            or (exercise and (box[0] < region[0] - 4_000 or box[2] > region[2] + 4_000))
                            or any(other and intersection(other, box) * 2 > area(box) for other in other_regions))
                 lines = _positioned_region_lines(row, region) if by_word else None
@@ -445,13 +462,14 @@ def reprocessed_evidence(page):
                                                       starts_cut_block=starts_cut_block)
                                 or (exercise and _closer_line_region(line, region, other_regions))):
                             continue
-                        texts.append(line.text)
+                        texts.append((line.ordinal, line.text))
                         if matches is candidates:
                             previous_line = line
                     if texts:
-                        raw = "\n".join(texts)
-                        part = exercise_text(texts) if exercise else normalize_block(
-                            raw, soft_lines=row.get("role") in {"prose", "definition", "theorem", "proof",
+                        raw = "\n".join(text for _, text in texts)
+                        rendered = render_inline_wraps(texts, row["transforms"])
+                        part = exercise_text(rendered) if exercise else normalize_block(
+                            "\n".join(rendered), soft_lines=row.get("role") in {"prose", "definition", "theorem", "proof",
                                                               "example", "remark", "rule", "answer", "solution"})
                         matches.append((row["unit_id"], part, raw))
                     continue

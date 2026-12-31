@@ -51,6 +51,18 @@ def test_crop_confirmation_joins_neighbouring_russian_fragments_with_provenance(
     assert line_wrap.join_scan_wraps([first, indented], gray, lambda *a, **kw: None) == [first, indented]
 
 
+def test_printed_dash_attached_to_a_letter_needs_a_horizontal_overhang():
+    ink = np.zeros((28, 67), np.uint8)
+    ink[2:22, 3:14] = 1
+    ink[2:22, 20:31] = 1
+    ink[2:22, 37:53] = 1
+    ink[10:13, 53:65] = 1
+    assert line_wrap._dash_joined_to_letter(ink, [(3, 2, 14, 22), (20, 2, 31, 22), (37, 2, 65, 22)])
+    ink[10:13, 53:65] = 0
+    ink[2:22, 53:65] = 1
+    assert not line_wrap._dash_joined_to_letter(ink, [(3, 2, 14, 22), (20, 2, 31, 22), (37, 2, 65, 22)])
+
+
 def test_folios_do_not_break_cross_page_wrap_and_refs_keep_both_source_spans(monkeypatch):
     monkeypatch.setattr(corpus_text, "russian_dictionary", lambda: nullcontext({"отклонения"}.__contains__))
     tail = _row("Размер откло-", [], [.03, .95, .98, .98], "tail")
