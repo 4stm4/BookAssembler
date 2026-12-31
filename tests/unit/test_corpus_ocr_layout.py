@@ -1,10 +1,12 @@
+from contextlib import nullcontext
+
 import cv2
 import numpy as np
 
 from src.analyzers.reading_order import ReadingOrderAnalyzer
 from src.corpus.extract import (CorpusFigureCaptions, CorpusOCR, _accept_spread_page, _keep_uncovered_folios, _math_spread,
                                 _reading_nodes, _requires_figure, _spread_angle)
-from src.corpus import extract
+from src.corpus import extract, scan_prose
 from src.corpus.ocr_layout import flatten_scan_light, scan_text_angle, shadowed_binding, spread_gutter, spread_regions
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
@@ -14,6 +16,26 @@ from src.krm.models import (CaptionBlock, ContainerUnit, FigureBlock, KnowledgeD
 
 def _line(text, left, top, right, bottom):
     return {"text": text, "bbox": [left, top, right, bottom]}
+
+
+def test_scan_prose_uses_local_optical_agreement_and_keeps_word_box(monkeypatch):
+    gray = np.full((200, 300), 255, np.uint8)
+    box = [100, 100, 300, 150]
+    words = [{"text": value, "bbox": box} for value in ("Измеряли", "давлепие,", "повторно")]
+    row = {"text": "Измеряли давлепие, повторно", "source_words": words}
+    known = {"измеряли", "давление", "повторно"}
+    monkeypatch.setattr(scan_prose, "russian_dictionary", lambda: nullcontext(known.__contains__))
+    monkeypatch.setattr(scan_prose, "_read_word",
+                        lambda _image, _box, pad: [("давление", 80)] if pad != 3 else [])
+    assert scan_prose.restore_scan_prose([row], lambda: gray) == 1
+    assert row["text"] == "Измеряли давление, повторно"
+    assert words[1]["bbox"] == box
+
+    words[1]["text"] = "давлепие,"
+    monkeypatch.setattr(scan_prose, "_read_word",
+                        lambda image, _box, pad: [("давление", 80)] if image.shape == gray.shape and pad == 1 else [])
+    assert scan_prose.restore_scan_prose([row], lambda: gray) == 0
+    assert words[1]["text"] == "давлепие,"
 
 
 def test_scanned_standard_masthead_does_not_create_a_table():
@@ -160,8 +182,10 @@ def test_spread_skew_is_estimated_from_long_printed_lines():
 def test_figure_aside_does_not_quarantine_a_textual_explanation():
     aside = "Проведите две прямые (обычно они на рисунке не\nпроводятся)."
     assert not _requires_figure(aside)
+    assert not _requires_figure("Проведите две прямые (обычно они на рисунке не прово- дятся).")
     assert _requires_figure("По рисунку определите угол.")
     assert _requires_figure(aside + " Отметьте ответ на рисунке.")
+    assert _requires_figure("Проведите прямые (на рисунке не показаны оси, отметьте их).")
 
 
 def test_spread_retry_keeps_the_folio_it_missed_without_duplicating_a_folio():

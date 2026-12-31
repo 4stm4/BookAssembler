@@ -43,7 +43,9 @@ from src.corpus.printed_math import (locate_unread_indices, restore_printed_math
                                      restore_scan_symbols)
 from src.corpus.ruled_scan import is_scan_table_caption, recover_captioned_tables
 from src.corpus.scan_figures import read_paired_scale
-from src.corpus.scan_footnotes import footnote_groups, has_footnote_rule, read_footnote, refine_note_words
+from src.corpus.scan_footnotes import (footnote_groups, has_footnote_rule, positioned_marker,
+                                      read_footnote, refine_note_words)
+from src.corpus.scan_prose import restore_scan_prose
 from src.corpus.text import is_numbered_folio, nfc, normalize_block
 from src.corpus.vision_ocr import LocalVision, reread_spread
 from src.corpus.word_grid import CorpusWordGrids
@@ -65,6 +67,8 @@ _FIGURE_ASIDE = re.compile(
     r"(?:проводятся|показан[аоы]?|изображ[её]н[аоы]?|нанес[её]н[аоы]?)[.!]?\)",
     re.I,
 )
+_PARENTHETICAL = re.compile(r"\([^()]{0,180}\)")
+_SOFT_OCR_WRAP = re.compile(r"(?<=[а-яё])-\s+(?=[а-яё])", re.I)
 _INLINE_ASSIGNMENT = re.compile(r"(?<!\w)[a-zа-яα-ω][0-9₀-₉]{0,2}[*′']?\s*[=≈≥≤<>]\s*[+−-]?\s*\d", re.I)
 _STANDARD_HEADER = re.compile(r"^(?:государственный|межгосударственный|национальный) стандарт\b", re.I)
 _FRAMED_FOLIO = re.compile(r"[-–—]\s*\d{1,4}\s*[-–—]")
@@ -85,7 +89,12 @@ def _standard_masthead(lines: list[dict]) -> tuple[int, int] | None:
 
 
 def _requires_figure(text: str) -> bool:
-    return bool(FIGURE_DEPENDENCY.search(_FIGURE_ASIDE.sub("", text)))
+    def without_qualifying_aside(match):
+        original = match[0]
+        reading = _SOFT_OCR_WRAP.sub("", original)
+        return "" if _FIGURE_ASIDE.fullmatch(reading) else original
+
+    return bool(FIGURE_DEPENDENCY.search(_PARENTHETICAL.sub(without_qualifying_aside, text)))
 
 
 def physical_count(path: Path, fmt: str) -> int:
@@ -564,6 +573,8 @@ def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None 
         details["verified_indices"] = repaired
     if unread := locate_unread_indices(gray, recognized, _read_raised_digit, render_detail=render_symbol_detail):
         details["unread_indices"] = unread
+    if not math_layout and (repaired := restore_scan_prose(recognized, render_symbol_detail)):
+        details["verified_prose_words"] = repaired
     if any("=" in line["text"] for line in recognized):
         attempts = []
         recognized = reread_display_groups(render_symbol_detail, recognized, cut, _read_display, attempts)
@@ -696,7 +707,13 @@ class CorpusCaptionedTables(BaseAnalyzer):
             raster = _ocr_image(path, 0, None, 3000, 5)
             gray = np.frombuffer(raster.samples, dtype=np.uint8).reshape(raster.height, raster.width)
             binding = next((attempt["binding_cut"] for attempt in attempts if attempt.get("binding_cut")), None)
-            attempts[0]["numeric_grids"] = recover_numeric_grids(doc, gray, size, binding, vision=self.numeric_vision)
+
+            def scan_label(box):
+                tile = _ocr_image(path, 0, box, 420, 8, scale_to_clip=True)
+                return np.frombuffer(tile.samples, dtype=np.uint8).reshape(tile.height, tile.width)
+
+            attempts[0]["numeric_grids"] = recover_numeric_grids(
+                doc, gray, size, binding, vision=self.numeric_vision, scan_label=scan_label)
 
 
 class CorpusScanFootnotes(BaseAnalyzer):
@@ -783,10 +800,14 @@ class CorpusScanFootnotes(BaseAnalyzer):
     def _replace(self, container, group, region, value):
         first = group[0]["block"]
         layout = VisualLayout(region, page_or_screen_index=0)
+        metadata = {"extraction_method": "scan_footnote_ocr"}
+        source_words = (group[0]["inline"].metadata or {}).get("source_words")
+        if marker := positioned_marker(value, source_words):
+            metadata["scan_footnote_marker"] = marker
         note = ParagraphBlock(id=derive_composite_id("scan-footnote", first.id, str(region.y0)),
                               parent_container_id=container.id, provenance_info=first.provenance_info,
                               inlines=[TextLineInline(spans=[StyledTextSpan(text=value)], visual_layout=layout)],
-                              visual_layout=layout, metadata={"extraction_method": "scan_footnote_ocr"})
+                              visual_layout=layout, metadata=metadata)
         container.children.insert(container.children.index(first), note)
         for line in group:
             block, inline = line["block"], line["inline"]
@@ -1176,6 +1197,9 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
             row["table"] = [[_table_cell(cell) for cell in line] for line in node.grid]
         if isinstance(node, FigureBlock) and (reading := (node.metadata or {}).get("scan_figure_text")):
             row["figure_ocr"] = reading
+        if note_marker := (node.metadata or {}).get("scan_footnote_marker"):
+            row["footnote_marker"] = {"text": note_marker["text"],
+                                      "bbox": [round(coord * 1_000_000) for coord in note_marker["bbox"]]}
         rows.append(row)
     if fmt == "djvu" and not blocked:
         rows = join_scan_wraps(rows, gray, read_crop)

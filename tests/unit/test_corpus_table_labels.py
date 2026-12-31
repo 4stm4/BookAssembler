@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 import cv2
 import numpy as np
 import pytest
@@ -42,3 +44,15 @@ def test_a_short_ellipsis_does_not_trigger_label_rereading(monkeypatch):
     tile[:, 210:] = 255
     monkeypatch.setattr(table_labels, "read_crop", lambda *_args, **_kw: pytest.fail("unexpected OCR"))
     assert table_labels.read_leader_label(tile) is None
+
+
+def test_short_leader_requires_support_from_two_independent_crops(monkeypatch):
+    tile = _label_with_dot_leader()
+    known = {"расход", "воды"}
+    monkeypatch.setattr(table_labels, "russian_dictionary", lambda: nullcontext(known.__contains__))
+    responses = iter(["Расход воды...", "Расход воды...", "", "Рас ход воды - .", "", ""])
+    monkeypatch.setattr(table_labels, "read_crop", lambda *_a, **_kw: (next(responses), 80))
+    assert table_labels.read_short_leader_label([tile, tile[:, 3:-3]]) == "Расход воды"
+
+    responses = iter(["Расход воды...", "Расход воды...", "", "Расход воды.", "", ""])
+    assert table_labels.read_short_leader_label([tile, tile[:, 3:-3]]) is None

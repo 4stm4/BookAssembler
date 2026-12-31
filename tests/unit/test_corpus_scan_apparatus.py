@@ -59,8 +59,10 @@ def test_footnote_reread_accepts_consistent_numbers_only(monkeypatch):
     replies = iter(["остаток предыдущей строки. " + note, note])
     monkeypatch.setattr(scan_footnotes, "_submit", lambda *_args: next(replies))
     assert scan_footnotes.read_footnote(gray, object(), 2) == note
-    replies = iter([note, note.replace("9", "8")])
+    replies = iter([note, note.replace("9", "8"), note.replace("9", "7")])
     assert scan_footnotes.read_footnote(gray, object(), 2) is None
+    replies = iter([note, note.replace("9", "8"), note])
+    assert scan_footnotes.read_footnote(gray, object(), 2) == note
 
 
 def test_footnote_refines_readings_using_independent_word_crops(monkeypatch):
@@ -137,9 +139,13 @@ def test_assessment_uses_figure_transcript_and_matches_complete_footnotes_by_geo
     fig["figure_ocr"] = "5 5 0 0\nРис. 1."
     first = unit("first", [105, 105, 295, 144], "1) Сноска один.")
     second = unit("second", [105, 146, 295, 193], "2) Сноска два.")
+    marker = scan_footnotes.positioned_marker(second["text"], [{"text": "*)", "bbox": [108, 150, 116, 157]}])
+    second["footnote_marker"] = marker
     before = [anchor("scale", [0, 0, 83, 90]), anchor("note 1", [115, 104, 295, 163]),
-              anchor("note 2", [105, 164, 295, 195]), anchor("small", [130, 160, 155, 171])]
+              anchor("note 2", [105, 164, 295, 195]), anchor("small", [130, 160, 155, 171]),
+              anchor("marker", [107, 149, 118, 158])]
 
     result = list(reprocessed_evidence({"units": [fig, first, second], "reprocessed_gold": before}))
-    assert [row["text"] for row in result] == [fig["figure_ocr"], first["text"], second["text"], ""]
+    assert [row["text"] for row in result] == [fig["figure_ocr"], first["text"], second["text"], "", "2)"]
+    assert result[3]["reason"] == "OCR_MISSING_REGION"
     assert [row["gold"] for row in result] == [row["gold"] for row in before]

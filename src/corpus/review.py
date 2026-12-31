@@ -1,5 +1,6 @@
 """Schema and shared mutations for corpus review decisions."""
 
+import re
 from dataclasses import dataclass
 from statistics import median
 from typing import Annotated, Any, Literal
@@ -18,6 +19,7 @@ Sha = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 PageKey = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}:(0|[1-9][0-9]{0,8})$")]
 Text = Annotated[str, StringConstraints(max_length=50000)]
 Note = Annotated[str, StringConstraints(max_length=500)]
+_PRINTED_SECTION = re.compile(r"^§\s*\d+[.)]?\s+")
 BlockRole = Literal["prose", "heading", "caption", "formula", "table", "code", "exercise", "problem",
                     "answer", "solution", "rule", "definition", "theorem", "proof", "example", "remark"]
 
@@ -185,6 +187,8 @@ def apply_unit_review(unit, page, run, body: ReviewDecision, reviewer: dict) -> 
         # The OCR line positions and cell grid describe the old region.
         unit["line_geometry"] = []
         unit.pop("table", None)
+    if bbox != original_box or updated != unit["text"]:
+        unit.pop("footnote_marker", None)
     unit["transforms"].append(transform)
     unit["text"] = updated
     ref["output_span"] = [0, len(updated)]
@@ -302,8 +306,15 @@ def _positioned_region_lines(unit: dict, region: list[int]) -> list[_RegionLine]
 
 
 def _neighboring_bottom_line(line: _RegionLine, previous: _RegionLine | None,
-                             region: list[int], other_regions: list) -> bool:
+                             region: list[int], other_regions: list, *, starts_cut_block: bool) -> bool:
     height = line.y1 - line.y0
+    adjacent_clause = bool(previous and previous.ends_clause
+                           and region[1] <= previous.y0 < line.y0
+                           and previous.y1 - .35 * height <= line.y0 <= previous.y1 + height
+                           and max(line.x0, previous.x0) < min(line.x1, previous.x1))
+    if (starts_cut_block and adjacent_clause and line.x0 >= previous.x0 + height
+            and region[3] <= line.y1 + height / 4):
+        return True
     if region[3] >= line.y1 - height / 4:
         return False
     # A line whose middle lies beyond the cut can start the next region.
@@ -316,10 +327,7 @@ def _neighboring_bottom_line(line: _RegionLine, previous: _RegionLine | None,
     # A clipped continuation may belong to the current region. When a
     # complete line already ends a clause, the clipped start below it is
     # weaker evidence. Check adjacency even across OCR block boundaries.
-    return bool(previous and previous.ends_clause
-                and region[1] <= previous.y0 < line.y0
-                and previous.y1 - .35 * height <= line.y0 <= previous.y1 + height
-                and max(line.x0, previous.x0) < min(line.x1, previous.x1))
+    return adjacent_clause
 
 
 def _closer_line_region(line: _RegionLine, region: list[int], other_regions: list) -> bool:
@@ -336,6 +344,13 @@ def _closer_line_region(line: _RegionLine, region: list[int], other_regions: lis
         if distance - abs((box[1] + box[3]) / 2 - center) >= .3 * height:
             return True
     return False
+
+
+def _preceding_section_tail(line: _RegionLine, nxt: _RegionLine, top: int) -> bool:
+    """A clipped sentence ending can sit just above a run-in section heading."""
+    return (line.y0 < top < line.y1 and line.ends_clause and bool(_PRINTED_SECTION.match(nxt.text))
+            and 0 <= nxt.y0 - line.y1 <= nxt.y1 - nxt.y0
+            and max(line.x0, nxt.x0) < min(line.x1, nxt.x1))
 
 
 def _positioned_table_region(grid, region):
@@ -358,6 +373,18 @@ def _positioned_table_region(grid, region):
         if cells:
             lines.append(" ".join(cells))
     return "\n".join(lines)
+
+
+def _footnote_marker_in_region(row, region):
+    marker = row.get("footnote_marker")
+    if marker is None:
+        return None
+    box = marker["bbox"]
+    if (region[2] - region[0] <= 3 * (box[2] - box[0])
+            and region[3] - region[1] <= 3 * (box[3] - box[1])
+            and intersection(region, box) > .5 * area(box)):
+        return marker["text"]
+    return None
 
 
 def reprocessed_evidence(page):
@@ -390,6 +417,8 @@ def reprocessed_evidence(page):
                         other and intersection(other, box) > overlap for other in other_regions
                     ):
                         candidates.append((row["unit_id"], row["text"], row["source_text"]))
+                    elif marker := _footnote_marker_in_region(row, region):
+                        candidates.append((row["unit_id"], marker, marker))
                     continue
                 matches = figure_dependent if row["reason"] == "FIGURE_REQUIRED" else candidates
                 grid = row.get("table") if row.get("role") == "table" else None
@@ -407,9 +436,13 @@ def reprocessed_evidence(page):
                            or any(other and intersection(other, box) * 2 > area(box) for other in other_regions))
                 lines = _positioned_region_lines(row, region) if by_word else None
                 if lines is not None:
+                    if len(lines) > 1 and _preceding_section_tail(lines[0], lines[1], region[1]):
+                        lines = lines[1:]
                     texts = []
-                    for line in lines:
-                        if (_neighboring_bottom_line(line, previous_line, region, other_regions)
+                    for index, line in enumerate(lines):
+                        starts_cut_block = (index == 0 and box[3] - region[3] >= line.y1 - line.y0)
+                        if (_neighboring_bottom_line(line, previous_line, region, other_regions,
+                                                      starts_cut_block=starts_cut_block)
                                 or (exercise and _closer_line_region(line, region, other_regions))):
                             continue
                         texts.append(line.text)
@@ -427,6 +460,8 @@ def reprocessed_evidence(page):
                 if any(other and intersection(other, box) * 2 > area(box) for other in other_regions):
                     continue
                 matches.append((row["unit_id"], row["text"], row["source_text"]))
+                if matches is candidates and (positioned := _positioned_region_lines(row, region)):
+                    previous_line = positioned[-1]
         reason = None if candidates else "FIGURE_REQUIRED" if figure_dependent else "OCR_MISSING_REGION"
         evidence = candidates or figure_dependent
         yield {**anchor, "reason": reason,

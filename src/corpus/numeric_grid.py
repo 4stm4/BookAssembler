@@ -11,7 +11,7 @@ from src.analyzers.table.boxes import BoxCell, BoxGrid, _table_from_box_grid
 from src.corpus.local_ocr import read_crop, read_fraction_digits
 from src.corpus.math_ocr import _read_digit, _shape, bevelled_fraction_crops
 from src.corpus.numeric_vision import reread_numeric_cells
-from src.corpus.table_labels import read_leader_label
+from src.corpus.table_labels import read_leader_label, read_short_leader_label
 from src.krm.identity import derive_composite_id
 from src.krm.models import ContainerUnit, NormalizedRect, UnknownBlock
 from src.krm.traversal import walk
@@ -741,7 +741,7 @@ def _insert_grid(container, gray, page_width, offset, boxes, values, page_size):
     return True
 
 
-def recover_numeric_grids(doc, gray, page_size, binding_cut=None, *, vision=None):
+def recover_numeric_grids(doc, gray, page_size, binding_cut=None, *, vision=None, scan_label=None):
     height, width = gray.shape
     cut = round(width * binding_cut / 1000) if binding_cut else None
     spans = [(0, cut), (cut, width)] if cut else [(0, width)]
@@ -770,10 +770,17 @@ def recover_numeric_grids(doc, gray, page_size, binding_cut=None, *, vision=None
                     continue
                 if sum(bool(value) for value in values[1][1:]) < max(2, .20 * columns):
                     continue
-            for row, cells in zip(values, boxes, strict=True):
+            for index, (row, cells) in enumerate(zip(values, boxes, strict=True)):
                 x0, y0, x1, y1 = cells[0]
                 dx, dy = max(2, round(.023 * (x1 - x0))), max(2, round(.077 * (y1 - y0)))
                 label = read_leader_label(side[y0 + dy:y1 - dy, x0 + dx:x1 - dx])
+                if not label and index == 1 and scan_label is not None:
+                    pady = max(2, round(.043 * (y1 - y0)))
+                    label = read_short_leader_label(
+                        scan_label(NormalizedRect((offset + x0 + pad) / width, (y0 + pady) / height,
+                                                  (offset + x1 - pad) / width, (y1 - pady) / height))
+                        for pad in (max(1, round(.007 * (x1 - x0))), max(2, round(.028 * (x1 - x0))))
+                    )
                 if label:
                     row[0] = label
             for container in containers:

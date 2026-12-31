@@ -232,6 +232,31 @@ def test_region_drops_the_clipped_start_of_a_fully_contained_neighbor():
     assert following["text"] == "other words here"
 
 
+def test_region_ends_after_full_ocr_block_before_a_cut_indented_paragraph():
+    first = positioned_unit("complete", "Existing sentence.", .210, .230)
+    first["refs"][0]["extraction_method"] = "tesseract"
+    following = positioned_unit("following", "Start of another paragraph", .239, .254, left=.145)
+    continuation = positioned_unit("continuation", "which continues below.", .260, .280)
+    following["line_geometry"] += continuation["line_geometry"]
+    following["refs"][0]["bbox"][3] = 280_000
+    anchor = {"unit_id": "region", "refs": [{"bbox": [110_000, 205_000, 610_000, 254_000]}],
+              "gold": {"text": "Independent transcription", "reviewer": "independent"}}
+    evidence, = reprocessed_evidence({"units": [first, following], "reprocessed_gold": [anchor]})
+    assert evidence["text"] == first["text"]
+    assert evidence["reprocessed_unit_ids"] == ["complete"]
+
+
+def test_region_ignores_clipped_tail_above_a_numbered_section():
+    unit = positioned_unit("joined", "The previous section ends.", .202, .221)
+    heading = positioned_unit("next", "§ 11. The next section begins.", .224, .242, left=.146)
+    unit["line_geometry"] += heading["line_geometry"]
+    unit["refs"][0]["bbox"][3] = 242_000
+    anchor = {"unit_id": "region", "refs": [{"bbox": [110_000, 206_000, 600_000, 270_000]}],
+              "gold": {"text": "Independent transcription", "reviewer": "independent"}}
+    evidence, = reprocessed_evidence({"units": [unit], "reprocessed_gold": [anchor]})
+    assert evidence["text"] == heading["text"]
+
+
 def test_T13_idempotency_is_transactional_after_process_reopen(tmp_path):
     store = Store(tmp_path)
     config = {"request_id": "unique", "profile_id": "clm_v1"}

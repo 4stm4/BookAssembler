@@ -6,10 +6,37 @@ from statistics import median
 import cv2
 import numpy as np
 
-from src.corpus.local_ocr import read_crop
+from src.corpus.local_ocr import read_crop, russian_dictionary
+from src.corpus.ocr_layout import flatten_scan_light
 
 
 _UNIT = re.compile(r"\([а-яё]\s+([а-яё])\.\)$", re.I)
+_SHORT_LEADER = re.compile(r"([а-яё]+(?:\s+[а-яё]+){1,4})\s*([.·…–—\-\s]+)", re.I)
+
+
+def read_short_leader_label(tiles):
+    """Read a short leader as decoration when different crops agree."""
+    observed = {}
+    with russian_dictionary() as known:
+        if known is None:
+            return None
+        for index, tile in enumerate(tiles):
+            if min(tile.shape) < 16:
+                continue
+            reduced = cv2.resize(tile, None, fx=.68, fy=.68, interpolation=cv2.INTER_AREA)
+            for view in (tile, flatten_scan_light(tile), reduced):
+                text, score = read_crop(view, mode=6, language="rus")
+                match = _SHORT_LEADER.fullmatch(text.strip())
+                if not match or score < 58 or len("".join(match[2].split())) < 2:
+                    continue
+                words = match[1].split()
+                # A weak character sometimes divides a physical word into two.
+                if len(words) == 3 and not known(words[0].casefold()) and known((words[0] + words[1]).casefold()):
+                    words[:2] = [words[0] + words[1]]
+                if all(known(word.casefold()) for word in words):
+                    observed.setdefault(" ".join(words), set()).add(index)
+    accepted = [text for text, crops in observed.items() if len(crops) >= 2]
+    return accepted[0] if len(accepted) == 1 else None
 
 
 def _leader_row(boxes, size):

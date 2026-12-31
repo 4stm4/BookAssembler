@@ -17,6 +17,13 @@ _NOTE = re.compile(r"[1-9]\) [А-Яа-яЁё0-9 ,.:;()+–—-]{18,500}[.!?,]")
 _MARKER = re.compile(r"(?<!\S)([1-9])\)\s+")
 
 
+def positioned_marker(value, source_words):
+    """Keep the measured first-token position of a recovered note marker."""
+    if not source_words or not _OCR_MARKER.match(source_words[0]["text"] + " "):
+        return None
+    return {**source_words[0], "text": value.split(maxsplit=1)[0]}
+
+
 def footnote_groups(lines):
     """Split when successive entries start at the same measured indentation."""
     groups = []
@@ -58,9 +65,7 @@ def _read(provider, image, number):
     return ""
 
 
-def read_footnote(gray, provider, number):
-    """Require agreement on the measured note and its printed numbers."""
-    first, second = (_read(provider, image, number) for image in (gray, flatten_scan_light(gray)))
+def _agree_note(first, second):
     if not first or not second or re.findall(r"\d+", first) != re.findall(r"\d+", second):
         return None
     if edit_distance(first, second) > .18 * len(first):
@@ -76,6 +81,22 @@ def read_footnote(gray, provider, number):
 
         a, b = errors(first), errors(second)
     return first if a < b else second if b < a else None
+
+
+def read_footnote(gray, provider, number):
+    """Require agreement on the measured note and its printed numbers."""
+    flat = flatten_scan_light(gray)
+    first, second = (_read(provider, image, number) for image in (gray, flat))
+    if value := _agree_note(first, second):
+        return value
+    if not (first or second):
+        return None
+    # Faded strokes can disappear in one OCR view. A third view can
+    # confirm a reading, but the printed numbers still need two votes.
+    sharper = cv2.addWeighted(flat, 1.55, cv2.GaussianBlur(flat, (0, 0), 1.2), -.55, 0)
+    third = _read(provider, sharper, number)
+    supported = {value for prior in (first, second) if (value := _agree_note(prior, third))}
+    return next(iter(supported)) if len(supported) == 1 else None
 
 
 def _core(text):
