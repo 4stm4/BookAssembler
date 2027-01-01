@@ -526,6 +526,13 @@ def _single_native_row(rows, refs):
                                                         for first, second in zip(boxes, boxes[1:])))
 
 
+def native_diagram_assessment(unit):
+    """Measure an independently assessed figure's labels without exporting the figure as prose."""
+    if unit["reason"] == "VISUAL_ONLY" and (text := unit.get("diagram_label_text")):
+        return {**unit, "text": text, "source_text": text, "reason": None}
+    return unit
+
+
 def reprocessed_evidence(page):
     """Compare independent scan regions with the current extraction."""
     anchors = [*page.get("reprocessed_gold", ()), *page.get("regional_gold", ())]
@@ -536,7 +543,7 @@ def reprocessed_evidence(page):
         region = anchor["refs"][0].get("bbox")
         regional = anchor.get("regional_reference", False)
         other_regions = occupied + [row["refs"][0].get("bbox") for row in anchors if row is not anchor]
-        candidates, figure_dependent = [], []
+        candidates, figure_dependent, native_diagrams = [], [], []
         previous_line = None
         if region:
             for row in page["units"]:
@@ -546,9 +553,13 @@ def reprocessed_evidence(page):
                     continue
                 if any(same_reviewer(edit, anchor["gold"]) for edit in row["transforms"]):
                     continue
-                if row["reason"] == "VISUAL_ONLY" and (reading := row.get("figure_ocr")):
+                if row["reason"] == "VISUAL_ONLY":
                     if intersection(region, box) >= .88 * area(box):
-                        candidates.append((row["unit_id"], reading, reading))
+                        if reading := row.get("diagram_label_text"):
+                            candidates.append((row["unit_id"], reading, reading))
+                            native_diagrams.append(row["unit_id"])
+                        elif reading := row.get("figure_ocr"):
+                            candidates.append((row["unit_id"], reading, reading))
                     continue
                 if row["reason"] not in {None, "FIGURE_REQUIRED"} or not row["text"].strip():
                     continue
@@ -641,6 +652,7 @@ def reprocessed_evidence(page):
         yield {**anchor, "reason": reason,
                "text": separator.join(text for _, text, _ in evidence),
                "source_text": "\n".join(raw for _, _, raw in evidence),
+               **({"source_methods": ["pdf_vector_diagram"]} if native_diagrams else {}),
                "reprocessed_unit_ids": [unit_id for unit_id, _, _ in evidence]}
 
 

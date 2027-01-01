@@ -1,12 +1,41 @@
 """Keep source geometry when replacing positioned PDF text with a structural unit."""
 
+import re
+
 from src.krm.models import NormalizedRect, ParagraphBlock, UnknownBlock
 
 
-def replace_pdf_lines(root, belongs, replacement):
+_WORD = re.compile(r"[A-Za-z]+(?:-[A-Za-z]+)*")
+_WRAP = re.compile(r"(?<![\w-])([A-Za-z]{2,})([-\u00ad])[ \t]*\n[ \t]*([a-z]{2,})(?![\w-])")
+
+
+def native_pdf_spellings(readings):
+    return {match[0].casefold() for text in readings for match in _WORD.finditer(text)}
+
+
+def join_native_pdf_wraps(text, spellings):
+    """Use independently printed spellings to resolve hyphens at physical line ends."""
+    def join(match):
+        first, hyphen, second = match.groups()
+        solid, literal = first + second, f"{first}-{second}"
+        if hyphen == "\u00ad":
+            return solid
+        if literal.casefold() in spellings:
+            return literal
+        return solid if solid.casefold() in spellings else match[0]
+
+    return _WRAP.sub(join, text)
+
+
+def replace_pdf_lines(root, belongs, replacement, *, take_block=None):
     children = []
     inserted = False
     for node in root.children:
+        if take_block and take_block(node):
+            if not inserted:
+                children.append(replacement)
+                inserted = True
+            continue
         if isinstance(node, (UnknownBlock, ParagraphBlock)):
             kept = [line for line in node.inlines if not line.visual_layout
                     or not line.visual_layout.bounding_box or not belongs(line.visual_layout.bounding_box)]

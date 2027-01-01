@@ -41,6 +41,8 @@ from src.corpus.math_ocr import (bevelled_fraction_crops, display_equal_sign, di
                                 reread_display_groups, reread_display_symbols, reread_equations)
 from src.corpus.numeric_grid import recover_numeric_grids
 from src.corpus.ocr_layout import flatten_scan_light, scan_text_angle, shadowed_binding, spread_gutter, spread_regions
+from src.corpus.pdf_diagrams import restore_native_diagrams, retain_native_diagram_labels
+from src.corpus.pdf_layout import join_native_pdf_wraps, native_pdf_spellings
 from src.corpus.pdf_math import restore_numbered_displays
 from src.corpus.pdf_tables import restore_shaded_tables
 from src.corpus.printed_math import (locate_unread_indices, restore_printed_math, restore_scan_indices,
@@ -58,7 +60,7 @@ from src.corpus.word_grid import CorpusWordGrids
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
 from src.krm.identity import derive_composite_id, derive_source_id
-from src.krm.models import (BlankPageBlock, CaptionBlock, CodeBlock, ContainerUnit, EphemeraBlock,
+from src.krm.models import (DOCUMENT_CONTAINER, BlankPageBlock, CaptionBlock, CodeBlock, ContainerUnit, EphemeraBlock,
                             FigureBlock, FootnoteBlock, FormulaBlock, ListItemBlock, NormalizedRect, ParagraphBlock, StyledTextSpan,
                             TableBlock, TableCell, TextLineInline, UnknownBlock, VisualLayout)
 from src.krm.traversal import walk
@@ -1170,7 +1172,9 @@ class CorpusRuledTables(BaseAnalyzer):
 
 def _node_text(node) -> tuple[str, str]:
     if isinstance(node, ContainerUnit):
-        return ("heading", node.title or "") if node.level > 1 else ("container", "")
+        if node.semantic_type != DOCUMENT_CONTAINER and node.visual_layout and node.visual_layout.bounding_box:
+            return "heading", node.title or ""
+        return "container", ""
     if isinstance(node, FormulaBlock):
         numbered = (node.metadata or {}).get("extraction_method") == "pdf_numbered_math"
         suffix = f"   ({node.formula_number})" if numbered and node.formula_number else ""
@@ -1201,7 +1205,7 @@ def _node_text(node) -> tuple[str, str]:
     if isinstance(node, BlankPageBlock):
         return "blank", ""
     if isinstance(node, CaptionBlock):
-        return "caption", block_text(node) or getattr(node, "caption_text", "")
+        return "caption", "\n".join(lines(node)) or getattr(node, "caption_text", "")
     if isinstance(node, (ParagraphBlock, UnknownBlock)):
         raw = "\n".join(lines(node))
         designation = (node.metadata or {}).get("semantic_decorator")
@@ -1274,6 +1278,7 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
     if fmt == "pdf":
         with fitz.open(view) as pdf:
             page = pdf[0]
+            restore_native_diagrams(doc, page, uri)
             restore_shaded_tables(doc, page, uri)
             restore_numbered_displays(doc, page, uri)
     if fmt == "djvu":
@@ -1297,6 +1302,7 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
             elif fmt == "pdf" and any(char.isalnum() for char in value):
                 has_native_text = True
     before = {node.id: _node_text(node)[1] for node in walk(doc)}
+    spellings = native_pdf_spellings(before.values()) if fmt == "pdf" else set()
     corpus_ocr = CorpusOCR(vision, has_native_text=has_native_text)
     analyzers = [corpus_ocr if isinstance(analyzer, OCRAnalyzer) else analyzer
                  for analyzer in create_default_pipeline() if analyzer.manifest.name not in LOCAL_ANALYZERS_EXCLUDED]
@@ -1313,6 +1319,9 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
     rg = ReadingGraph()
     with bound_page_source(uri, str(view)):
         pipeline.execute(doc, rg, KnowledgeGraph())
+    if fmt == "pdf" and not doc.metadata.get("corpus_ocr_attempts"):
+        with fitz.open(view) as pdf:
+            retain_native_diagram_labels(doc, pdf[0])
     attempts = doc.metadata.get("corpus_ocr_attempts") or []
     blocked = bool(pipeline.failures or doc.metadata.get("ocr_missing_pages"))
     failure_reason = "OCR_UNREADABLE"
@@ -1362,17 +1371,25 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
             reason = None
         if role in {"container", "structure"} and not box:
             continue
-        clean = normalize_block(value, soft_lines=role not in {"table", "formula", "code", "exercise", "problem"})
         positioned = (_positioned_line_geometry(node) if line_geometry else
                       (node.metadata or {}).get("positioned_ocr_lines", []))
         has_words = any(line["source_words"] for line in positioned)
+        method = ("tesseract" if ((node.metadata or {}).get("ocr_source") or fmt == "pdf" and has_words) else
+                  (node.metadata or {}).get("extraction_method", "pdf_text_layer" if fmt == "pdf" else "djvu_hidden_text"))
+        source_lines = value
+        if role == "caption":
+            original = nfc(before.get(node.id, value))
+            if normalize_block(original, soft_lines=True) == value:
+                source_lines = original
+        reading = join_native_pdf_wraps(source_lines, spellings) if (
+            method == "pdf_text_layer" and role in {"prose", "caption", "definition", "theorem", "proof"}
+        ) else value
+        clean = normalize_block(reading, soft_lines=role not in {"table", "formula", "code", "exercise", "problem"})
         exercise_layout = any(line.get("exercise_layout") for line in positioned)
         if exercise_layout:
             if marker and not positioned[0]["text"].startswith(marker + " "):
                 positioned[0]["text"] = f"{marker} {positioned[0]['text']}"
             clean = exercise_text([line["text"] for line in positioned])
-        method = ("tesseract" if ((node.metadata or {}).get("ocr_source") or fmt == "pdf" and has_words) else
-                  (node.metadata or {}).get("extraction_method", "pdf_text_layer" if fmt == "pdf" else "djvu_hidden_text"))
         ref = {"source_sha256": sha, "snapshot_krm_id": snapshot, "krm_id": node.id,
                "page_index": index, "bbox": box,
                "source_span": [0, len(value)], "output_span": [0, len(clean)], "extraction_method": method}
@@ -1384,6 +1401,7 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
             "line_geometry": [{"bbox": [box.x0, box.y0, box.x1, box.y1], "text": source_line}
                               for box, source_line in line_geometry],
             "transforms": [{"rule": "ocr_exercise_layout" if exercise_layout else
+                            "pdf_verified_wrap" if method == "pdf_text_layer" and reading != source_lines else
                             "nfc_soft_lines" if value != clean else "nfc", "version": 1}],
         }
         if has_words:
@@ -1395,8 +1413,11 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
             row["table"] = [[_table_cell(cell) for cell in line] for line in node.grid]
         if (number_box := (node.metadata or {}).get("formula_number_bbox")) is not None:
             row["formula_number_bbox"] = number_box
-        if isinstance(node, FigureBlock) and (reading := (node.metadata or {}).get("scan_figure_text")):
-            row["figure_ocr"] = reading
+        if isinstance(node, FigureBlock):
+            if reading := (node.metadata or {}).get("scan_figure_text"):
+                row["figure_ocr"] = reading
+            if reading := (node.metadata or {}).get("diagram_label_text"):
+                row["diagram_label_text"] = reading
         if note_marker := (node.metadata or {}).get("scan_footnote_marker"):
             row["footnote_marker"] = {"text": note_marker["text"],
                                       "bbox": [round(coord * 1_000_000) for coord in note_marker["bbox"]]}

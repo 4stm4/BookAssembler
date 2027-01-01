@@ -27,7 +27,8 @@ from src.corpus.release import (POLICY, BlockedRelease, check_release_file, expo
                                 publish, read_release_receipt)
 from src.corpus.review import (GoldRequest, MissingRequest, PageReviewRequest, ReviewRequest,
                                Worksheet, apply_gold, apply_missing_gold, apply_unit_review,
-                               build_gold, has_regional_gold, recovered_missing_gold, reprocessed_evidence,
+                               build_gold, has_regional_gold, native_diagram_assessment,
+                               recovered_missing_gold, reprocessed_evidence,
                                validate_review, worksheet_changes)
 from src.corpus.storage import Conflict, Store
 from src.corpus.text import cer, compose_pages, nfc, quality, words
@@ -344,7 +345,7 @@ def corpus_router(bridge, serialize):
                     if (sha, index) in completed:
                         continue
                     pdf_control = fmt == "pdf" and index in item["assessment_pages"]
-                    identity = [sha, index, "extract.v12", build_revision, fitz.VersionBind, "tess-rus-eng"]
+                    identity = [sha, index, "extract.v13", build_revision, fitz.VersionBind, "tess-rus-eng"]
                     if pdf_control:
                         identity.append("pdf-assessment-lines.v2")
                     if vision:
@@ -702,6 +703,7 @@ def corpus_router(bridge, serialize):
         regional_references = []
         for unit in units:
             if gold := unit.get("gold"):
+                unit = native_diagram_assessment(unit)
                 ref = unit["refs"][0]
                 if gold["text"].strip():
                     seen.add((ref["source_sha256"], ref["page_index"]))

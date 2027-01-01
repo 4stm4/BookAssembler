@@ -9,6 +9,7 @@ from src.krm.identity import derive_composite_id
 from src.krm.models import (
     CodeBlock,
     ContainerUnit,
+    DiagramBlock,
     FormulaBlock,
     KnowledgeDocument,
     NormalizedRect,
@@ -40,6 +41,21 @@ def _cell_text(cell: "TableCell") -> str:
         for c in cell.content
         for il in c.inlines
         for s in il.spans
+    )
+
+
+def _figure_caption(text: str) -> bool:
+    match = _CAPTION_RE.fullmatch(text.strip())
+    if not match or match[1].casefold() not in {"figure", "fig.", "рис."}:
+        return False
+    description = match[3].lstrip(" .:—–")
+    return not description or description[:1].isupper()
+
+
+def _bulleted_list(grid) -> bool:
+    return bool(grid) and all(
+        len(row) == 2 and _cell_text(row[0]) in {"•", "◦", "▪", "‣"} and len(_cell_text(row[1]).split()) >= 3
+        for row in grid
     )
 
 
@@ -546,15 +562,18 @@ class TableDetectorAnalyzer(BaseAnalyzer):
             return
         x0, y0, x1, y1 = grid.xs[0] / pw, grid.ys[0] / ph, grid.xs[-1] / pw, grid.ys[-1] / ph
         for node in container.children:
-            if (isinstance(node, TableBlock) and not node.is_tombstoned and _page_idx(node) == page_index
-                    and (node.metadata or {}).get("native_positioned_grid") and (box := _bbox(node))):
+            metadata = node.metadata or {}
+            native_table = isinstance(node, TableBlock) and metadata.get("native_positioned_grid")
+            native_diagram = isinstance(node, DiagramBlock) and metadata.get("extraction_method") == "pdf_vector_diagram"
+            if ((native_table or native_diagram) and not node.is_tombstoned and _page_idx(node) == page_index
+                    and (box := _bbox(node))):
                 overlap = max(0.0, min(x1, box.x1) - max(x0, box.x0)) * max(0.0, min(y1, box.y1) - max(y0, box.y0))
                 if overlap >= .75 * min((x1 - x0) * (y1 - y0), box.width * box.height):
                     return
         inside = [
             idx for idx, c in enumerate(container.children)
             if type(c) in (ParagraphBlock, UnknownBlock) and not c.is_tombstoned
-            and not _is_scan_prose(c)
+            and not _is_scan_prose(c) and not _figure_caption(_get_text(c))
             and (_page_idx(c) or 0) == page_index and _bbox(c) is not None
             and x0 <= (_bbox(c).x0 + _bbox(c).x1) / 2 <= x1 and y0 <= (_bbox(c).y0 + _bbox(c).y1) / 2 <= y1
         ]
@@ -839,6 +858,8 @@ class TableDetectorAnalyzer(BaseAnalyzer):
             if isinstance(child, (ParagraphBlock, UnknownBlock)) and _bbox(child) is not None and _page_idx(child) is not None:
                 text = _get_text(child)
                 bb = _bbox(child)
+                if _figure_caption(text):
+                    continue
                 if _looks_like_separator(text):
                     separator_indices.add(idx)
                     continue
@@ -968,6 +989,8 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                     grid: List[List[TableCell]] = []
                     for rows in precomputed_rows:
                         grid.extend(rows)
+                    if _bulleted_list(grid):
+                        continue
                     # A column of paragraphs, evenly spaced, is no table.
                     if _reads_as_prose([
                         [(_cell_text(c), c.visual_layout.bounding_box if c.visual_layout else None) for c in row]
@@ -1190,8 +1213,12 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                 continue
             if not isinstance(child, (ParagraphBlock, UnknownBlock)):
                 continue
+            if _figure_caption(_get_text(child)):
+                continue
             table = _table_from_lines(child)
             if table is not None:
+                if _bulleted_list(table.grid):
+                    continue
                 metadata = container.metadata or {}
                 # Ruled grids were handled before this text-only heuristic.
                 if ((metadata.get("ocr_spread_flow") or metadata.get("ocr_math_flow"))
