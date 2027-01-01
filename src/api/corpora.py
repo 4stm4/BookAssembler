@@ -344,7 +344,7 @@ def corpus_router(bridge, serialize):
                     if (sha, index) in completed:
                         continue
                     pdf_control = fmt == "pdf" and index in item["assessment_pages"]
-                    identity = [sha, index, "extract.v11", build_revision, fitz.VersionBind, "tess-rus-eng"]
+                    identity = [sha, index, "extract.v12", build_revision, fitz.VersionBind, "tess-rus-eng"]
                     if pdf_control:
                         identity.append("pdf-assessment-lines.v2")
                     if vision:

@@ -41,6 +41,8 @@ from src.corpus.math_ocr import (bevelled_fraction_crops, display_equal_sign, di
                                 reread_display_groups, reread_display_symbols, reread_equations)
 from src.corpus.numeric_grid import recover_numeric_grids
 from src.corpus.ocr_layout import flatten_scan_light, scan_text_angle, shadowed_binding, spread_gutter, spread_regions
+from src.corpus.pdf_math import restore_numbered_displays
+from src.corpus.pdf_tables import restore_shaded_tables
 from src.corpus.printed_math import (locate_unread_indices, restore_printed_math, restore_scan_indices,
                                      restore_scan_symbols)
 from src.corpus.ruled_scan import is_scan_table_caption, recover_captioned_tables
@@ -167,7 +169,7 @@ def pdf_assessment_lines(view: Path) -> list[dict]:
             if bounds[0] < bounds[2] and bounds[1] < bounds[3]:
                 found.setdefault((bounds, text), {"bbox": list(bounds), "text": text, "method": method})
 
-        flags = fitz.TEXT_PRESERVE_LIGATURES | fitz.TEXT_PRESERVE_WHITESPACE
+        flags = fitz.TEXT_PRESERVE_WHITESPACE
         for block in text_blocks(page, flags):
             for line in block.get("lines", ()):
                 add("".join(span["text"] for span in line["spans"]), line["bbox"], "pdf_text_layer")
@@ -1170,7 +1172,9 @@ def _node_text(node) -> tuple[str, str]:
     if isinstance(node, ContainerUnit):
         return ("heading", node.title or "") if node.level > 1 else ("container", "")
     if isinstance(node, FormulaBlock):
-        return "formula", node.latex_expression
+        numbered = (node.metadata or {}).get("extraction_method") == "pdf_numbered_math"
+        suffix = f"   ({node.formula_number})" if numbered and node.formula_number else ""
+        return "formula", node.latex_expression + suffix
     if isinstance(node, TableBlock):
         if (node.metadata or {}).get("extraction_method") == "scan_ruled_table" and all(
             isinstance(cell.metadata.get("grid_col"), int) and 0 <= cell.metadata["grid_col"] < node.column_count
@@ -1267,6 +1271,11 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
     with view.open("rb") as stream:
         doc = PdfSourceAdapter().parse(stream, uri, {"max_pages": 1, "separate_positioned_runs": True,
                                                      "recover_pdf_glyphs": fmt == "pdf"})
+    if fmt == "pdf":
+        with fitz.open(view) as pdf:
+            page = pdf[0]
+            restore_shaded_tables(doc, page, uri)
+            restore_numbered_displays(doc, page, uri)
     if fmt == "djvu":
         root = doc.root_containers[0]
         image = _ocr_image(str(view), 0, None, 2400, 8)
@@ -1384,6 +1393,8 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
                 row["review_flags"] = ["inline_math"]
         if isinstance(node, TableBlock):
             row["table"] = [[_table_cell(cell) for cell in line] for line in node.grid]
+        if (number_box := (node.metadata or {}).get("formula_number_bbox")) is not None:
+            row["formula_number_bbox"] = number_box
         if isinstance(node, FigureBlock) and (reading := (node.metadata or {}).get("scan_figure_text")):
             row["figure_ocr"] = reading
         if note_marker := (node.metadata or {}).get("scan_footnote_marker"):

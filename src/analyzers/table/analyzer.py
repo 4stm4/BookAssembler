@@ -7,6 +7,7 @@ from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
 from src.krm.identity import derive_composite_id
 from src.krm.models import (
+    CodeBlock,
     ContainerUnit,
     FormulaBlock,
     KnowledgeDocument,
@@ -40,6 +41,27 @@ def _cell_text(cell: "TableCell") -> str:
         for il in c.inlines
         for s in il.spans
     )
+
+
+def _has_box_label(node, grid, page_width, page_height):
+    if isinstance(node, FormulaBlock):
+        text = node.latex_expression
+    else:
+        text = node.code_text
+    if not (tokens := text.split()) or (box := _bbox(node)) is None:
+        return False
+    left, top, right, bottom = (box.x0 * page_width, box.y0 * page_height,
+                                box.x1 * page_width, box.y1 * page_height)
+    for cell in grid.cells:
+        x0, y0, x1, y1 = cell.rect
+        if not (x0 <= (left + right) / 2 <= x1 and y0 <= (top + bottom) / 2 <= y1):
+            continue
+        label = [word for word in cell.words
+                 if left - 1 <= (word[0] + word[2]) / 2 <= right + 1
+                 and top - 1 <= (word[1] + word[3]) / 2 <= bottom + 1]
+        if " ".join(word[4] for word in sorted(label, key=lambda word: (word[1], word[0]))).split() == tokens:
+            return True
+    return False
 
 
 def _scan_words(doc: KnowledgeDocument) -> dict[int, list[tuple]]:
@@ -367,6 +389,12 @@ def _is_box_table(node: Any) -> bool:
     return isinstance(node, TableBlock) and bool((node.metadata or {}).get("box_grid"))
 
 
+def _has_fixed_grid(node: Any) -> bool:
+    return _is_box_table(node) or (
+        isinstance(node, TableBlock) and bool((node.metadata or {}).get("native_positioned_grid"))
+    )
+
+
 def _infer_rowspans(grid: List[List["TableCell"]]) -> None:
     """Give a column's first cell a row_span over the rows right under it
     that have nothing in that column.
@@ -517,6 +545,12 @@ class TableDetectorAnalyzer(BaseAnalyzer):
         if grid is None:
             return
         x0, y0, x1, y1 = grid.xs[0] / pw, grid.ys[0] / ph, grid.xs[-1] / pw, grid.ys[-1] / ph
+        for node in container.children:
+            if (isinstance(node, TableBlock) and not node.is_tombstoned and _page_idx(node) == page_index
+                    and (node.metadata or {}).get("native_positioned_grid") and (box := _bbox(node))):
+                overlap = max(0.0, min(x1, box.x1) - max(x0, box.x0)) * max(0.0, min(y1, box.y1) - max(y0, box.y0))
+                if overlap >= .75 * min((x1 - x0) * (y1 - y0), box.width * box.height):
+                    return
         inside = [
             idx for idx, c in enumerate(container.children)
             if type(c) in (ParagraphBlock, UnknownBlock) and not c.is_tombstoned
@@ -526,6 +560,12 @@ class TableDetectorAnalyzer(BaseAnalyzer):
         ]
         if not inside:
             return
+        # The drawn grid also read native words that other analyzers have
+        # promoted to code or math. Keep one owner for the matching ink.
+        inside.extend(idx for idx, child in enumerate(container.children)
+                      if isinstance(child, (CodeBlock, FormulaBlock)) and not child.is_tombstoned
+                      and (_page_idx(child) or 0) == page_index and _has_box_label(child, grid, pw, ph))
+        inside.sort()
         blocks = [container.children[i] for i in inside]
         table = _table_from_box_grid(grid, page_index, pw, ph)
         table.id = derive_composite_id("table", *[b.id for b in blocks])
@@ -573,7 +613,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                     if isinstance(child, ContainerUnit):
                         walk(child)
                 for child in list(container.children):
-                    if isinstance(child, TableBlock) and not child.is_tombstoned and not _is_box_table(child):
+                    if isinstance(child, TableBlock) and not child.is_tombstoned and not _has_fixed_grid(child):
                         page_index = _page_idx(child) or 0
                         if (
                             child.visual_layout
@@ -597,7 +637,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
         blocks = [
             c for c in container.children
             if isinstance(c, (ParagraphBlock, UnknownBlock, TableBlock)) and not c.is_tombstoned
-            and c is not table and not _is_box_table(c) and not _is_scan_prose(c)
+            and c is not table and not _has_fixed_grid(c) and not _is_scan_prose(c)
             and _bbox(c) is not None and _page_idx(c) == page_index
         ]
         tops = sorted({_cell_y0(cell) for row in table.grid for cell in row if cell.visual_layout})
@@ -756,6 +796,9 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                 table.metadata["page_pt"] = [source[page_index].rect.width, source[page_index].rect.height]
                 _mark_fill(np, pymupdf, source[page_index], table)
                 _mark_text_colour(np, pymupdf, source[page_index], table)
+                if table.metadata.get("native_positioned_grid"):
+                    _mark_cell_borders(np, pymupdf, source[page_index], table)
+                    continue
                 _find_placeholder_marks(np, pymupdf, source[page_index], table)
                 _drop_leaders(np, pymupdf, source[page_index], table)
                 _marks_on_leaders(table)
@@ -1048,7 +1091,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
             if (
                 not isinstance(children[i], TableBlock)
                 or getattr(children[i], "is_tombstoned", False)
-                or _is_box_table(children[i])
+                or _has_fixed_grid(children[i])
             ):
                 i += 1
                 continue
@@ -1079,7 +1122,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                 # pages' coordinates.
                 if _page_idx(nxt) != _page_idx(base):
                     break
-                if _is_box_table(nxt) or _is_scan_prose(nxt):
+                if _has_fixed_grid(nxt) or _is_scan_prose(nxt):
                     break
                 if isinstance(nxt, TableBlock):
                     merged_grid.extend(pending_rows)

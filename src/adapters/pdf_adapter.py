@@ -18,6 +18,7 @@ Guarantees:
 import hashlib
 import os
 from datetime import datetime, timezone
+from statistics import median
 from typing import Any, BinaryIO, Dict, List, Optional
 
 import pymupdf as fitz  # type: ignore[import-untyped]
@@ -91,6 +92,38 @@ def _norm_rect(bbox: Any, pw: float, ph: float) -> NormalizedRect:
 def _is_monospace(font_name: str) -> bool:
     lower = font_name.lower()
     return any(m in lower for m in MONOSPACE_FAMILIES)
+
+
+def _code_insets(page):
+    fills = [(drawing["rect"], drawing["fill"]) for drawing in page.get_drawings()
+             if drawing["type"] == "f" and drawing.get("fill")
+             and len(drawing["items"]) == 1 and drawing["items"][0][0] == "re"]
+    return [(inner, outer.x0 + outer.x1 - inner.x1)
+            for outer, color in fills for inner, inner_color in fills
+            if color == inner_color and 1 <= inner.x0 - outer.x0 <= 36
+            and inner.x0 <= outer.x0 + outer.x1 - inner.x1 < inner.x0 + 18
+            and abs(inner.y0 - outer.y0) < .5 and abs(inner.y1 - outer.y1) < .5]
+
+
+def _code_text(lines, insets):
+    result = []
+    for line in lines:
+        spans = [span for span in line["spans"] if span["text"]]
+        reading = "".join(span["text"] for span in spans).rstrip()
+        if reading and insets and "origin" in spans[0] and line.get("dir", (1, 0))[0] >= .99:
+            x, y = spans[0]["origin"]
+            starts = [start for inset, start in insets
+                      if inset.x0 <= x <= inset.x1 and inset.y0 <= y <= inset.y1]
+            widths = [(span["bbox"][2] - span["bbox"][0]) / len(span["text"])
+                      for span in spans if len(span["text"]) >= 2]
+            if starts and widths and (pitch := median(widths)) > 0:
+                shift = (x - max(starts)) / pitch
+                indent = round(shift)
+                if 0 < indent <= 80 and abs(shift - indent) <= .28:
+                    reading = " " * indent + reading
+        if reading:
+            result.append(reading)
+    return "\n".join(result)
 
 
 # A scanned page's own invisible OCR text layer reports whatever the OCR
@@ -338,11 +371,12 @@ class PdfSourceAdapter(BaseSourceAdapter):
                 # what turns it and a font size in points back into a layout. A
                 # scan is rarely A4; assuming A4 drew every such page too small.
                 doc.metadata.setdefault("page_sizes_pt", []).append([round(pw, 2), round(ph, 2)])
-                flags = fitz.TEXT_PRESERVE_LIGATURES | fitz.TEXT_PRESERVE_WHITESPACE
+                flags = fitz.TEXT_PRESERVE_WHITESPACE
                 blocks = (text_blocks(page, flags) if opts.get("recover_pdf_glyphs")
                           else page.get_text("dict", flags=flags)["blocks"])
 
                 page_has_text = False
+                code_insets = None
                 occurrences: Dict[str, int] = {}
 
                 def source_id(kind: str, bounds: NormalizedRect, text: str) -> str:
@@ -478,10 +512,13 @@ class PdfSourceAdapter(BaseSourceAdapter):
                     )
 
                     if is_mono_block:
-                        ext_conf = _extraction_confidence(full_text)
+                        if code_insets is None:
+                            code_insets = _code_insets(page)
+                        code_text = _code_text(lines, code_insets)
+                        ext_conf = _extraction_confidence(code_text)
                         code = CodeBlock(
-                            id=source_id("code", norm_rect, full_text),
-                            code_text=full_text,
+                            id=source_id("code", norm_rect, code_text),
+                            code_text=code_text,
                             parent_container_id=current_container.id,
                             provenance_info=provenance,
                             visual_layout=layout,

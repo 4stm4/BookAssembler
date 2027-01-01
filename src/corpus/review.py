@@ -252,6 +252,13 @@ def _covers_unit(region, box):
             and min(region[2], box[2]) - max(region[0], box[0]) >= .9 * (box[2] - box[0]))
 
 
+def _covers_numbered_display(region, box, number):
+    return (number is not None and 2 * region[1] <= number[1] + number[3] < 2 * region[3]
+            and 2 * region[0] <= number[0] + number[2] < 2 * region[2]
+            and min(region[2], box[2]) - max(region[0], box[0]) >= .95 * (box[2] - box[0])
+            and intersection(region, box) * 2 >= area(box) > 0)
+
+
 def has_regional_gold(page, box):
     return bool(box and any(_covers_unit(anchor["refs"][0]["bbox"], box)
                            for anchor in page.get("regional_gold", ())))
@@ -507,6 +514,18 @@ def _preserved_pdf_reading(page, region):
     return text, sorted({line["method"] for line in lines})
 
 
+def _single_native_row(rows, refs):
+    if not all(row.get("role") in {"prose", "caption"} and ref.get("extraction_method") == "pdf_text_layer"
+               for row, ref in zip(rows, refs, strict=True)):
+        return False
+    boxes = [ref["bbox"] for ref in refs]
+    top = max(box[1] for box in boxes)
+    bottom = min(box[3] for box in boxes)
+    tight = bottom - top >= .65 * min(box[3] - box[1] for box in boxes)
+    return tight and (rows[0]["role"] == "caption" or all(first[2] <= second[0]
+                                                        for first, second in zip(boxes, boxes[1:])))
+
+
 def reprocessed_evidence(page):
     """Compare independent scan regions with the current extraction."""
     anchors = [*page.get("reprocessed_gold", ()), *page.get("regional_gold", ())]
@@ -588,7 +607,10 @@ def reprocessed_evidence(page):
                                                               "example", "remark", "rule", "answer", "solution"})
                         matches.append((row["unit_id"], part, raw))
                     continue
-                if intersection(region, box) * 10 < area(box) * 9 and not (regional and _covers_unit(region, box)):
+                if intersection(region, box) * 10 < area(box) * 9 and not (
+                    regional and (_covers_unit(region, box)
+                                  or _covers_numbered_display(region, box, row.get("formula_number_bbox")))
+                ):
                     continue
                 if any(other and intersection(other, box) * 2 > area(box) for other in other_regions):
                     continue
@@ -607,7 +629,9 @@ def reprocessed_evidence(page):
         if region and len(candidates) > 1:
             rows = [by_id[unit_id] for unit_id, _, _ in evidence]
             refs = [row["refs"][0] for row in rows]
-            if (refs[0]["bbox"][1] < region[1] and refs[-1]["bbox"][3] > region[3]
+            if regional and _single_native_row(rows, refs):
+                separator = " "
+            elif (refs[0]["bbox"][1] < region[1] and refs[-1]["bbox"][3] > region[3]
                     and all(row.get("role") == "prose" and ref.get("extraction_method") == "tesseract"
                             and not any(line.get("exercise_layout") for line in row.get("line_geometry", []))
                             for row, ref in zip(rows, refs, strict=True))):
