@@ -6,16 +6,14 @@ from collections import defaultdict
 
 import pymupdf as fitz
 
+from src.adapters.pdf_bitmap_glyphs import GLYPH_METRICS, INLINE_MASK, recover_bitmap_text
+
 
 _MATH_FONT = re.compile(r"CM(?:EX|SY)\d+(?:~[0-9a-f]+)?\Z", re.I)
 _PICTURE_FONT = re.compile(r"(?:LINE|LCIRCLE)W?10(?:~[0-9a-f]+)?\Z", re.I)
 _ANONYMOUS_GLYPH = re.compile(r"a\d+\Z")
 _SIZES = re.compile(r"(?:bigg?|display|text)\Z", re.I)
 _CHAR_PROC = re.compile(r"/a\d+\s+(\d+)\s+0\s+R\s*")
-_PDF_NUMBER = rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
-_GLYPH_METRICS = re.compile(rb"\s*" + rb"\s+".join([rb"(" + _PDF_NUMBER + rb")"] * 2 + [_PDF_NUMBER] * 4)
-                            + rb"\s+d1\b\s*")
-_INLINE_MASK = re.compile(rb"\A" + rb"\s+".join([_PDF_NUMBER] * 6) + rb"\s+cm\s+BI\s+(.*?)\s+ID\s", re.S)
 _MATH_NAMES = {
     "parenleft": "(", "parenright": ")", "bracketleft": "[", "bracketright": "]",
     "braceleft": "{", "braceright": "}", "angbracketleft": "⟨", "angbracketright": "⟩",
@@ -50,12 +48,12 @@ def _draws_image_masks(document, xref: int) -> bool:
     painted = 0
     for ref in refs:
         program = document.xref_stream(int(ref)) or b""
-        if not (metrics := _GLYPH_METRICS.match(program)):
+        if not (metrics := GLYPH_METRICS.match(program)):
             return False
         body = program[metrics.end():].strip()
         if not body:
             continue  # An empty glyph can advance to the next tile.
-        image = _INLINE_MASK.match(body)
+        image = INLINE_MASK.match(body)
         if (any(float(value) != 0 for value in metrics.groups()) or not image or not body.endswith(b"\nEI")
                 or not re.search(rb"/(?:IM|ImageMask)\s+true\b", image[1])
                 or not re.search(rb"/(?:BPC|BitsPerComponent)\s+1\b", image[1])):
@@ -111,7 +109,7 @@ def _omit_drawing_spans(blocks: list[dict], fonts: set[str]) -> list[dict]:
         lines = []
         changed = False
         for line in block["lines"]:
-            spans = [span for span in line["spans"] if span["font"] not in fonts]
+            spans = [span for span in line["spans"] if span.pop("_bitmap_text", False) or span["font"] not in fonts]
             if len(spans) == len(line["spans"]):
                 lines.append(line)
             else:
@@ -125,8 +123,9 @@ def _omit_drawing_spans(blocks: list[dict], fonts: set[str]) -> list[dict]:
 
 _GlyphKey = tuple[str, tuple[float, float], str]
 _RADICAL_PARTS = {"radicaltp": "T", "radicalvertex": "V", "radicalbt": "B"}
-_OVERBRACE_PARTS = {"bracehtipdownleft": "L", "bracehtipupright": "U",
-                    "bracehtipupleft": "V", "bracehtipdownright": "R"}
+_BRACE_PARTS = {"bracehtipdownleft": "L", "bracehtipupright": "U",
+                "bracehtipupleft": "V", "bracehtipdownright": "R"}
+_BRACE_SHAPES = {"LUVR": "⏞", "VRLU": "⏟"}
 
 
 def _recover_names(page) -> dict[_GlyphKey, tuple[str, float]]:
@@ -172,13 +171,13 @@ def _recover_names(page) -> dict[_GlyphKey, tuple[str, float]]:
 
 def _composite_math(names):
     radicals = defaultdict(list)
-    overbraces = defaultdict(list)
+    braces = defaultdict(list)
     for key, (name, size) in names.items():
         font, (x, y), _ = key
         if size > 0 and name in _RADICAL_PARTS:
             radicals[font, x, size].append((y, _RADICAL_PARTS[name], key))
-        elif size > 0 and name in _OVERBRACE_PARTS:
-            overbraces[font, size].append((y, x, _OVERBRACE_PARTS[name], key))
+        elif size > 0 and name in _BRACE_PARTS:
+            braces[font, size].append((y, x, _BRACE_PARTS[name], key))
 
     for (_, _, size), parts in radicals.items():
         parts.sort()
@@ -189,7 +188,7 @@ def _composite_math(names):
                 # hook often shares a source line with the denominator.
                 yield "√", group[-2][2], [part[2] for part in group]
 
-    for (_, size), parts in overbraces.items():
+    for (_, size), parts in braces.items():
         rows = []
         for part in sorted(parts):
             if not rows or part[0] - rows[-1][0][0] > .02 * size:
@@ -197,11 +196,11 @@ def _composite_math(names):
             rows[-1].append(part)
         for row in rows:
             by_x = sorted((x, kind, key) for _, x, kind, key in row)
-            for match in re.finditer("LUVR", "".join(part[1] for part in by_x)):
+            for match in re.finditer("LUVR|VRLU", "".join(part[1] for part in by_x)):
                 left, middle_left, middle_right, right = by_x[match.start():match.end()]
                 if (.35 * size < middle_right[0] - middle_left[0] < .55 * size
                         and abs((middle_left[0] - left[0]) - (right[0] - middle_right[0])) < .1 * size):
-                    yield "⏞", middle_left[2], [part[2] for part in (left, middle_left, middle_right, right)]
+                    yield _BRACE_SHAPES[match[0]], middle_left[2], [part[2] for part in (left, middle_left, middle_right, right)]
 
 
 def _apply_math_names(blocks: list[dict], names) -> list[dict]:
@@ -260,11 +259,13 @@ def _apply_math_names(blocks: list[dict], names) -> list[dict]:
 def text_blocks(page, flags: int) -> list[dict]:
     graphics = drawing_fonts(page)
     blocks = _omit_drawing_spans(page.get_text("dict", flags=flags)["blocks"], graphics)
-    if not any(damaged_text(span["text"]) for block in blocks for line in block.get("lines", ())
-               for span in line["spans"] if _MATH_FONT.fullmatch(span["font"])):
+    math_needed = any(damaged_text(span["text"]) for block in blocks for line in block.get("lines", ())
+                      for span in line["spans"] if _MATH_FONT.fullmatch(span["font"]))
+    bitmap = recover_bitmap_text(page, graphics)
+    names = _recover_names(page) if math_needed else {}
+    if not names and not bitmap:
         return blocks
-    names = _recover_names(page)
-    if not names:
-        return blocks
-    blocks = _omit_drawing_spans(page.get_text("rawdict", flags=flags)["blocks"], graphics)
-    return _apply_math_names(blocks, names)
+    raw = page.get_text("rawdict", flags=flags)["blocks"]
+    if bitmap:
+        raw = bitmap.apply(raw)
+    return _apply_math_names(_omit_drawing_spans(raw, graphics), names)

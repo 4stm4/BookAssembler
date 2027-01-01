@@ -13,6 +13,7 @@ import pytest
 
 from src.adapters.pdf_adapter import PdfSourceAdapter
 from src.adapters import pdf_glyphs
+from src.adapters.pdf_bitmap_glyphs import BitmapText, Glyph, _digit, _is_double_struck_one, _number_span
 from src.krm.identity import derive_source_id
 
 
@@ -127,7 +128,8 @@ def test_same_named_math_fonts_must_agree_on_the_glyph_at_that_index(monkeypatch
     assert pdf_glyphs._recover_names(page) == {}
 
 
-def test_complete_math_glyphs_merge_without_consuming_adjacent_text():
+@pytest.mark.parametrize(("order", "brace"), [("LUVR", "⏞"), ("VRLU", "⏟")])
+def test_complete_math_glyphs_merge_without_consuming_adjacent_text(order, brace):
     lines, names = [], {}
 
     def append(x, y, name, text="\ufffd", font="CMEX10"):
@@ -141,8 +143,8 @@ def test_complete_math_glyphs_merge_without_consuming_adjacent_text():
     for y, name in zip((10, 16, 22, 28), ("radicaltp", "radicalvertex", "radicalvertex", "radicalbt"), strict=True):
         append(10, y, name)
     append(4, 19, None, "3", "CMR10")
-    for x, y, name in zip((30, 40, 44.5, 54.5), (50.00006, 50, 50, 50),
-                          pdf_glyphs._OVERBRACE_PARTS, strict=True):
+    parts = {direction: name for name, direction in pdf_glyphs._BRACE_PARTS.items()}
+    for x, y, name in zip((30, 40, 44.5, 54.5), (50.00006, 50, 50, 50), map(parts.__getitem__, order), strict=True):
         append(x, y, name)
     append(36, 45, None, "label", "CMR10")
     append(70, 56, "radicaltp")
@@ -150,7 +152,7 @@ def test_complete_math_glyphs_merge_without_consuming_adjacent_text():
 
     result, = pdf_glyphs._apply_math_names([{"bbox": (0, 10, 75, 67), "lines": lines}], names)
     spans = [span for line in result["lines"] for span in line["spans"]]
-    assert [span["text"] for span in spans] == ["√", "3", "⏞", "label", "\ufffd", "\ufffd"]
+    assert [span["text"] for span in spans] == ["√", "3", brace, "label", "\ufffd", "\ufffd"]
     assert spans[0]["bbox"] == (10, 10, 14.5, 33)
     assert spans[2]["bbox"] == pytest.approx((30, 50, 59, 55.00006))
 
@@ -164,7 +166,7 @@ def test_zero_advance_type3_masks_do_not_replace_native_text():
             return [(3, "n/a", "Type3", "Mask"), (4, "n/a", "Type3", "BitmapText")]
 
         def xref_get_key(self, xref, key):
-            if key == "ToUnicode":
+            if key in {"ToUnicode", "FontMatrix"}:
                 return "null", "null"
             assert key == "CharProcs"
             return "dict", "<</a0 6 0 R/a1 7 0 R/a2 8 0 R>>" if xref == 3 else "<</a0 6 0 R/a1 9 0 R>>"
@@ -188,6 +190,56 @@ def test_zero_advance_type3_masks_do_not_replace_native_text():
     line, = block["lines"]
     assert [span["text"] for span in line["spans"]] == ["01"]
     assert block["bbox"] == line["bbox"] == (22, 20, 31, 30)
+
+
+def test_bitmap_marker_requires_two_stems_and_a_native_bracket():
+    import numpy as np
+
+    ink = np.zeros((60, 42), dtype=bool)
+    ink[8:58, 13:18] = True
+    ink[:58, 25:30] = True
+    ink[10:14, :25] = True
+    ink[-3:, :] = True
+    assert _is_double_struck_one(ink)
+    ink[16:50, 13:18] = False
+    assert not _is_double_struck_one(ink)
+
+    origin = (10, 30)
+    raw = {"c": "\x0e", "origin": origin, "bbox": (10, 30, 10, 30)}
+    marker = {"font": "Mask", "chars": [raw]}
+    literal = {"font": "Text", "chars": [{"c": "[", "origin": (15, 36)}]}
+    matched = {"spans": [marker, literal]}
+    unmatched = {"spans": [marker]}
+    recovered = BitmapText({("Mask", origin): Glyph("𝟙", (10, 30, 14.3, 36))}, [])
+    recovered.apply([{"lines": [matched, unmatched]}])
+    assert matched["spans"][0]["chars"][0]["c"] == "𝟙"
+    assert matched["spans"][0]["bbox"] == (10, 30, 14.3, 36)
+    assert unmatched["spans"][0]["chars"] == [raw]
+
+
+def test_bitmap_tick_label_preserves_its_decimal_and_rejects_partial_groups():
+    import numpy as np
+
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open() as doc:
+        page = doc.new_page(width=100, height=100)
+        page.insert_text((10, 80), "5", fontname="helv", fontsize=60)
+        pix = page.get_pixmap(colorspace=fitz.csGRAY)
+        assert _digit(np.frombuffer(pix.samples, np.uint8).reshape(100, 100) < 128) == "5"
+
+    zero = Glyph("0", (10, 20, 13.3, 25.3))
+    dot = Glyph(".", (14, 24.5, 15, 25.2))
+    five = Glyph("5", (16, 20, 19.3, 25.3))
+    label = _number_span([zero, dot, five], "Mask")
+    assert "".join(char["c"] for char in label["chars"]) == "0.5"
+    assert label["bbox"] == (10, 20, 19.3, 25.3)
+    minus = Glyph("-", (7, 22.5, 9, 23.3))
+    negative = _number_span([minus, five], "Mask")
+    assert negative is None  # This digit is too far from the minus.
+    negative = _number_span([minus, zero, dot, five], "Mask")
+    assert "".join(char["c"] for char in negative["chars"]) == "-0.5"
+    assert _number_span([zero, dot, None], "Mask") is None
+    assert _number_span([zero, dot, Glyph("5", (16, 29, 19.3, 34.3))], "Mask") is None
 
 
 def test_tex_picture_font_spans_do_not_consume_their_labels(monkeypatch):
