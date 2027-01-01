@@ -139,8 +139,44 @@ def test_zero_advance_type3_masks_do_not_replace_native_text():
             return {"blocks": [{"type": 0, "bbox": mixed["bbox"], "lines": [mask_only, mixed]}]}
 
     page = Page()
-    assert pdf_glyphs.image_mask_fonts(page) == {"Mask"}
+    assert pdf_glyphs.drawing_fonts(page) == {"Mask"}
     block, = pdf_glyphs.text_blocks(page, 0)
     line, = block["lines"]
     assert [span["text"] for span in line["spans"]] == ["01"]
     assert block["bbox"] == line["bbox"] == (22, 20, 31, 30)
+
+
+def test_tex_picture_font_spans_do_not_consume_their_labels(monkeypatch):
+    class Page:
+        def __init__(self):
+            self.parent = self
+
+        def get_fonts(self, *, full):
+            return [(6, "cff", "Type1", "ABCDEF+LINE10"), (7, "cff", "Type1", "LINEW10"),
+                    (8, "cff", "Type1", "LCIRCLE10"), (9, "cff", "Type1", "CMR10")]
+
+        def xref_get_key(self, xref, key):
+            assert key == "ToUnicode"
+            return ("xref", "10 0 R") if xref == 8 else ("null", "null")
+
+        def extract_font(self, xref):
+            return "", "cff", "Type1", xref
+
+        def get_text(self, mode, *, flags):
+            spans = [
+                {"font": "LINE10", "text": "\x01\ufffd", "bbox": (10, 20, 18, 30)},
+                {"font": "CMR10", "text": "0", "bbox": (22, 20, 31, 30)},
+                {"font": "LINEW10", "text": "A", "bbox": (35, 20, 44, 30)},
+                {"font": "LCIRCLE10", "text": "B", "bbox": (49, 20, 58, 30)},
+            ]
+            line = {"bbox": (10, 20, 58, 30), "spans": spans}
+            return {"blocks": [{"type": 0, "bbox": line["bbox"], "lines": [line]}]}
+
+    monkeypatch.setattr(pdf_glyphs.fitz, "Font", lambda fontbuffer: SimpleNamespace(glyph_count=2, this=fontbuffer))
+    monkeypatch.setattr(pdf_glyphs.fitz.mupdf, "fz_get_glyph_name2", lambda font, gid: "a14" if font == 6 else "A")
+    page = Page()
+    assert pdf_glyphs.drawing_fonts(page) == {"LINE10"}
+    block, = pdf_glyphs.text_blocks(page, 0)
+    line, = block["lines"]
+    assert [span["text"] for span in line["spans"]] == ["0", "A", "B"]
+    assert block["bbox"] == line["bbox"] == (22, 20, 58, 30)

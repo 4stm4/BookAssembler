@@ -31,6 +31,19 @@ def test_ruled_table_keeps_labels_over_image_masks():
     assert extract._ruled_table_text(table, labels, [fitz.Rect(30, 5, 31, 6)]) == native
 
 
+def test_spurious_grid_repeatedly_cuts_whole_diagram_labels():
+    table = SimpleNamespace(rows=[SimpleNamespace(bbox=(0, top, 40, top + 10),
+                                                  cells=[(0, top, 20, top + 10), (20, top, 40, top + 10)])
+                                  for top in (0, 12, 24)])
+    word_boxes = [(13, 2, 27, 8), (11, 14, 29, 20)]
+    assert extract._table_splits_labels(table, word_boxes)
+    assert not extract._table_splits_labels(table, [(13, 2, 27, 8)])
+
+    # Independently positioned words provide affirmative column evidence.
+    word_boxes.extend([(5, 26, 12, 32), (24, 26, 31, 32)])
+    assert not extract._table_splits_labels(table, word_boxes)
+
+
 def test_unreadable_pdf_region_preserves_the_rest_of_the_page(tmp_path, monkeypatch):
     source = tmp_path / "hybrid.pdf"
     with fitz.open() as pdf:

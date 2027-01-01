@@ -9,7 +9,7 @@ import json
 import os
 import re
 import subprocess
-from collections import defaultdict
+from collections import Counter, defaultdict
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
@@ -22,7 +22,7 @@ import pymupdf as fitz
 
 from src.adapters.djvu_adapter import djvu_page_count, djvu_render_pdf, hidden_blocks
 from src.adapters.pdf_adapter import PdfSourceAdapter
-from src.adapters.pdf_glyphs import damaged_text, image_mask_fonts
+from src.adapters.pdf_glyphs import damaged_text, drawing_fonts
 from src.analyzers import create_default_pipeline
 from src.analyzers.access import block_text, lines, page_of, positioned_text
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
@@ -999,6 +999,24 @@ def _ruled_table_text(table, lines: list, masks: list[fitz.Rect]) -> list[list[s
     return [[cell_text(cell) if cell is not None else None for cell in row.cells] for row in table.rows]
 
 
+def _table_splits_labels(table, words: list[tuple]) -> bool:
+    cuts: Counter[float] = Counter()
+    supported = set()
+    for row in table.rows:
+        positioned = [(x0, x1) for x0, y0, x1, y1 in words if row.bbox[1] <= (y0 + y1) / 2 < row.bbox[3]]
+        for left, right in zip(row.cells, row.cells[1:]):
+            if left is None or right is None or abs(left[2] - right[0]) > .5:
+                continue
+            edge = left[2]
+            key = round(edge, 1)
+            if any(x0 + 1 < edge < x1 - 1 for x0, x1 in positioned):
+                cuts[key] += 1
+            elif (any(left[0] <= (x0 + x1) / 2 < edge for x0, x1 in positioned)
+                  and any(edge <= (x0 + x1) / 2 < right[2] for x0, x1 in positioned)):
+                supported.add(key)
+    return any(count >= 2 and edge not in supported for edge, count in cuts.items())
+
+
 class CorpusRuledTables(BaseAnalyzer):
     """Recover simple native ruled grids that the KRM table analyzer left as prose."""
 
@@ -1019,8 +1037,8 @@ class CorpusRuledTables(BaseAnalyzer):
             existing = [node.visual_layout.bounding_box for node in walk(doc)
                         if isinstance(node, TableBlock) and node.visual_layout and not node.is_tombstoned]
             text_lines, masks = [], []
-            if graphics := image_mask_fonts(page):
-                # The table extractor can see masks from a clipped drawing
+            if graphics := drawing_fonts(page):
+                # The table extractor can see glyphs from a clipped drawing
                 # even when PyMuPDF omits them from the raw text dictionary.
                 masks = [fitz.Rect(span["bbox"]) for span in page.get_texttrace() if span["font"] in graphics]
                 flags = fitz.TEXT_PRESERVE_LIGATURES | fitz.TEXT_PRESERVE_WHITESPACE
@@ -1042,7 +1060,14 @@ class CorpusRuledTables(BaseAnalyzer):
                           for coordinate, size in zip(box, (page.rect.width, page.rect.height) * 2, strict=True)]
                 return NormalizedRect(*values)
 
-            for table in page.find_tables(strategy="lines_strict").tables:
+            tables = page.find_tables(strategy="lines_strict").tables
+            if not tables:
+                return
+            words = [word[:4] for word in page.get_text("words")
+                     if not damaged_text(word[4]) and any(char.isalnum() for char in word[4])]
+            for table in tables:
+                if _table_splits_labels(table, words):
+                    continue
                 values = _ruled_table_text(table, text_lines, masks)
                 if table.row_count < 2 or table.col_count < 2 or sum(bool(text) for row in values for text in row) < 4:
                     continue

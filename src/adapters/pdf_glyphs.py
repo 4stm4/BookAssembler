@@ -8,6 +8,8 @@ import pymupdf as fitz
 
 
 _MATH_FONT = re.compile(r"CM(?:EX|SY)\d+(?:~[0-9a-f]+)?\Z", re.I)
+_PICTURE_FONT = re.compile(r"(?:LINE|LCIRCLE)W?10(?:~[0-9a-f]+)?\Z", re.I)
+_ANONYMOUS_GLYPH = re.compile(r"a\d+\Z")
 _SIZES = re.compile(r"(?:bigg?|display|text)\Z", re.I)
 _CHAR_PROC = re.compile(r"/a\d+\s+(\d+)\s+0\s+R\s*")
 _PDF_NUMBER = rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
@@ -62,13 +64,35 @@ def _draws_image_masks(document, xref: int) -> bool:
     return painted >= 2
 
 
-def image_mask_fonts(page) -> set[str]:
-    """Identify anonymous Type 3 fonts used as image-mask drawing instructions."""
+def _draws_tex_picture(document, xref: int) -> bool:
+    if document.xref_get_key(xref, "ToUnicode")[0] != "null":
+        return False
+    try:
+        font = fitz.Font(fontbuffer=document.extract_font(xref)[3])
+    except (ValueError, RuntimeError):
+        return False
+    return font.glyph_count > 1 and all(
+        _ANONYMOUS_GLYPH.fullmatch(fitz.mupdf.fz_get_glyph_name2(font.this, glyph) or "")
+        for glyph in range(1, font.glyph_count)
+    )
+
+
+def drawing_fonts(page) -> set[str]:
+    """Identify embedded fonts whose glyphs are PDF drawing instructions."""
     resources = defaultdict(set)
-    for xref, _, kind, base, *_ in page.get_fonts(full=True):
-        resources[base.split("+", 1)[-1]].add((xref, kind))
-    return {name for name, fonts in resources.items() if len(fonts) == 1
-            for xref, kind in fonts if kind == "Type3" and _draws_image_masks(page.parent, xref)}
+    for xref, extension, kind, base, *_ in page.get_fonts(full=True):
+        resources[base.split("+", 1)[-1]].add((xref, extension, kind))
+    graphics = set()
+    for name, fonts in resources.items():
+        if len(fonts) != 1:
+            continue
+        xref, extension, kind = next(iter(fonts))
+        if kind == "Type3" and _draws_image_masks(page.parent, xref):
+            graphics.add(name)
+        elif (kind == "Type1" and extension in {"cff", "pfa", "pfb"} and _PICTURE_FONT.fullmatch(name)
+              and _draws_tex_picture(page.parent, xref)):
+            graphics.add(name)
+    return graphics
 
 
 def _span_bounds(items):
@@ -76,7 +100,7 @@ def _span_bounds(items):
     return min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)
 
 
-def _omit_image_masks(blocks: list[dict], fonts: set[str]) -> list[dict]:
+def _omit_drawing_spans(blocks: list[dict], fonts: set[str]) -> list[dict]:
     if not fonts:
         return blocks
     clean = []
@@ -132,15 +156,15 @@ def _recover_names(page) -> dict:
 
 
 def text_blocks(page, flags: int) -> list[dict]:
-    graphics = image_mask_fonts(page)
-    blocks = _omit_image_masks(page.get_text("dict", flags=flags)["blocks"], graphics)
+    graphics = drawing_fonts(page)
+    blocks = _omit_drawing_spans(page.get_text("dict", flags=flags)["blocks"], graphics)
     if not any(damaged_text(span["text"]) for block in blocks for line in block.get("lines", ())
                for span in line["spans"] if _MATH_FONT.fullmatch(span["font"])):
         return blocks
     replacements = _recover_names(page)
     if not replacements:
         return blocks
-    blocks = _omit_image_masks(page.get_text("rawdict", flags=flags)["blocks"], graphics)
+    blocks = _omit_drawing_spans(page.get_text("rawdict", flags=flags)["blocks"], graphics)
     for block in blocks:
         for line in block.get("lines", ()):
             for span in line["spans"]:
