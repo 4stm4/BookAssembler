@@ -111,6 +111,50 @@ def test_named_math_glyph_is_recovered_at_its_own_position(monkeypatch):
     assert pdf_glyphs.text_blocks(Page(), 0)[0]["lines"][0]["spans"][0]["text"] == "∑\ufffd"
 
 
+def test_same_named_math_fonts_must_agree_on_the_glyph_at_that_index(monkeypatch):
+    origin = (10, 30)
+    page = SimpleNamespace(
+        parent=SimpleNamespace(extract_font=lambda xref: ("CMEX10", "pfa", "Type1", bytes([xref]))),
+        get_fonts=lambda **_: [(11, "pfa", "Type1", "AAAAAA+CMEX10"), (12, "pfa", "Type1", "BBBBBB+CMEX10")],
+        get_texttrace=lambda: [{"font": "CMEX10", "size": 10, "chars": [(0xfffd, 1, origin, ())]}],
+    )
+    monkeypatch.setattr(pdf_glyphs.fitz, "Font", lambda fontbuffer: SimpleNamespace(glyph_count=2, this=fontbuffer[0]))
+    names = {11: "summationdisplay", 12: "summationtext"}
+    monkeypatch.setattr(pdf_glyphs.fitz.mupdf, "fz_get_glyph_name2", lambda font, _: names[font])
+    assert pdf_glyphs._recover_names(page) == {("CMEX10", origin, "\ufffd"): ("summation", 10)}
+
+    names[12] = "productdisplay"
+    assert pdf_glyphs._recover_names(page) == {}
+
+
+def test_complete_math_glyphs_merge_without_consuming_adjacent_text():
+    lines, names = [], {}
+
+    def append(x, y, name, text="\ufffd", font="CMEX10"):
+        box = (x, y, x + 4.5, y + 5)
+        origin = (x, y)
+        span = {"font": font, "bbox": box, "chars": [{"c": text, "origin": origin, "bbox": box}]}
+        lines.append({"bbox": box, "spans": [span]})
+        if name:
+            names[font, origin, text] = name, 10
+
+    for y, name in zip((10, 16, 22, 28), ("radicaltp", "radicalvertex", "radicalvertex", "radicalbt"), strict=True):
+        append(10, y, name)
+    append(4, 19, None, "3", "CMR10")
+    for x, y, name in zip((30, 40, 44.5, 54.5), (50.00006, 50, 50, 50),
+                          pdf_glyphs._OVERBRACE_PARTS, strict=True):
+        append(x, y, name)
+    append(36, 45, None, "label", "CMR10")
+    append(70, 56, "radicaltp")
+    append(70, 62, "radicalvertex")
+
+    result, = pdf_glyphs._apply_math_names([{"bbox": (0, 10, 75, 67), "lines": lines}], names)
+    spans = [span for line in result["lines"] for span in line["spans"]]
+    assert [span["text"] for span in spans] == ["√", "3", "⏞", "label", "\ufffd", "\ufffd"]
+    assert spans[0]["bbox"] == (10, 10, 14.5, 33)
+    assert spans[2]["bbox"] == pytest.approx((30, 50, 59, 55.00006))
+
+
 def test_zero_advance_type3_masks_do_not_replace_native_text():
     class Page:
         def __init__(self):

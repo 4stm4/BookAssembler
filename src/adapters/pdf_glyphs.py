@@ -123,36 +123,138 @@ def _omit_drawing_spans(blocks: list[dict], fonts: set[str]) -> list[dict]:
     return clean
 
 
-def _recover_names(page) -> dict:
-    xrefs = defaultdict(set)
+_GlyphKey = tuple[str, tuple[float, float], str]
+_RADICAL_PARTS = {"radicaltp": "T", "radicalvertex": "V", "radicalbt": "B"}
+_OVERBRACE_PARTS = {"bracehtipdownleft": "L", "bracehtipupright": "U",
+                    "bracehtipupleft": "V", "bracehtipdownright": "R"}
+
+
+def _recover_names(page) -> dict[_GlyphKey, tuple[str, float]]:
+    resources = defaultdict(set)
     for xref, extension, kind, base, *_ in page.get_fonts(full=True):
         name = base.split("+", 1)[-1]
-        if kind == "Type1" and extension in {"cff", "pfa", "pfb"} and _MATH_FONT.fullmatch(name):
-            xrefs[name].add(xref)
-    if not xrefs:
+        if _MATH_FONT.fullmatch(name):
+            resources[name].add((xref, extension, kind))
+    if not resources:
         return {}
 
     fonts = {}
+    glyph_names = {}
     values = defaultdict(set)
     for span in page.get_texttrace():
         name = span["font"]
-        if len(xrefs.get(name, ())) != 1:
+        if name not in resources:
+            continue
+        if name not in fonts:
+            try:
+                fonts[name] = [fitz.Font(fontbuffer=page.parent.extract_font(xref)[3])
+                               for xref, extension, kind in resources[name]
+                               if kind == "Type1" and extension in {"cff", "pfa", "pfb"}]
+            except (ValueError, RuntimeError):
+                fonts[name] = []
+        if len(fonts[name]) != len(resources[name]):
             continue
         for code, glyph, origin, _ in span["chars"]:
             char = chr(code)
             if not damaged_text(char):
                 continue
-            if name not in fonts:
-                try:
-                    fonts[name] = fitz.Font(fontbuffer=page.parent.extract_font(next(iter(xrefs[name])))[3])
-                except (ValueError, RuntimeError):
-                    fonts[name] = None
-            font = fonts[name]
-            if font is not None and 0 < glyph < font.glyph_count:
-                glyph_name = fitz.mupdf.fz_get_glyph_name2(font.this, glyph)
-                replacement = _MATH_NAMES.get(_SIZES.sub("", glyph_name)) if glyph_name else None
-                values[name, origin, char].add(replacement)
+            key = name, glyph
+            if key not in glyph_names:
+                # The text trace contains a PostScript name and a glyph index,
+                # but cannot identify which same-named resource drew it.
+                names = {_SIZES.sub("", fitz.mupdf.fz_get_glyph_name2(font.this, glyph) or "")
+                         if 0 < glyph < font.glyph_count else "" for font in fonts[name]}
+                glyph_names[key] = next(iter(names)) if len(names) == 1 and "" not in names else None
+            resolved = glyph_names[key]
+            values[name, origin, char].add((resolved, span.get("size", 0)) if resolved else None)
     return {key: next(iter(matches)) for key, matches in values.items() if len(matches) == 1 and None not in matches}
+
+
+def _composite_math(names):
+    radicals = defaultdict(list)
+    overbraces = defaultdict(list)
+    for key, (name, size) in names.items():
+        font, (x, y), _ = key
+        if size > 0 and name in _RADICAL_PARTS:
+            radicals[font, x, size].append((y, _RADICAL_PARTS[name], key))
+        elif size > 0 and name in _OVERBRACE_PARTS:
+            overbraces[font, size].append((y, x, _OVERBRACE_PARTS[name], key))
+
+    for (_, _, size), parts in radicals.items():
+        parts.sort()
+        for match in re.finditer(r"TV*B", "".join(part[1] for part in parts)):
+            group = parts[match.start():match.end()]
+            if all(.4 * size <= b[0] - a[0] <= .8 * size for a, b in zip(group, group[1:])):
+                # The last stem sits on the row of the operand. The bottom
+                # hook often shares a source line with the denominator.
+                yield "√", group[-2][2], [part[2] for part in group]
+
+    for (_, size), parts in overbraces.items():
+        rows = []
+        for part in sorted(parts):
+            if not rows or part[0] - rows[-1][0][0] > .02 * size:
+                rows.append([])
+            rows[-1].append(part)
+        for row in rows:
+            by_x = sorted((x, kind, key) for _, x, kind, key in row)
+            for match in re.finditer("LUVR", "".join(part[1] for part in by_x)):
+                left, middle_left, middle_right, right = by_x[match.start():match.end()]
+                if (.35 * size < middle_right[0] - middle_left[0] < .55 * size
+                        and abs((middle_left[0] - left[0]) - (right[0] - middle_right[0])) < .1 * size):
+                    yield "⏞", middle_left[2], [part[2] for part in (left, middle_left, middle_right, right)]
+
+
+def _apply_math_names(blocks: list[dict], names) -> list[dict]:
+    chars = {(span["font"], char["origin"], char["c"]): char for block in blocks for line in block.get("lines", ())
+             for span in line["spans"] for char in span["chars"] if damaged_text(char["c"])}
+    names = {key: value for key, value in names.items() if key in chars}
+    composites = {}
+    for text, anchor, keys in _composite_math(names):
+        composites.update((key, ("", None)) for key in keys)
+        composites[anchor] = text, _span_bounds([chars[key] for key in keys])
+
+    def restore_span(span):
+        letters = []
+        geometry_changed = False
+        for char in span.pop("chars"):
+            key = span["font"], char["origin"], char["c"]
+            if key in composites:
+                geometry_changed = True
+                text, box = composites[key]
+                if text:
+                    letters.append({"c": text, "bbox": box})
+            else:
+                value = _MATH_NAMES.get(names[key][0], char["c"]) if key in names else char["c"]
+                letters.append({**char, "c": value})
+        if geometry_changed and not letters:
+            return False
+        span["text"] = "".join(char["c"] for char in letters)
+        if geometry_changed:
+            span["bbox"] = _span_bounds(letters)
+        return True
+
+    clean = []
+    for block in blocks:
+        if "lines" not in block:
+            clean.append(block)
+            continue
+        original = [line.get("bbox") for line in block["lines"]]
+        lines = []
+        for line in block["lines"]:
+            before = [span.get("bbox") for span in line["spans"]]
+            spans = [span for span in line["spans"] if restore_span(span)]
+            if not spans:
+                continue
+            line["spans"] = spans
+            if before != [span.get("bbox") for span in spans]:
+                line["bbox"] = _span_bounds(spans)
+            lines.append(line)
+        if lines:
+            if [line.get("bbox") for line in lines] != original:
+                block["bbox"] = _span_bounds(lines)
+            block["lines"] = lines
+            clean.append(block)
+    return clean
 
 
 def text_blocks(page, flags: int) -> list[dict]:
@@ -161,13 +263,8 @@ def text_blocks(page, flags: int) -> list[dict]:
     if not any(damaged_text(span["text"]) for block in blocks for line in block.get("lines", ())
                for span in line["spans"] if _MATH_FONT.fullmatch(span["font"])):
         return blocks
-    replacements = _recover_names(page)
-    if not replacements:
+    names = _recover_names(page)
+    if not names:
         return blocks
     blocks = _omit_drawing_spans(page.get_text("rawdict", flags=flags)["blocks"], graphics)
-    for block in blocks:
-        for line in block.get("lines", ()):
-            for span in line["spans"]:
-                span["text"] = "".join(replacements.get((span["font"], char["origin"], char["c"]), char["c"])
-                                       for char in span.pop("chars"))
-    return blocks
+    return _apply_math_names(blocks, names)
