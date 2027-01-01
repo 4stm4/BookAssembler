@@ -35,6 +35,34 @@ def _texts(raw: bytes):
     ]
 
 
+def test_native_math_reads_lowered_glyphs_and_compact_set_operators():
+    def span(text, y, size, font):
+        return {"text": text, "size": size, "font": font, "origin": (10, y)}
+
+    line = {"spans": [span("q", 20, 10, "CMMI10"), span("7", 22, 7, "CMR7")]}
+    assert pdf_glyphs.native_math_line(line) == ("q_7", "q₇")
+    line = {"spans": [span("T = V ∩B", 20, 9, "CMSY9")]}
+    assert pdf_glyphs.native_math_line(line) == ("T = V∩B", "T = V∩B")
+    line = {"spans": [span("K(a;[TAG];b)", 20, 9, "Times")]}
+    assert pdf_glyphs.native_math_line(line) == ("K(a; [TAG]; b)", "K(a; [TAG]; b)")
+    assert pdf_glyphs.native_math_line({"spans": [span("Standard text with V ∩ B", 20, 9, "CMR9")]}) is None
+
+
+def test_native_pdf_excludes_transparent_microtext_but_retains_visible_neighbors():
+    fitz = pytest.importorskip("pymupdf")
+
+    def draw(page):
+        page.insert_text((30, 60), "Visible text", fontsize=10)
+        page.insert_text((58, 60), "invisible anchor", fontsize=.3, fill_opacity=0)
+        page.insert_text((30, 79), "Tiny print", fontsize=.7)
+
+    doc = PdfSourceAdapter().parse(io.BytesIO(_pdf(draw)), "file://t.pdf", {"recover_pdf_glyphs": True})
+    reading = " ".join(s.text for block in doc.root_containers[0].children
+                       for inline in getattr(block, "inlines", []) for s in inline.spans)
+    assert "Visible text" in reading and "Tiny print" in reading
+    assert "invisible anchor" not in reading
+
+
 def test_spaces_written_as_their_own_spans_are_kept():
     """One span per word, the space between in a different font — so the
     space is a span of its own, as TeX output often has it."""

@@ -630,7 +630,8 @@ def reprocessed_evidence(page):
                     previous_line = positioned[-1]
         reason = None if candidates else "FIGURE_REQUIRED" if figure_dependent else "OCR_MISSING_REGION"
         evidence = candidates or figure_dependent
-        if regional and region and not evidence:
+        native_reference = anchor["refs"][0].get("extraction_method") == "pdf_text_layer"
+        if (regional or native_reference) and region and not evidence:
             text, methods = _preserved_pdf_reading(page, region)
             if text:
                 yield {**anchor, "reason": None, "text": text, "source_text": text,

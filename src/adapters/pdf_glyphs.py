@@ -34,6 +34,76 @@ def damaged_text(text: str) -> bool:
                for char in text)
 
 
+def native_math_line(line):
+    """Read mathematical typography without treating a lowered glyph as baseline text."""
+    spans = [span for span in line.get("spans", ()) if span.get("text")]
+    if not spans or line.get("dir", (1, 0))[0] < .99:
+        return None
+    original = "".join(span["text"] for span in spans).strip()
+    if not original or re.search(r"[A-Za-z]{2,}\s+[A-Za-z]{2,}", original):
+        return None
+    has_math_font = any(re.match(r"CM(?:MI|SY|EX)", span.get("font", ""), re.I) for span in spans)
+    latex, reading, lowered = "", "", ""
+
+    def append_script(value):
+        syntax = "_" + (value if len(value) == 1 else "{" + value + "}")
+        printed = value.translate(str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")) if value.isascii() and value.isdigit() else syntax
+        return syntax, printed
+
+    if has_math_font and all("origin" in span and "size" in span for span in spans):
+        size = max(span["size"] for span in spans if span["text"].strip())
+        baseline = next(span["origin"][1] for span in spans if span["size"] >= .93 * size and span["text"].strip())
+        for span in spans:
+            value = span["text"]
+            if (latex and latex[-1].isalnum() and re.fullmatch(r"[\w−-]+", value)
+                    and span["size"] <= .88 * size and .075 * size <= span["origin"][1] - baseline <= .48 * size):
+                lowered += value
+                continue
+            if lowered:
+                syntax, printed = append_script(lowered)
+                latex += syntax
+                reading += printed
+                lowered = ""
+            latex += value
+            reading += value
+        if lowered:
+            syntax, printed = append_script(lowered)
+            latex += syntax
+            reading += printed
+    else:
+        latex = reading = original
+
+    def space_operators(text):
+        text = re.sub(r"(?<=\w)\s*([⊂⊆⊃⊇∪∩])\s*(?=\w)", r"\1", text)
+        if re.search(r"\w+\([^()]*;[^()]*\)", text):
+            text = re.sub(r";\s*(?=[\w\[])", "; ", text)
+        return text.strip()
+
+    latex, reading = map(space_operators, (latex, reading))
+    return (latex, reading) if reading != original else None
+
+
+def _drop_invisible_microtext(blocks):
+    """A tiny, completely transparent PDF destination has no visible reading."""
+    filtered = []
+    for block in blocks:
+        if "lines" not in block:
+            filtered.append(block)
+            continue
+        lines = []
+        for line in block["lines"]:
+            spans = [span for span in line["spans"]
+                     if not (0 < span.get("size", 0) < 1 and span.get("alpha") == 0)]
+            if spans:
+                lines.append(line if len(spans) == len(line["spans"])
+                             else {**line, "spans": spans, "bbox": _span_bounds(spans)})
+        if lines:
+            filtered.append(block if len(lines) == len(block["lines"]) and all(
+                first is second for first, second in zip(lines, block["lines"], strict=True)
+            ) else {**block, "lines": lines, "bbox": _span_bounds(lines)})
+    return filtered
+
+
 def _draws_image_masks(document, xref: int) -> bool:
     if document.xref_get_key(xref, "ToUnicode")[0] != "null":
         return False
@@ -258,7 +328,7 @@ def _apply_math_names(blocks: list[dict], names) -> list[dict]:
 
 def text_blocks(page, flags: int) -> list[dict]:
     graphics = drawing_fonts(page)
-    blocks = _omit_drawing_spans(page.get_text("dict", flags=flags)["blocks"], graphics)
+    blocks = _drop_invisible_microtext(_omit_drawing_spans(page.get_text("dict", flags=flags)["blocks"], graphics))
     math_needed = any(damaged_text(span["text"]) for block in blocks for line in block.get("lines", ())
                       for span in line["spans"] if _MATH_FONT.fullmatch(span["font"]))
     bitmap = recover_bitmap_text(page, graphics)
@@ -268,4 +338,4 @@ def text_blocks(page, flags: int) -> list[dict]:
     raw = page.get_text("rawdict", flags=flags)["blocks"]
     if bitmap:
         raw = bitmap.apply(raw)
-    return _apply_math_names(_omit_drawing_spans(raw, graphics), names)
+    return _drop_invisible_microtext(_apply_math_names(_omit_drawing_spans(raw, graphics), names))

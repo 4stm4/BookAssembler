@@ -52,6 +52,22 @@ def test_region_uses_preserved_pdf_baseline_without_copying_gold_or_neighboring_
     assert measured["text"] == "-1 0"
 
 
+def test_reprocessed_native_reference_can_read_a_line_owned_by_a_merged_neighbor():
+    bbox = [20000, 85000, 420000, 98000]
+    anchor = {"unit_id": "original-line", "refs": [{"bbox": bbox, "extraction_method": "pdf_text_layer"}],
+              "gold": {"reviewer": "independent", "text": "Earlier transcription"}}
+    neighbor = {"unit_id": "merged", "refs": [{"bbox": [20000, 74000, 420000, 101000]}],
+                "gold": {"reviewer": "independent", "text": "A different assessed block"}, "transforms": []}
+    page = {"units": [neighbor], "reprocessed_gold": [anchor], "pdf_assessment_lines": [
+        {"bbox": [20000, 74000, 420000, 85000], "text": "Outside the frame", "method": "pdf_text_layer"},
+        {"bbox": bbox, "text": "Actual printed line", "method": "pdf_text_layer"},
+    ]}
+    measured, = reprocessed_evidence(page)
+    assert measured["reason"] is None
+    assert measured["text"] == "Actual printed line"
+    assert measured["source_methods"] == ["pdf_text_layer"]
+
+
 def test_diagram_ocr_removes_connectors_and_keeps_text_on_shaded_nodes():
     gray = np.full((340, 600), 255, dtype=np.uint8)
     cv2.rectangle(gray, (60, 180), (540, 275), 205, cv2.FILLED)

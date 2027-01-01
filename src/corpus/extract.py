@@ -1176,9 +1176,11 @@ def _node_text(node) -> tuple[str, str]:
             return "heading", node.title or ""
         return "container", ""
     if isinstance(node, FormulaBlock):
-        numbered = (node.metadata or {}).get("extraction_method") == "pdf_numbered_math"
+        metadata = node.metadata or {}
+        numbered = metadata.get("extraction_method") == "pdf_numbered_math"
         suffix = f"   ({node.formula_number})" if numbered and node.formula_number else ""
-        return "formula", node.latex_expression + suffix
+        reading = metadata.get("pdf_formula_reading") if not node.formula_number else None
+        return "formula", (reading or node.latex_expression) + suffix
     if isinstance(node, TableBlock):
         if (node.metadata or {}).get("extraction_method") == "scan_ruled_table" and all(
             isinstance(cell.metadata.get("grid_col"), int) and 0 <= cell.metadata["grid_col"] < node.column_count

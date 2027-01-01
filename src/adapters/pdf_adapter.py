@@ -29,7 +29,7 @@ from src.adapters.base import (
     SourceAdapterParseError,
 )
 from src.adapters._shared import fallback_title
-from src.adapters.pdf_glyphs import text_blocks
+from src.adapters.pdf_glyphs import native_math_line, text_blocks
 from src.artifacts.store import sha256_file
 from src.krm.identity import derive_source_id
 from src.krm.models import (
@@ -575,6 +575,8 @@ class PdfSourceAdapter(BaseSourceAdapter):
                             classification_confidence=INITIAL_CLASSIFICATION_CONFIDENCE,
                             confidence_score=min(ext_conf, INITIAL_CLASSIFICATION_CONFIDENCE),
                         )
+                        if opts.get("recover_pdf_glyphs") and len(lines) == 1 and (math := native_math_line(lines[0])):
+                            para.metadata["pdf_formula_latex"], para.metadata["pdf_formula_reading"] = math
                         current_container.children.append(para)
 
                 if not page_has_text:

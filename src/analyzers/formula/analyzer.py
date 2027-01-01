@@ -1,5 +1,7 @@
 """formula: The analyzer itself: orchestration and KRM writes."""
 
+import re
+
 from src.analyzers.access import block_text, positioned_text
 from typing import Any, Dict, List, Optional, Tuple
 from src.analyzers.base import (
@@ -73,14 +75,18 @@ class FormulaDetectorAnalyzer(BaseAnalyzer):
                 new_children.append(child)
                 continue
 
+            if not scan_display and re.match(r"^[^\W\d_]\s+(?:is|are)\s+(?:a|an|the)\b", text, re.I):
+                new_children.append(child)
+                continue
             math_font = _math_font(child)
             font_role_math = metadata.get("font_role") == "math"
-            heuristic = _looks_like_formula(block_text(child)) and not _has_ocr_column_rules(child)
+            heuristic = (_looks_like_formula(block_text(child)) or
+                         metadata.get("pdf_formula_latex") is not None) and not _has_ocr_column_rules(child)
             if not (math_font or heuristic or font_role_math or scan_display):
                 new_children.append(child)
                 continue
 
-            body_text, number = _extract_formula_number(text)
+            body_text, number = _extract_formula_number(metadata.get("pdf_formula_latex") or text)
             formula = FormulaBlock(
                 latex_expression=body_text.strip(),
                 is_numbered=number is not None,
