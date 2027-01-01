@@ -7,10 +7,13 @@ Two ways it used to lose text, both measured on the TOC test books:
     line and every Cyrillic paragraph without a Latin word went with it.
 """
 import io
+from types import SimpleNamespace
 
 import pytest
 
 from src.adapters.pdf_adapter import PdfSourceAdapter
+from src.adapters import pdf_glyphs
+from src.krm.identity import derive_source_id
 
 
 def _pdf(draw) -> bytes:
@@ -59,3 +62,50 @@ def test_debris_is_emitted_for_an_analyzer_to_judge():
         page.insert_text((72, 100), ", 1IIIIiK,8I ,..i!C\"'-")
     texts = _texts(_pdf(draw))
     assert any("IIIIiK" in t for t in texts), texts
+
+
+def test_id_ordinals_use_the_same_precision_as_source_identity(monkeypatch):
+    fitz = pytest.importorskip("pymupdf")
+    raw = _pdf(lambda page: None)
+
+    def overlapping_blocks(page, mode, **kwargs):
+        def block(dx):
+            box = tuple(size * position for size, position in zip(
+                (page.rect.width, page.rect.height) * 2, (.125 + dx, .2, .250 + dx, .3), strict=True))
+            return {"type": 0, "bbox": box, "lines": [{"bbox": box, "spans": [
+                {"bbox": box, "text": "0", "font": "Courier", "size": 12},
+            ]}]}
+
+        return {"blocks": [block(0), block(0.0000001)]}
+
+    monkeypatch.setattr(fitz.Page, "get_text", overlapping_blocks)
+    source = "file://near-overlap.pdf"
+    doc = PdfSourceAdapter().parse(io.BytesIO(raw), source)
+    first, second = doc.root_containers[0].children
+    bounds = first.visual_layout.bounding_box
+    assert bounds != second.visual_layout.bounding_box
+    assert first.id == derive_source_id("code", source, 0, bounds, "0")
+    assert second.id == derive_source_id("code", source, 0, bounds, "0", ordinal=1)
+
+
+def test_named_math_glyph_is_recovered_at_its_own_position(monkeypatch):
+    class Page:
+        parent = SimpleNamespace(extract_font=lambda _xref: ("CMEX10", "cff", "Type1", b"font"))
+
+        def get_fonts(self, *, full):
+            return [(11, "cff", "Type1", "ABCDEF+CMEX10")]
+
+        def get_texttrace(self):
+            return [{"font": "CMEX10", "chars": [(0xfffd, 1, (10, 20), ()), (0xfffd, 0, (11, 20), ())]}]
+
+        def get_text(self, mode, *, flags):
+            font = {"font": "CMEX10"}
+            if mode == "dict":
+                font["text"] = "\ufffd\ufffd"
+            else:
+                font["chars"] = [{"origin": (x, 20), "c": "\ufffd"} for x in (10, 11)]
+            return {"blocks": [{"lines": [{"spans": [font]}]}]}
+
+    monkeypatch.setattr(pdf_glyphs.fitz, "Font", lambda **_: SimpleNamespace(glyph_count=2, this=None))
+    monkeypatch.setattr(pdf_glyphs.fitz.mupdf, "fz_get_glyph_name2", lambda _font, _glyph: "summationdisplay")
+    assert pdf_glyphs.text_blocks(Page(), 0)[0]["lines"][0]["spans"][0]["text"] == "∑\ufffd"

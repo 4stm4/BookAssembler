@@ -9,7 +9,7 @@ from src.analyzers._agent_batch import run_bounded
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
 from src.graph.knowledge_graph import KnowledgeGraph
 from src.graph.reading_graph import ReadingGraph
-from src.krm.identity import derive_source_id
+from src.krm.identity import derive_composite_id, derive_source_id
 from src.krm.models import (
     ContainerUnit,
     KnowledgeDocument,
@@ -270,6 +270,7 @@ class OCRAnalyzer(BaseAnalyzer):
             at = len(parent.children)
 
         made = []
+        existing_ids = {child.id for child in parent.children}
         base_prov = getattr(node, "provenance_info", None)
         groups = _group_ocr_lines(lines)
         for i, group in enumerate(groups):
@@ -312,11 +313,14 @@ class OCRAnalyzer(BaseAnalyzer):
                 )
             )
             joined_text = " ".join(texts)
+            block_id = derive_source_id("ocr-line", source_uri, page, bbox, joined_text, i)
+            if block_id in existing_ids:
+                block_id = derive_composite_id("ocr-region-line", node.id, block_id)
             # UnknownBlock: OCR recovers text, not its role — the same
             # classification analyzers that judge adapter-extracted text
             # judge this too (RFC 0002 §2, UnknownBlock).
             block = UnknownBlock(
-                id=derive_source_id("ocr-line", source_uri, page, bbox, joined_text, i),
+                id=block_id,
                 inlines=inlines,
                 parent_container_id=parent.id,
                 provenance_info=copy.deepcopy(base_prov) if base_prov is not None else None,

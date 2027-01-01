@@ -10,7 +10,7 @@ import pytest
 from src.corpus.inventory import canonical
 from src.corpus.profiles import DictionaryTokenizer, fit_tokenizer
 from src.corpus.reader import InvalidPackage, verify
-from src.corpus.release import export, leakage, prepare, publish
+from src.corpus.release import BlockedRelease, export, leakage, prepare, publish
 from src.corpus.text import longest_common_run
 
 
@@ -42,6 +42,22 @@ def test_T16_repeat_export_preserves_bytes(data):
     repeat.mkdir()
     assert export(repeat, "snapshot", prepared, {"status": "test"}, "test") == receipts
     assert (repeat / "train-only.zip").read_bytes() == (directory / "train-only.zip").read_bytes()
+
+
+def test_repeated_pdf_unit_at_same_location_has_one_source_index_entry(tmp_path):
+    original = unit("C", "N!", 3)
+    overlay = {**original, "refs": [{**original["refs"][0], "krm_id": "ocr-overlay"}]}
+    contents = [unit("A", "Река и берег.", 1), unit("B", "Лес и поле.", 2), original, overlay]
+    prepared = prepare(contents, profile="clm_v1", pinned=PINNED, seed=42, window=4)
+    receipts = export(tmp_path, "snapshot", prepared, {"status": "test"}, "test")
+    assert verify(tmp_path / "evaluator.zip", receipt_sha256=receipts["evaluator"]["sha256"])["rows"] == 1
+    assert [row["reason"] for row in prepared["exclusions"]] == ["DUPLICATE_SOURCE_UNIT"]
+    entry, = [row for row in prepared["sources"] if row["split"] == "test"]
+    assert entry["refs"] == original["refs"]
+
+    overlay["refs"][0]["bbox"] = [101, 2, 200, 200]
+    with pytest.raises(BlockedRelease, match="UNIT_ID_COLLISION"):
+        prepare(contents, profile="clm_v1", pinned=PINNED, seed=42, window=4)
 
 
 def test_T15_partial_write_never_becomes_a_release(data, monkeypatch):

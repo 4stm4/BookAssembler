@@ -22,6 +22,7 @@ import pymupdf as fitz
 
 from src.adapters.djvu_adapter import djvu_page_count, djvu_render_pdf, hidden_blocks
 from src.adapters.pdf_adapter import PdfSourceAdapter
+from src.adapters.pdf_glyphs import damaged_text
 from src.analyzers import create_default_pipeline
 from src.analyzers.access import block_text, lines, page_of, positioned_text
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
@@ -460,8 +461,11 @@ def _math_spread(path, page, region, lines, cut, *, equations=True, image_shape=
     return recognized, improved
 
 
-def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None = None) -> tuple[str, dict]:
-    image = _ocr_image(path, page, region, 2500, 3.4)
+def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None = None,
+               anchors: set[str] | None = None) -> tuple[str, dict]:
+    localized = anchors is not None
+    image = (_ocr_image(path, page, region, 1500, 6, scale_to_clip=True) if localized else
+             _ocr_image(path, page, region, 2500, 3.4))
     raw = image.samples
     # Check the darkest byte across all channels (in C via min) so faint scans
     # or thin strokes between stride-4 offsets are never dropped as blank.
@@ -471,11 +475,16 @@ def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None 
                "backend": "tesseract", "language": "rus+eng"}
     if region is not None:
         details["region"] = [region.x0, region.y0, region.x1, region.y1]
+    if localized:
+        details["localized"] = True
     if not ink:
         details["status"] = "blank"
         return "", details
+    if anchors == set():
+        return "", {**details, "status": "unreadable", "reason": "NO_TEXT_ANCHOR"}
     try:
-        result = subprocess.run(["tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm", "3", "tsv"],
+        result = subprocess.run(["tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm",
+                                 "6" if localized else "3", "tsv"],
                                 input=png, capture_output=True, timeout=90, check=True,
                                 env={**os.environ, "OMP_THREAD_LIMIT": "1"})
     except OSError as exc:
@@ -497,6 +506,14 @@ def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None 
                            "source_words": [{"text": row["text"],
                                              "bbox": _ocr_box((x, y, x + w, y + h), image.width, image.height)}
                                             for row, (x, y, w, h) in zip(entries, boxes, strict=True)]})
+    if localized:
+        # A crop has no page gutter, binding or page-scale table coordinates.
+        tokens = {token for line in recognized for token in re.findall(r"[^\W_]{2,}", line["text"].casefold())}
+        if not (tokens & anchors):
+            return "", {**details, "status": "unreadable", "reason": "TEXT_ANCHOR_NOT_FOUND"}
+        details["status"] = "recognized" if recognized else "unreadable"
+        details["raw_lines"] = recognized
+        return "\n".join(json.dumps(line, ensure_ascii=False) for line in recognized), details
     gray = np.frombuffer(raw, dtype=np.uint8).reshape(image.height, image.width)
     binding = shadowed_binding(recognized, gray)
     if binding is not None:
@@ -608,9 +625,11 @@ def _tesseract(path: str, page: int, region=None, *, vision: LocalVision | None 
 class CorpusOCR(OCRAnalyzer):
     """Use the existing OCR-to-KRM writer with a local OCR provider."""
 
-    def __init__(self, vision: LocalVision | None = None):
+    def __init__(self, vision: LocalVision | None = None, *, has_native_text: bool = False):
         super().__init__()
         self.vision = vision
+        self.has_native_text = has_native_text
+        self.unreadable_regions = []
 
     def run(self, doc, rg, kg, context=None):
         path = resolve_source_path(doc)
@@ -623,17 +642,26 @@ class CorpusOCR(OCRAnalyzer):
                     continue
                 index = page_of(node)
                 region = getattr(node.visual_layout, "bounding_box", None)
-                reply, details = (_tesseract(path, index, region, vision=self.vision) if self.vision else
-                                  _tesseract(path, index, region))
+                original = _node_text(node)[1]
+                localized = self.has_native_text and region is not None and damaged_text(original)
+                options = {"vision": self.vision} if self.vision else {}
+                if localized:
+                    options["anchors"] = set(re.findall(r"[^\W_]{2,}", original.casefold()))
+                reply, details = _tesseract(path, index, region, **options)
                 attempts.append(details)
-                if details["status"] == "blank":
+                if localized and details["status"] in {"blank", "unreadable"}:
+                    details["source_krm_id"] = node.id
+                    self.unreadable_regions.append(node)
+                    node.is_tombstoned = True
+                elif details["status"] == "blank":
                     node.is_tombstoned = True
                 elif reply:
                     uri = doc.source_uri or ""
-                    regions = spread_regions(details["raw_lines"], details["width"], details["height"],
-                                             binding=details.get("binding_cut"))
+                    regions = None if localized else spread_regions(
+                        details["raw_lines"], details["width"], details["height"], binding=details.get("binding_cut"))
                     if not regions or not self._replace_spread(node, parent, regions, uri):
-                        self._replace_positioned(node, parent, details["raw_lines"], uri)
+                        if not self._replace_positioned(node, parent, details["raw_lines"], uri):
+                            doc.metadata["ocr_missing_pages"] = [index + 1]
                 else:
                     doc.metadata["ocr_missing_pages"] = [index + 1]
         if attempts:
@@ -710,7 +738,8 @@ class CorpusCaptionedTables(BaseAnalyzer):
         self.numeric_vision = numeric_vision
 
     def run(self, doc, rg, kg, context=None):
-        attempts = [attempt for attempt in doc.metadata.get("corpus_ocr_attempts", []) if attempt.get("raw_lines")]
+        attempts = [attempt for attempt in doc.metadata.get("corpus_ocr_attempts", [])
+                    if attempt.get("raw_lines") and not attempt.get("localized")]
         if not attempts:
             return
         path = resolve_source_path(doc)
@@ -1121,7 +1150,8 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
     transform = page_view(source, fmt, index, view)
     uri = f"urn:sha256:{sha}#page={index}"
     with view.open("rb") as stream:
-        doc = PdfSourceAdapter().parse(stream, uri, {"max_pages": 1, "separate_positioned_runs": True})
+        doc = PdfSourceAdapter().parse(stream, uri, {"max_pages": 1, "separate_positioned_runs": True,
+                                                     "recover_pdf_glyphs": fmt == "pdf"})
     if fmt == "djvu":
         root = doc.root_containers[0]
         image = _ocr_image(str(view), 0, None, 2400, 8)
@@ -1133,13 +1163,18 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
                     node.visual_layout.page_or_screen_index = 0
         if embedded and all("\ufffd" not in block_text(block) for block in embedded):
             root.children = embedded
+    has_native_text = False
     for node in walk(doc):
-        if isinstance(node, UnknownBlock):
-            value = block_text(node)
-            if not value or "\ufffd" in value:
+        if isinstance(node, UnknownBlock) or fmt == "pdf" and isinstance(node, CodeBlock):
+            value = _node_text(node)[1]
+            needs_ocr = (not value or damaged_text(value)) if fmt == "pdf" else (not value or "\ufffd" in value)
+            if needs_ocr:
                 node.metadata = {**(node.metadata or {}), "needs_ocr": True}
+            elif fmt == "pdf" and any(char.isalnum() for char in value):
+                has_native_text = True
     before = {node.id: _node_text(node)[1] for node in walk(doc)}
-    analyzers = [CorpusOCR(vision) if isinstance(analyzer, OCRAnalyzer) else analyzer
+    corpus_ocr = CorpusOCR(vision, has_native_text=has_native_text)
+    analyzers = [corpus_ocr if isinstance(analyzer, OCRAnalyzer) else analyzer
                  for analyzer in create_default_pipeline() if analyzer.manifest.name not in LOCAL_ANALYZERS_EXCLUDED]
     ocr = next(i for i, analyzer in enumerate(analyzers) if isinstance(analyzer, CorpusOCR))
     analyzers.insert(ocr + 1, CorpusCaptionedTables(numeric_vision))
@@ -1164,6 +1199,7 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
     snapshot = digest([sha, index, "kae.corpus.krm.v2"])
     rows = []
     nodes = _reading_nodes(doc, rg)
+    unreadable_ids = {node.id for node in corpus_ocr.unreadable_regions}
     markers = {node.content[0].id: node.marker for node in nodes
                if isinstance(node, ListItemBlock) and node.marker and node.content}
     table_children = {part.id for table in nodes if isinstance(table, TableBlock) and not table.is_tombstoned
@@ -1171,7 +1207,8 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
     structural = (ContainerUnit, ParagraphBlock, FootnoteBlock, UnknownBlock, CodeBlock, FormulaBlock,
                   TableBlock, FigureBlock, EphemeraBlock, CaptionBlock, BlankPageBlock)
     for node in nodes:
-        if not isinstance(node, structural) or node.is_tombstoned or node.id in table_children:
+        unreadable = node.id in unreadable_ids
+        if not isinstance(node, structural) or (node.is_tombstoned and not unreadable) or node.id in table_children:
             continue
         role, text = _node_text(node)
         if marker := markers.get(node.id):
@@ -1185,11 +1222,13 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
         box = [round(getattr(rect, key) * 1_000_000) for key in ("x0", "y0", "x1", "y1")] if rect else None
         if role == "prose" and box and is_numbered_folio(value, box):
             role = "ephemera"
-        if not value or role in {"visual", "ephemera", "blank", "container", "structure"}:
+        if unreadable:
+            reason = "DAMAGED_TEXT"
+        elif not value or role in {"visual", "ephemera", "blank", "container", "structure"}:
             reason = {"visual": "VISUAL_ONLY", "ephemera": "EPHEMERA", "blank": "BLANK"}.get(role, "NO_TEXT")
         elif not box or not (box[0] < box[2] and box[1] < box[3]):
             reason = "SOURCE_GEOMETRY_MISSING"
-        elif "\ufffd" in value or "\x00" in value:
+        elif (fmt == "pdf" and damaged_text(value)) or "\ufffd" in value or "\x00" in value:
             reason = "DAMAGED_TEXT"
         elif _requires_figure(value):
             reason = "FIGURE_REQUIRED"
@@ -1239,7 +1278,7 @@ def extract_page(source: Path, fmt: str, sha: str, index: int, view: Path, seria
     if fmt == "djvu" and not blocked:
         rows = join_scan_wraps(rows, gray, read_crop)
     count = sum(row["reason"] is None for row in rows)
-    if blocked:
+    if blocked or (not count and unreadable_ids):
         status = "failed"
     elif count == 0 and (any(a["status"] == "blank" for a in attempts) or
                          not rows or all(row["reason"] in {"BLANK", "NO_TEXT"} for row in rows)):

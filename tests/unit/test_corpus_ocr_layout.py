@@ -2,6 +2,7 @@ from contextlib import nullcontext
 
 import cv2
 import numpy as np
+import pymupdf as fitz
 
 from src.analyzers.reading_order import ReadingOrderAnalyzer
 from src.corpus.extract import (CorpusFigureCaptions, CorpusOCR, _accept_spread_page, _keep_uncovered_folios, _math_spread,
@@ -16,6 +17,32 @@ from src.krm.models import (CaptionBlock, ContainerUnit, FigureBlock, KnowledgeD
 
 def _line(text, left, top, right, bottom):
     return {"text": text, "bbox": [left, top, right, bottom]}
+
+
+def test_unreadable_pdf_region_preserves_the_rest_of_the_page(tmp_path, monkeypatch):
+    source = tmp_path / "hybrid.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((50, 200), "The original paragraph remains available for review.")
+        page.insert_text((250, 350), "Unmapped")
+        pdf.save(source)
+    parse = extract.PdfSourceAdapter.parse
+
+    def damaged_parse(self, *args, **kwargs):
+        doc = parse(self, *args, **kwargs)
+        damaged = next(child for child in doc.root_containers[0].children
+                       if extract.block_text(child) == "Unmapped")
+        damaged.inlines[0].spans[0].text = "\x01\ufffd"
+        return doc
+
+    monkeypatch.setattr(extract.PdfSourceAdapter, "parse", damaged_parse)
+    monkeypatch.setattr(extract, "_tesseract", lambda *_, **__: ("", {"status": "unreadable"}))
+    result = extract.extract_page(source, "pdf", "a" * 64, 0, tmp_path / "page.pdf", lambda _: {})
+    assert result["status"] == "partial" and result["failures"] == []
+    damaged, = [unit for unit in result["units"] if unit["reason"] == "DAMAGED_TEXT"]
+    assert damaged["refs"][0]["krm_id"] == result["ocr"][0]["source_krm_id"]
+    assert damaged["refs"][0]["bbox"]
+    assert any(unit["reason"] is None and "original paragraph" in unit["text"] for unit in result["units"])
 
 
 def test_scan_prose_uses_local_optical_agreement_and_keeps_word_box(monkeypatch):

@@ -28,6 +28,7 @@ from src.adapters.base import (
     SourceAdapterParseError,
 )
 from src.adapters._shared import fallback_title
+from src.adapters.pdf_glyphs import text_blocks
 from src.artifacts.store import sha256_file
 from src.krm.identity import derive_source_id
 from src.krm.models import (
@@ -337,26 +338,21 @@ class PdfSourceAdapter(BaseSourceAdapter):
                 # what turns it and a font size in points back into a layout. A
                 # scan is rarely A4; assuming A4 drew every such page too small.
                 doc.metadata.setdefault("page_sizes_pt", []).append([round(pw, 2), round(ph, 2)])
-                page_dict = page.get_text("dict", flags=fitz.TEXT_PRESERVE_LIGATURES | fitz.TEXT_PRESERVE_WHITESPACE)
+                flags = fitz.TEXT_PRESERVE_LIGATURES | fitz.TEXT_PRESERVE_WHITESPACE
+                blocks = (text_blocks(page, flags) if opts.get("recover_pdf_glyphs")
+                          else page.get_text("dict", flags=flags)["blocks"])
 
                 page_has_text = False
-                # PyMuPDF occasionally emits two blocks at the identical bbox with
-                # identical text (e.g. a faux-bold double draw) — derive_source_id
-                # hashes (page, bbox, text), so without disambiguation the second
-                # occurrence collides with the first and ReadingOrderAnalyzer later
-                # sees the same node id twice in the reading sequence, which can
-                # close a cycle and abort the whole run.
-                _occurrence_seen: Dict[tuple, int] = {}
+                occurrences: Dict[str, int] = {}
 
-                def _next_ordinal(key: tuple) -> Optional[int]:
-                    n = _occurrence_seen.get(key, 0)
-                    _occurrence_seen[key] = n + 1
-                    # First occurrence keeps ordinal=None so its id matches what a
-                    # source with no duplicate at this spot always produced —
-                    # only the 2nd+ occurrence needs disambiguating.
-                    return n if n > 0 else None
+                def source_id(kind: str, bounds: NormalizedRect, text: str) -> str:
+                    base = derive_source_id(kind, source_uri, page_idx, bounds, text)
+                    # Count by the canonical id, which rounds the coordinates.
+                    # Double draws can differ by a fraction of that precision.
+                    ordinal = occurrences.get(base, 0)
+                    occurrences[base] = ordinal + 1
+                    return derive_source_id(kind, source_uri, page_idx, bounds, text, ordinal) if ordinal else base
 
-                blocks = page_dict.get("blocks", [])
                 if opts.get("separate_positioned_runs"):
                     blocks = _split_disjoint_text_runs(blocks)
                 for block in blocks:
@@ -382,10 +378,7 @@ class PdfSourceAdapter(BaseSourceAdapter):
                             image_uri = f"artifact://{img_sha}"
 
                         fig = FigureBlock(
-                            id=derive_source_id(
-                                "figure", source_uri, page_idx, norm_rect, image_uri,
-                                ordinal=_next_ordinal(("figure", page_idx, norm_rect, image_uri)),
-                            ),
+                            id=source_id("figure", norm_rect, image_uri),
                             image_uri=image_uri,
                             mime_type=mime,
                             alt_text="",
@@ -487,10 +480,7 @@ class PdfSourceAdapter(BaseSourceAdapter):
                     if is_mono_block:
                         ext_conf = _extraction_confidence(full_text)
                         code = CodeBlock(
-                            id=derive_source_id(
-                                "code", source_uri, page_idx, norm_rect, full_text,
-                                ordinal=_next_ordinal(("code", page_idx, norm_rect, full_text)),
-                            ),
+                            id=source_id("code", norm_rect, full_text),
                             code_text=full_text,
                             parent_container_id=current_container.id,
                             provenance_info=provenance,
@@ -539,10 +529,7 @@ class PdfSourceAdapter(BaseSourceAdapter):
                         # a table row without semantic analysis (RFC 0008 §5.2) — that
                         # judgment belongs to the classification analyzers downstream.
                         para = UnknownBlock(
-                            id=derive_source_id(
-                                "paragraph", source_uri, page_idx, norm_rect, full_text,
-                                ordinal=_next_ordinal(("paragraph", page_idx, norm_rect, full_text)),
-                            ),
+                            id=source_id("paragraph", norm_rect, full_text),
                             inlines=inlines,
                             parent_container_id=current_container.id,
                             provenance_info=provenance,

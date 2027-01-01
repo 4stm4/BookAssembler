@@ -159,6 +159,16 @@ def leakage(units: list[dict], minimum: int = 80) -> list[dict]:
     return failures
 
 
+def _same_source_unit(left: dict, right: dict) -> bool:
+    """Recognize overlapping PDF extractions of the same physical unit."""
+    if any(left.get(field) != right.get(field) for field in ("family_id", "role", "text", "task")):
+        return False
+    fields = ("source_sha256", "snapshot_krm_id", "page_index", "bbox", "source_span", "output_span")
+    return [[ref.get(field) for field in fields] for ref in left["refs"]] == [
+        [ref.get(field) for field in fields] for ref in right["refs"]
+    ]
+
+
 def prepare(units: list[dict], *, profile: str, seed: int, window: int, pinned: dict,
             targets=(90, 5, 5), vocabulary_size=2048, supplied_tokenizer=None, order=None) -> dict:
     if profile not in profiles.PROFILES or not 2 <= window <= 16384:
@@ -167,10 +177,15 @@ def prepare(units: list[dict], *, profile: str, seed: int, window: int, pinned: 
     candidates = []
     exclusions = []
     dedup: dict[tuple, dict] = {}
+    by_id: dict[str, dict] = {}
     for unit in sorted(units, key=lambda row: (row["family_id"], row["refs"][0]["page_index"], row["unit_id"])):
         why = unit.get("reason")
         if not why and not unit["text"].strip():
             why = "EMPTY_CONTENT"
+        if not why and (previous := by_id.get(unit["unit_id"])) is not None:
+            if not _same_source_unit(previous, unit):
+                raise BlockedRelease("UNIT_ID_COLLISION")
+            why = "DUPLICATE_SOURCE_UNIT"
         key = (unit["family_id"], unit["text"])
         if not why and key in dedup and len(words(unit["text"])) >= 16 and auto_collapse(
             [unit["text"], dedup[key]["text"]], roles=[unit["role"], dedup[key]["role"]],
@@ -183,6 +198,7 @@ def prepare(units: list[dict], *, profile: str, seed: int, window: int, pinned: 
                                "decision_revision": unit.get("review_revision", 0)})
             continue
         dedup.setdefault(key, unit)
+        by_id[unit["unit_id"]] = unit
         candidates.append(unit)
         group_sizes[unit["family_id"]] += len(unit["text"])
     assignments = plan_splits(list(group_sizes), pinned=pinned, volumes=dict(group_sizes), seed=seed, targets=targets)

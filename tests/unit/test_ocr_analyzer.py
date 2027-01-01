@@ -108,6 +108,16 @@ class TestRecovery:
         alive = [n for n in c.children if not n.is_tombstoned]
         assert len({n.id for n in alive}) == 3
 
+    def test_overlapping_ocr_regions_have_distinct_ids(self):
+        first, second = _placeholder(), _placeholder()
+        _, parent = _doc([first, second])
+        analyzer = OCRAnalyzer()
+        assert analyzer._replace(first, parent, "recovered", "file://scan.pdf")
+        assert analyzer._replace(second, parent, "recovered", "file://scan.pdf")
+        alive = [node for node in parent.children if not node.is_tombstoned]
+        assert [_text(node) for node in alive] == ["recovered", "recovered"]
+        assert len({node.id for node in alive}) == 2
+
 
 class TestDegradation:
     def test_no_vision_agent_leaves_the_flag(self, wired, monkeypatch):
