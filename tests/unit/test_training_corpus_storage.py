@@ -101,6 +101,26 @@ def test_reprocessed_checkpoint_compares_the_same_gold_against_new_units(tmp_pat
     assert evidence["reprocessed_unit_ids"] == []
 
 
+def test_independent_region_survives_retry_without_entering_extraction_cache(tmp_path):
+    store = Store(tmp_path)
+    key = store.create("run", {"request_id": "regional-retry"})[0]["id"]
+    store.update(key, "run", lambda run: run.update(status="running"))
+    anchor = {"unit_id": "reference", "refs": [{"bbox": [100, 100, 900, 900]}],
+              "gold": {"text": "Independent reading", "reviewer": "fixture"}, "regional_reference": True}
+    failed = {"status": "failed", "failures": [], "units": []}
+    assert store.checkpoint(key, 1, "doc", 0, failed)
+    store.update(key, "run", lambda run: run.update(status="reviewing"))
+    store.apply_reviews(key, 0, [(('doc', 0), lambda _, page, run: page.update(regional_gold=[anchor]))])
+    store.update(key, "run", lambda run: run.update(status="running", attempt=2))
+
+    good = {"status": "accepted", "failures": [], "units": []}
+    assert store.checkpoint(key, 2, "doc", 0, good, "retried-page")
+    page = next(store.pages(key))[2]
+    assert page["regional_gold"] == [anchor]
+    assert store.cached_page("retried-page") == good
+    assert next(reprocessed_evidence(page))["reason"] == "OCR_MISSING_REGION"
+
+
 def test_reprocessed_region_compares_only_words_inside_its_original_rectangle():
     def word(text, left, top):
         return {"text": text, "bbox": [left, top, left + .08, top + .04]}

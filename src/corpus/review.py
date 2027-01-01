@@ -110,6 +110,7 @@ class Worksheet(BaseModel):
     page_notes: dict[PageKey, Note] = Field(default_factory=dict, max_length=200)
     reviews: list[ReviewDecision] = Field(default_factory=list, max_length=2000)
     missing: list[MissingDecision] = Field(default_factory=list, max_length=2000)
+    regions: list[MissingDecision] = Field(default_factory=list, max_length=2000)
     request_id: str | None = Field(default=None, min_length=1, max_length=120)
 
 
@@ -172,6 +173,11 @@ def apply_unit_review(unit, page, run, body: ReviewDecision, reviewer: dict) -> 
         raise Conflict("SOURCE_REQUIRES_REPROCESSING")
     if unit.get("gold") and same_reviewer(unit["gold"], reviewer):
         raise Conflict("GOLD_REVIEWER_NOT_INDEPENDENT")
+    for anchor in page.get("regional_gold", []):
+        region = anchor["refs"][0]["bbox"]
+        if same_reviewer(anchor["gold"], reviewer) and any(
+                box and intersection(box, region) for box in (original_box, bbox)):
+            raise Conflict("GOLD_REVIEWER_NOT_INDEPENDENT")
     updated = nfc(body.text) if body.action == "correct" and body.text is not None else unit["text"]
     if body.action != "exclude" and (not updated.strip() or "\ufffd" in updated or "\x00" in updated):
         raise Conflict("DAMAGED_TEXT")
@@ -213,6 +219,9 @@ def apply_gold(unit, page, run, gold: dict, expected_page=None):
     if expected_page is not None and expected_page != address:
         raise Conflict("GOLD_PAGE_MISMATCH")
     require_assessment_page(run, *address)
+    if ref.get("bbox") and any(intersection(ref["bbox"], anchor["refs"][0]["bbox"])
+                               for anchor in page.get("regional_gold", [])):
+        raise Conflict("REGION_OVERLAPS_GOLD")
     if any(same_reviewer(transform, gold) for transform in unit["transforms"]):
         raise Conflict("GOLD_REVIEWER_NOT_INDEPENDENT")
     unit["gold"] = gold
@@ -236,6 +245,16 @@ def intersection(a, b):
 
 def same_region(a, b):
     return intersection(a, b) * 2 > min(area(a), area(b))
+
+
+def _covers_unit(region, box):
+    return (intersection(region, box) * 5 >= area(box) * 3 > 0
+            and min(region[2], box[2]) - max(region[0], box[0]) >= .9 * (box[2] - box[0]))
+
+
+def has_regional_gold(page, box):
+    return bool(box and any(_covers_unit(anchor["refs"][0]["bbox"], box)
+                           for anchor in page.get("regional_gold", ())))
 
 
 def recovered_missing_gold(page):
@@ -450,14 +469,53 @@ def _footnote_marker_in_region(row, region):
     return None
 
 
+def _preserved_pdf_reading(page, region):
+    """Use source lines only where no assembled block supplied a reading."""
+    lines = []
+    edited = [unit["refs"][0]["bbox"] for unit in page["units"] if unit["refs"][0].get("bbox") and any(
+        edit.get("rule") in {"correct", "exclude"} for edit in unit["transforms"])]
+    for line in page.get("pdf_assessment_lines", ()):
+        box = line["bbox"]
+        if not (2 * region[0] <= box[0] + box[2] < 2 * region[2]
+                and 2 * region[1] <= box[1] + box[3] < 2 * region[3]
+                and intersection(region, box) * 5 >= 2 * area(box) > 0):
+            continue
+        if not any(same_region(box, changed) for changed in edited):
+            lines.append(line)
+    native = [line["bbox"] for line in lines if line["method"] == "pdf_text_layer"]
+    lines = [line for line in lines if line["method"] == "pdf_text_layer"
+             or not any(same_region(line["bbox"], box) for box in native)]
+
+    def center(line):
+        box = line["bbox"]
+        return (box[1] + box[3]) / 2
+
+    rows = []
+    for line in sorted(lines, key=center):
+        if rows:
+            first, box = rows[-1][0], line["bbox"]
+            first_box = first["bbox"]
+            if center(line) - center(first) <= .35 * min(box[3] - box[1], first_box[3] - first_box[1]):
+                rows[-1].append(line)
+                continue
+        rows.append([line])
+    text = "\n".join(
+        ("\n" if all(line["method"] == "figure_ocr" for line in row) else " ").join(
+            line["text"] for line in sorted(row, key=lambda item: item["bbox"][0]))
+        for row in rows
+    )
+    return text, sorted({line["method"] for line in lines})
+
+
 def reprocessed_evidence(page):
-    """Compare an unchanged gold reference with replacement units in its original scan area."""
-    anchors = page.get("reprocessed_gold", [])
+    """Compare independent scan regions with the current extraction."""
+    anchors = [*page.get("reprocessed_gold", ()), *page.get("regional_gold", ())]
     by_id = {row["unit_id"]: row for row in page["units"]}
     occupied = [row["refs"][0]["bbox"] for row in page["units"] if row.get("gold")]
     occupied.extend(entry["bbox"] for entry in page.get("missing_gold", []))
     for anchor in anchors:
         region = anchor["refs"][0].get("bbox")
+        regional = anchor.get("regional_reference", False)
         other_regions = occupied + [row["refs"][0].get("bbox") for row in anchors if row is not anchor]
         candidates, figure_dependent = [], []
         previous_line = None
@@ -486,6 +544,13 @@ def reprocessed_evidence(page):
                     continue
                 matches = figure_dependent if row["reason"] == "FIGURE_REQUIRED" else candidates
                 grid = row.get("table") if row.get("role") == "table" else None
+                # Ink-tight reference frames can be shorter than the font's
+                # bounding boxes. Keep complete tables in their tabular form.
+                if regional and intersection(region, box) * 10 >= area(box) * 9 and not any(
+                    other and intersection(other, box) * 2 > area(box) for other in other_regions
+                ):
+                    matches.append((row["unit_id"], row["text"], row["source_text"]))
+                    continue
                 if grid and any(cell.get("bbox") for line in grid for cell in line):
                     if text := _positioned_table_region(grid, region):
                         matches.append((row["unit_id"], text, text))
@@ -523,7 +588,7 @@ def reprocessed_evidence(page):
                                                               "example", "remark", "rule", "answer", "solution"})
                         matches.append((row["unit_id"], part, raw))
                     continue
-                if intersection(region, box) * 10 < area(box) * 9:
+                if intersection(region, box) * 10 < area(box) * 9 and not (regional and _covers_unit(region, box)):
                     continue
                 if any(other and intersection(other, box) * 2 > area(box) for other in other_regions):
                     continue
@@ -532,6 +597,12 @@ def reprocessed_evidence(page):
                     previous_line = positioned[-1]
         reason = None if candidates else "FIGURE_REQUIRED" if figure_dependent else "OCR_MISSING_REGION"
         evidence = candidates or figure_dependent
+        if regional and region and not evidence:
+            text, methods = _preserved_pdf_reading(page, region)
+            if text:
+                yield {**anchor, "reason": None, "text": text, "source_text": text,
+                       "reprocessed_unit_ids": [], "source_methods": methods}
+                continue
         separator = "\n"
         if region and len(candidates) > 1:
             rows = [by_id[unit_id] for unit_id, _, _ in evidence]
@@ -553,6 +624,8 @@ def apply_missing_gold(_, page, run, body: MissingDecision, gold: dict):
     require_assessment_page(run, body.source_sha256, body.page_index)
     if page["status"] == "blank" or (page.get("human_page_review") or {}).get("disposition") in {"blank", "visual_only"}:
         raise Conflict("PAGE_REVIEW_CONTRADICTS_GOLD")
+    if any(intersection(body.bbox, anchor["refs"][0]["bbox"]) for anchor in page.get("regional_gold", [])):
+        raise Conflict("REGION_OVERLAPS_GOLD")
     for unit in page["units"]:
         box = unit["refs"][0].get("bbox")
         if box and (unit["source_text"].strip() or unit.get("gold")) and same_region(body.bbox, box):
@@ -563,8 +636,30 @@ def apply_missing_gold(_, page, run, body: MissingDecision, gold: dict):
     entries.append({"bbox": list(body.bbox), "gold": gold})
 
 
+def apply_regional_gold(page, run, body: MissingDecision, gold: dict):
+    require_assessment_page(run, body.source_sha256, body.page_index)
+    if page["status"] == "blank" or (page.get("human_page_review") or {}).get("disposition") in {"blank", "visual_only"}:
+        raise Conflict("PAGE_REVIEW_CONTRADICTS_GOLD")
+    region = list(body.bbox)
+    for row in page["units"]:
+        box = row["refs"][0].get("bbox")
+        if box and intersection(box, region):
+            if row.get("gold"):
+                raise Conflict("REGION_OVERLAPS_GOLD")
+            if any(same_reviewer(edit, gold) for edit in row["transforms"]):
+                raise Conflict("GOLD_REVIEWER_NOT_INDEPENDENT")
+    anchors = page.setdefault("regional_gold", [])
+    occupied = [entry["bbox"] for entry in page.get("missing_gold", ())]
+    occupied.extend(anchor["refs"][0]["bbox"] for anchor in (*anchors, *page.get("reprocessed_gold", ())))
+    if any(box and intersection(box, region) for box in occupied):
+        raise Conflict("REGION_OVERLAPS_GOLD")
+    ref = {"source_sha256": body.source_sha256, "page_index": body.page_index, "bbox": region}
+    anchors.append({"unit_id": digest(["regional-gold", ref]), "refs": [ref], "gold": gold,
+                    "regional_reference": True})
+
+
 def worksheet_changes(body: Worksheet, reviewer: dict, role: str):
-    if ((body.gold or body.missing) and role != "evaluator") or (body.reviews and role != "operator"):
+    if ((body.gold or body.missing or body.regions) and role != "evaluator") or (body.reviews and role != "operator"):
         raise PermissionError("CORPUS_ROLE_REQUIRED")
     units = [entry.unit_id for entry in body.reviews]
     if len(set(units)) != len(units):
@@ -607,6 +702,12 @@ def worksheet_changes(body: Worksheet, reviewer: dict, role: str):
         changes.append(((entry.source_sha256, entry.page_index),
                         lambda unit, page, run, entry=entry, gold=gold:
                         apply_missing_gold(unit, page, run, entry, gold)))
+    for entry in body.regions:
+        if not entry.text.strip():
+            raise ValueError("REGIONAL_GOLD_TEXT_REQUIRED")
+        gold = build_gold(entry.text, entry.critical_kind, True, reviewer)
+        changes.append(((entry.source_sha256, entry.page_index),
+                        lambda _, page, run, entry=entry, gold=gold: apply_regional_gold(page, run, entry, gold)))
     if not changes:
         raise ValueError("EMPTY_REVIEW_BATCH")
     return changes

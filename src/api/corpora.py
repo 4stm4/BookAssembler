@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
-from src.corpus.extract import extract_page, page_view, physical_count
+from src.corpus.extract import extract_page, page_view, pdf_assessment_lines, physical_count
 from src.corpus.inventory import copy_occurrence, digest, inventory
 from src.corpus.local_ocr import dictionary_identity
 from src.corpus.profiles import PROFILES
@@ -27,7 +27,7 @@ from src.corpus.release import (POLICY, BlockedRelease, check_release_file, expo
                                 publish, read_release_receipt)
 from src.corpus.review import (GoldRequest, MissingRequest, PageReviewRequest, ReviewRequest,
                                Worksheet, apply_gold, apply_missing_gold, apply_unit_review,
-                               build_gold, recovered_missing_gold, reprocessed_evidence,
+                               build_gold, has_regional_gold, recovered_missing_gold, reprocessed_evidence,
                                validate_review, worksheet_changes)
 from src.corpus.storage import Conflict, Store
 from src.corpus.text import cer, compose_pages, nfc, quality, words
@@ -169,12 +169,15 @@ def _evaluator(authorization: str | None = Header(default=None),
     return _role(f"Bearer {x_kae_corpus_token}" if x_kae_corpus_token else authorization, ("evaluator",))
 
 
-def _parser_results(store: Store, run: dict, *, include_gold: bool = False):
+def _parser_results(store: Store, run: dict, *, include_gold: bool = False, unassessed_only: bool = False):
     selection = {item["sha256"]: item for item in run["config"]["selection"]}
     for sha, _, page in store.pages(run["id"]):
         item = selection[sha]
         resolved, missing = recovered_missing_gold(page) if include_gold else ({}, [])
         for row in page["units"]:
+            if unassessed_only and (row.get("gold") or row["unit_id"] in resolved
+                                    or has_regional_gold(page, row["refs"][0].get("bbox"))):
+                continue
             exposed = row if include_gold else {key: value for key, value in row.items() if key != "gold"}
             if row["unit_id"] in resolved and not row.get("gold"):
                 exposed = {**exposed, "gold": resolved[row["unit_id"]]}
@@ -340,7 +343,10 @@ def corpus_router(bridge, serialize):
                         return {"run_id": key}
                     if (sha, index) in completed:
                         continue
+                    pdf_control = fmt == "pdf" and index in item["assessment_pages"]
                     identity = [sha, index, "extract.v11", build_revision, fitz.VersionBind, "tess-rus-eng"]
+                    if pdf_control:
+                        identity.append("pdf-assessment-lines.v2")
                     if vision:
                         identity.append(vision.cache_identity)
                     if numeric_vision:
@@ -350,13 +356,16 @@ def corpus_router(bridge, serialize):
                     if extracted is None:
                         def process():
                             with tempfile.TemporaryDirectory(prefix="kae-page-") as work:
+                                view = Path(work) / "page.pdf"
+                                options = {}
+                                if vision or numeric_vision:
+                                    options["vision"] = vision
                                 if numeric_vision:
-                                    return extract_page(source, fmt, sha, index, Path(work) / "page.pdf", serialize,
-                                                        vision=vision, numeric_vision=numeric_vision)
-                                if vision:
-                                    return extract_page(source, fmt, sha, index, Path(work) / "page.pdf", serialize,
-                                                        vision=vision)
-                                return extract_page(source, fmt, sha, index, Path(work) / "page.pdf", serialize)
+                                    options["numeric_vision"] = numeric_vision
+                                result = extract_page(source, fmt, sha, index, view, serialize, **options)
+                                if pdf_control and result["status"] != "failed" and view.is_file():
+                                    result["pdf_assessment_lines"] = pdf_assessment_lines(view)
+                                return result
 
                         try:
                             extracted = await asyncio.to_thread(process)
@@ -653,6 +662,8 @@ def corpus_router(bridge, serialize):
         except ValueError as exc:
             raise HTTPException(422, detail=str(exc)) from exc
         payload = body.model_dump(mode="json", exclude={"request_id"})
+        if not payload["regions"]:
+            del payload["regions"]
         # Keep receipts for batches submitted before structural corrections replayable.
         for decision in payload["reviews"]:
             for field in ("role", "bbox"):
@@ -671,7 +682,7 @@ def corpus_router(bridge, serialize):
                   for index in item["assessment_pages"]
                   if index in run["documents"].get(item["sha256"], {}).get("pages", [])}
         rows = []
-        for unit in _parser_results(store, run, include_gold=True):
+        for unit in _parser_results(store, run, include_gold=True, unassessed_only=True):
             ref = unit["refs"][0]
             if not unit.get("gold") and ref.get("bbox") and (ref["source_sha256"], ref["page_index"]) in chosen:
                 rows.append({"unit_id": unit["unit_id"], "refs": unit["refs"], "family_id": unit["family_id"]})
@@ -688,6 +699,7 @@ def corpus_router(bridge, serialize):
         critical_errors = 0
         missing_regions = []
         reprocessed_regions = []
+        regional_references = []
         for unit in units:
             if gold := unit.get("gold"):
                 ref = unit["refs"][0]
@@ -697,10 +709,18 @@ def corpus_router(bridge, serialize):
                 missing = unit["reason"] == "OCR_MISSING_REGION"
                 if missing:
                     missing_regions.append({**ref, "reference_codepoints": len(gold["text"])})
-                if replacements := unit.get("reprocessed_unit_ids"):
+                replacements = unit.get("reprocessed_unit_ids", [])
+                if unit.get("regional_reference") or replacements:
                     metric = cer([gold["text"]], [unit["text"] if not unit["reason"] else ""])
-                    reprocessed_regions.append({"unit_id": unit["unit_id"], "refs": unit["refs"],
-                                                "replacement_unit_ids": replacements, **metric})
+                    if unit.get("regional_reference"):
+                        regional_references.append({"unit_id": unit["unit_id"], **ref,
+                                                    "extracted_unit_ids": replacements,
+                                                    "reason": unit["reason"], **metric,
+                                                    **({"source_methods": unit["source_methods"]}
+                                                       if unit.get("source_methods") else {})})
+                    else:
+                        reprocessed_regions.append({"unit_id": unit["unit_id"], "refs": unit["refs"],
+                                                    "replacement_unit_ids": replacements, **metric})
                 if category := gold["critical_kind"]:
                     critical[category] += 1
                     critical_errors += int(missing or unit["reason"] is None and (
@@ -732,6 +752,7 @@ def corpus_router(bridge, serialize):
                       "missing_control_pages": [{"source_sha256": sha, "page_index": index}
                                                 for sha, index in sorted(expected - seen)],
                       "missing_regions": missing_regions, "reprocessed_regions": reprocessed_regions,
+                      **({"regional_references": regional_references} if regional_references else {}),
                       "raw_by_family": raw, "critical": dict(critical), "critical_errors": critical_errors,
                       "retained": retained, "micro": micro}
 

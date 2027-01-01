@@ -2,11 +2,96 @@ from contextlib import nullcontext
 
 import cv2
 import numpy as np
+import pymupdf as fitz
 
-from src.corpus import scan_figures, scan_footnotes
+from src.corpus import extract, scan_figures, scan_footnotes
 from src.corpus.extract import _node_text
+from src.corpus.figure_labels import diagram_label_mask, nearby_label_definitions, positioned_labels
+from src.corpus.math_ocr import Glyph, Line
 from src.corpus.review import reprocessed_evidence
 from src.krm.models import FootnoteBlock, NormalizedRect
+
+
+def test_pdf_assessment_keeps_rotated_text_and_positions_embedded_image_ocr(tmp_path, monkeypatch):
+    path = tmp_path / "source.pdf"
+    ok, png = cv2.imencode(".png", np.full((150, 300), 240, dtype=np.uint8))
+    assert ok
+    with fitz.open() as document:
+        page = document.new_page(width=500, height=700)
+        page.insert_text((50, 120), "Axis", rotate=90)
+        page.insert_image(fitz.Rect(100, 200, 400, 350), stream=png.tobytes())
+        document.save(path)
+    monkeypatch.setattr(extract, "_tesseract_hocr", lambda *_: [
+        Line("Raster label", (40, 30, 360, 80), [Glyph("R", (40, 30, 60, 80), 0, 96)]),
+        Line("Uncertain", (40, 90, 360, 140), [Glyph("U", (40, 90, 60, 140), 0, 35)]),
+    ])
+    vertical, raster = extract.pdf_assessment_lines(path)
+    assert vertical["method"] == "pdf_text_layer" and vertical["text"] == "Axis"
+    x0, y0, x1, y1 = vertical["bbox"]
+    assert (y1 - y0) * 700 > (x1 - x0) * 500
+    assert raster == {"bbox": [220000, 296429, 380000, 314286], "text": "Raster label", "method": "figure_ocr"}
+
+
+def test_region_uses_preserved_pdf_baseline_without_copying_gold_or_neighboring_text():
+    anchor = {"unit_id": "reference", "refs": [{"bbox": [300, 190, 900, 230]}],
+              "gold": {"reviewer": "independent", "text": "-1 0 corrected"}, "regional_reference": True}
+    page = {"regional_gold": [anchor], "units": [], "pdf_assessment_lines": [
+        {"bbox": [700, 185, 800, 225], "text": "1", "method": "pdf_text_layer"},
+        {"bbox": [320, 185, 400, 225], "text": "-1", "method": "pdf_text_layer"},
+        {"bbox": [500, 185, 550, 225], "text": "0", "method": "pdf_text_layer"},
+        {"bbox": [500, 185, 550, 225], "text": "O", "method": "figure_ocr"},
+        {"bbox": [500, 238, 800, 260], "text": "neighbor", "method": "pdf_text_layer"},
+    ]}
+    measured, = reprocessed_evidence(page)
+    assert measured["reason"] is None and measured["source_methods"] == ["pdf_text_layer"]
+    assert measured["text"] == measured["source_text"] == "-1 0 1"
+    page["units"] = [{"unit_id": "excluded", "reason": "REVIEW_EXCLUDED", "text": "1",
+                      "refs": [{"bbox": [700, 185, 800, 225]}],
+                      "transforms": [{"rule": "exclude", "reviewer": "editor"}]}]
+    measured, = reprocessed_evidence(page)
+    assert measured["text"] == "-1 0"
+
+
+def test_diagram_ocr_removes_connectors_and_keeps_text_on_shaded_nodes():
+    gray = np.full((340, 600), 255, dtype=np.uint8)
+    cv2.rectangle(gray, (60, 180), (540, 275), 205, cv2.FILLED)
+    cv2.rectangle(gray, (60, 180), (540, 275), 0, 2)
+    cv2.line(gray, (300, 20), (300, 180), 0, 2)
+    cv2.line(gray, (20, 105), (540, 105), 0, 2)
+    cv2.putText(gray, "Receive signal from sensor", (84, 236), cv2.FONT_HERSHEY_SIMPLEX, .8, 0, 2)
+
+    cleaned = diagram_label_mask(gray)
+    assert cleaned is not None
+    assert np.array_equal(cleaned[204:245, 76:500] == 0, gray[204:245, 76:500] == 0)
+    assert np.all(cleaned[105] == 255)
+    assert np.all(cleaned[175:184] == 255)
+
+
+def test_diagram_ocr_splits_touching_labels_using_definitions_from_source_page():
+    text = "Input (PINO) Output (PIMReset (RST)"
+    glyphs = [Glyph(char, (10 * i, 0, 10 * i + 9, 15), i, 96)
+              for i, char in enumerate(text) if not char.isspace()]
+    line = Line(text, (0, 0, 10 * len(text), 15), glyphs)
+    native = [{"text": reading, "bbox": [200000, y, 700000, y + 15000]}
+              for y, reading in [(260000, "Input (PIN0): From sensor"),
+                                 (290000, "Output (PIN1): To device"),
+                                 (320000, "Reset (RST): Active low"),
+                                 (900000, "Output (PIN9): Unrelated")]]
+    definitions = nearby_label_definitions(native, (180000, 390000, 800000, 650000))
+    labels = positioned_labels(line, definitions)
+    assert [label for label, _ in labels] == ["Input (PIN0)", "Output (PIN1)", "Reset (RST)"]
+    assert all(previous[2] < following[0] for (_, previous), (_, following) in zip(labels, labels[1:]))
+    assert positioned_labels(line, {**definitions, "Output": "PWN8"}) == [(text, line.box)]
+    assert positioned_labels(line, {}) == [(text, line.box)]
+
+    region = [0, 0, 500, 20]
+    page = {"units": [], "regional_gold": [{"unit_id": "reference", "refs": [{"bbox": region}],
+                                           "gold": {"reviewer": "independent", "text": "different"},
+                                           "regional_reference": True}],
+            "pdf_assessment_lines": [{"bbox": list(box), "text": label, "method": "figure_ocr"}
+                                     for label, box in reversed(labels)]}
+    measured, = reprocessed_evidence(page)
+    assert measured["text"] == "Input (PIN0)\nOutput (PIN1)\nReset (RST)"
 
 
 def test_rule_only_leaves_text_in_the_gap_under_a_table():

@@ -22,7 +22,7 @@ import pymupdf as fitz
 
 from src.adapters.djvu_adapter import djvu_page_count, djvu_render_pdf, hidden_blocks
 from src.adapters.pdf_adapter import PdfSourceAdapter
-from src.adapters.pdf_glyphs import damaged_text, drawing_fonts
+from src.adapters.pdf_glyphs import damaged_text, drawing_fonts, text_blocks
 from src.analyzers import create_default_pipeline
 from src.analyzers.access import block_text, lines, page_of, positioned_text
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
@@ -31,6 +31,7 @@ from src.analyzers.ocr.rules import _needs_ocr, _rect_from
 from src.analyzers.paragraph.rules import lines_of
 from src.analyzers.pipeline import PipelineRunner
 from src.analyzers.source_io import bound_page_source, resolve_source_path
+from src.corpus.figure_labels import diagram_label_mask, nearby_label_definitions, positioned_labels
 from src.corpus.inventory import digest
 from src.corpus.line_wrap import join_scan_wraps
 from src.corpus.local_ocr import read_crop, read_digit_group, read_fraction_digits
@@ -145,6 +146,62 @@ def _tesseract_hocr(png: bytes, language: str, segmentation: str, timeout: int):
                               input=png, capture_output=True, timeout=timeout, check=True,
                               env={**os.environ, "OMP_THREAD_LIMIT": "1"})
     return hocr_lines(response.stdout)
+
+
+def pdf_assessment_lines(view: Path) -> list[dict]:
+    """Retain positioned PDF text before layout can hide it inside another block."""
+    with fitz.open(view) as document:
+        page = document[0]
+        width, height = page.rect.width, page.rect.height
+        found = {}
+
+        def normalized(box):
+            return tuple(round(min(1, max(0, v / size)) * 1_000_000)
+                         for v, size in zip(box, (width, height) * 2, strict=True))
+
+        def add(text, box, method):
+            text = " ".join(text.split())
+            bounds = normalized(box)
+            if not text or damaged_text(text):
+                return
+            if bounds[0] < bounds[2] and bounds[1] < bounds[3]:
+                found.setdefault((bounds, text), {"bbox": list(bounds), "text": text, "method": method})
+
+        flags = fitz.TEXT_PRESERVE_LIGATURES | fitz.TEXT_PRESERVE_WHITESPACE
+        for block in text_blocks(page, flags):
+            for line in block.get("lines", ()):
+                add("".join(span["text"] for span in line["spans"]), line["bbox"], "pdf_text_layer")
+        if not found:
+            return []  # Fully scanned pages already go through the existing OCR analyzer.
+
+        native = list(found.values())
+        images = {tuple(info["bbox"]) for info in page.get_image_info()}
+        for bounds in sorted(images):
+            clip = fitz.Rect(bounds) & page.rect
+            if not .02 <= clip.get_area() / page.rect.get_area() <= .75:
+                continue
+            scale = min(4.0, 1800 / max(clip.width, clip.height))
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip, colorspace=fitz.csGRAY, alpha=False)
+            gray = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width)
+            clean = diagram_label_mask(gray)
+            definitions = nearby_label_definitions(native, normalized(clip)) if clean is not None else {}
+            raster = []
+            for view_gray in (gray,) if clean is None else (clean, gray):
+                ok, png = cv2.imencode(".png", view_gray)
+                if not ok:
+                    continue
+                try:
+                    lines = _tesseract_hocr(png.tobytes(), "rus+eng", "11", 8)
+                except (OSError, subprocess.SubprocessError, ParseError):
+                    continue
+                for line in lines:
+                    raster.extend(positioned_labels(line, definitions))
+                if raster:
+                    break
+            for text, label_box in raster:
+                box = [(value + offset) / scale for value, offset in zip(label_box, (pix.x, pix.y) * 2, strict=True)]
+                add(text, box, "figure_ocr")
+    return list(found.values())
 
 
 def _read_equation(gray):

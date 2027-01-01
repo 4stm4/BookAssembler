@@ -665,6 +665,77 @@ def test_worksheet_preview_atomic_replay_and_named_reviewers(tmp_path, monkeypat
         assert independent.status_code == 200, independent.text
 
 
+def test_worksheet_imports_a_gold_region_over_two_extracted_blocks(tmp_path, monkeypatch):
+    root = tmp_path / "books"
+    root.mkdir()
+    first = "Первую строку напечатали на контрольном листе."
+    second = "Вторую строку поместили ниже первого абзаца."
+    outside = "Соседний абзац находится вне эталонной рамки."
+    pdf(root / "Лист.pdf", [[(100, first), (260, second), (420, outside)]])
+    configure(monkeypatch, tmp_path, {"fixture": root})
+    with TestClient(create_app()) as client:
+        inventory = sent_inventory(client, "regional-inventory", ["fixture"])
+        sha, = inventory["result"]["blobs"]
+        created = client.post(PREFIX + "/runs", headers=OPERATOR, json={
+            "request_id": "regional-run", "inventory_id": inventory["id"],
+            "selection": [{"sha256": sha, "family_id": "fixture", "assessment_pages": [0]}],
+        })
+        assert created.status_code == 202, created.text
+        run_id = created.json()["run_id"]
+        route = f"/runs/{run_id}"
+        wait(client, route, {"reviewing"})
+        assessment = PREFIX + route + "/assessment"
+        queue = client.get(assessment, headers=EVALUATOR).json()
+        inside, below, outside_block = sorted(queue["items"], key=lambda row: row["refs"][0]["bbox"][1])
+        boxes = [row["refs"][0]["bbox"] for row in (inside, below)]
+        region = {
+            "source_sha256": sha, "page_index": 0, "confirmed_against_image": True,
+            "bbox": [min(b[0] for b in boxes), min(b[1] for b in boxes),
+                     max(b[2] for b in boxes), max(b[3] for b in boxes)],
+            "text": first + "\n" + second[:-1] + "!", "critical_kind": "layout",
+        }
+        batch = PREFIX + route + "/review-batch"
+        body = {"run_id": run_id, "source_revision": queue["revision"], "reviewer": "fixture-reader",
+                "request_id": "regional-fixture", "regions": [region]}
+
+        assert client.post(batch + "?preview=true", headers=OPERATOR, json=body).status_code == 403
+        missing = {key: value for key, value in body.items() if key != "regions"} | {"missing": [region]}
+        legacy = client.post(batch + "?preview=true", headers=EVALUATOR, json=missing)
+        assert legacy.status_code == 409 and legacy.json()["detail"] == "REGION_OVERLAPS_EXTRACTED_TEXT"
+        duplicate = client.post(batch, headers=EVALUATOR, json={**body, "regions": [region, region]})
+        assert duplicate.status_code == 409 and duplicate.json()["detail"] == "REGION_OVERLAPS_GOLD"
+        preview = client.post(batch + "?preview=true", headers=EVALUATOR, json=body)
+        assert preview.status_code == 200, preview.text
+        assert preview.json() == {"revision": queue["revision"] + 1, "decisions": 1,
+                                  "preview": True, "replayed": False}
+        assert client.get(assessment, headers=EVALUATOR).json() == queue
+
+        imported = client.post(batch, headers=EVALUATOR, json=body)
+        assert imported.status_code == 200, imported.text
+        assert client.post(batch, headers=EVALUATOR, json=body).json() == {**imported.json(), "replayed": True}
+        assert client.get(assessment, headers=EVALUATOR).json()["items"] == [outside_block]
+        same_reader = client.post(PREFIX + route + "/reviews", headers=OPERATOR, json={
+            "expected_revision": imported.json()["revision"], "reviewer": body["reviewer"],
+            "unit_id": inside["unit_id"], "action": "accept", "reason": "Source checked",
+            "confirmed_against_image": True,
+        })
+        assert same_reader.status_code == 409 and same_reader.json()["detail"] == "GOLD_REVIEWER_NOT_INDEPENDENT"
+        overlap = client.post(PREFIX + route + "/gold", headers=EVALUATOR, json={
+            "expected_revision": imported.json()["revision"], "reviewer": body["reviewer"],
+            "unit_id": inside["unit_id"], "text": first,
+        })
+        assert overlap.status_code == 409 and overlap.json()["detail"] == "REGION_OVERLAPS_GOLD"
+
+        assert client.post(PREFIX + route + "/validate", headers=OPERATOR).status_code == 202
+        report = wait(client, route, {"blocked"})["quality"]
+        evidence = report["evidence"]
+        measured, = evidence["regional_references"]
+        assert measured["bbox"] == region["bbox"] and measured["reason"] is None
+        assert measured["extracted_unit_ids"] == [inside["unit_id"], below["unit_id"]]
+        assert evidence["micro"] == [1, len(region["text"])] and evidence["missing_regions"] == []
+        assert evidence["critical_errors"] == 1 and evidence["control_pages"] == 1
+
+
 def test_T01_T04_T07_f01_inventory_djvu_and_quality_block(tmp_path, monkeypatch):
     one, two = tmp_path / "one", tmp_path / "two"
     for sub in (one / "А", one / "В", two / "А", two / "Б"):

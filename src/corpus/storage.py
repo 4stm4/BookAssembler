@@ -144,7 +144,8 @@ class Store:
                             for entry in body.get("ocr", [])],
                 }),
             ))
-            manual = {key: previous[key] for key in ("missing_gold", "review_notes") if key in previous}
+            manual = {key: previous[key] for key in ("missing_gold", "regional_gold", "review_notes")
+                      if key in previous}
             anchors = {row["unit_id"]: row for row in previous.get("reprocessed_gold", [])}
             for row in previous.get("units", []):
                 if row.get("gold"):
@@ -226,7 +227,7 @@ class Store:
 
     @staticmethod
     def apply_page_decision(page: dict, decision: dict) -> None:
-        if page.get("missing_gold"):
+        if page.get("missing_gold") or page.get("regional_gold"):
             raise Conflict("PAGE_REVIEW_CONTRADICTS_GOLD")
         ocr_statuses = {attempt["status"] for attempt in page["ocr"]}
         if (page["status"] != "failed" or page["failures"]
