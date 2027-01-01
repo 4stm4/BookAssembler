@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -17,6 +18,17 @@ from src.krm.models import (CaptionBlock, ContainerUnit, FigureBlock, KnowledgeD
 
 def _line(text, left, top, right, bottom):
     return {"text": text, "bbox": [left, top, right, bottom]}
+
+
+def test_ruled_table_keeps_labels_over_image_masks():
+    first = (0, 0, 10, 10)
+    second = (10, 0, 20, 10)
+    native = [["\ufffd01", "10"]]
+    table = SimpleNamespace(bbox=(0, 0, 20, 10), rows=[SimpleNamespace(cells=[first, second])],
+                            extract=lambda: native)
+    labels = [[((3, 5), "0"), ((5, 5), "1"), ((12, 5), "1"), ((14, 5), "0")]]
+    assert extract._ruled_table_text(table, labels, [fitz.Rect(4, 4, 6, 6)]) == [["01", "10"]]
+    assert extract._ruled_table_text(table, labels, [fitz.Rect(30, 5, 31, 6)]) == native
 
 
 def test_unreadable_pdf_region_preserves_the_rest_of_the_page(tmp_path, monkeypatch):

@@ -110,6 +110,25 @@ class TestRejectedRunKeepsBlocks:
         assert len(c.children) == 5
         assert all(type(ch).__name__ == "ParagraphBlock" and not ch.is_tombstoned for ch in c.children)
 
+    def test_detached_number_aligned_with_a_formula_cannot_make_a_prose_table(self):
+        from src.krm.models import FormulaBlock, NormalizedRect, TableBlock, VisualLayout
+
+        texts = ["Choose a value from the interval", "(7.4)", "Repeat the construction on the left",
+                 "to obtain an equivalent expression", "A comparison of the two procedures"]
+        for has_formula in (False, True):
+            doc, container = self._doc(texts)
+            label = container.children[1]
+            label.visual_layout.bounding_box = NormalizedRect(.40, .63, .45, .65)
+            if has_formula:
+                formula = FormulaBlock(latex_expression="a + b = c",
+                                       visual_layout=VisualLayout(NormalizedRect(.20, .63, .32, .65),
+                                                                  page_or_screen_index=1))
+                container.children.insert(1, formula)
+            self._run(doc)
+            assert any(isinstance(node, TableBlock) for node in container.children) is not has_formula
+            if has_formula:
+                assert not label.is_tombstoned and not formula.is_tombstoned
+
     def test_sentence_wrapping_does_not_make_a_one_column_table(self):
         doc, c = self._doc([
             "The price changes when the tailor",

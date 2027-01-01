@@ -8,6 +8,7 @@ from src.graph.reading_graph import ReadingGraph
 from src.krm.identity import derive_composite_id
 from src.krm.models import (
     ContainerUnit,
+    FormulaBlock,
     KnowledgeDocument,
     NormalizedRect,
     ParagraphBlock,
@@ -18,6 +19,7 @@ from src.krm.models import (
 )
 
 from src.analyzers.caption.signals import _CAPTION_RE
+from src.analyzers.formula.signals import _FORMULA_NUMBER_RE
 from src.analyzers.source_io import resolve_source_path
 from src.analyzers.table.boxes import _box_grid, _table_from_box_grid
 from src.analyzers.table.rules import _sentence_column
@@ -58,6 +60,26 @@ def _scan_words(doc: KnowledgeDocument) -> dict[int, list[tuple]]:
 def _is_scan_prose(block: Any) -> bool:
     metadata = getattr(block, "metadata", None) or {}
     return bool(metadata.get("scan_masthead") or metadata.get("scan_table_note"))
+
+
+def _display_formula_numbers(container: ContainerUnit) -> set[int]:
+    formulas: dict[int, list[NormalizedRect]] = {}
+    for block in container.children:
+        if (isinstance(block, FormulaBlock) and not block.is_tombstoned and (box := _bbox(block))
+                and (page := _page_idx(block)) is not None):
+            formulas.setdefault(page, []).append(box)
+
+    numbers = set()
+    for index, block in enumerate(container.children):
+        if not isinstance(block, (ParagraphBlock, UnknownBlock)) or block.is_tombstoned:
+            continue
+        if not (box := _bbox(block)) or not _FORMULA_NUMBER_RE.fullmatch(_get_text(block).strip()):
+            continue
+        center = (box.y0 + box.y1) / 2
+        if any(formula.x1 + _LABEL_ALIGN < box.x0 and formula.y0 <= center <= formula.y1
+               for formula in formulas.get(_page_idx(block), ())):
+            numbers.add(index)
+    return numbers
 
 
 def _repeated_columns(grid: List[List["TableCell"]]) -> bool:
@@ -796,6 +818,7 @@ class TableDetectorAnalyzer(BaseAnalyzer):
 
         indices_to_remove: set = set()
         replacements: Dict[int, TableBlock] = {}
+        formula_numbers = _display_formula_numbers(container)
 
         for page_num, page_blocks in pages.items():
             columns = _absorb_stray_columns(_cluster_columns(page_blocks))
@@ -864,6 +887,10 @@ class TableDetectorAnalyzer(BaseAnalyzer):
                     # kind of silent misclassification.
                     row_count = len(run)
                     run_indices = {orig_idx for orig_idx, _ in flat_blocks}
+                    if run_indices & formula_numbers:
+                        # Detached equation numbers and the surrounding prose
+                        # can line up after the display formulas are classified.
+                        continue
                     has_separators = bool(separator_indices & {i - 1 for i in run_indices} |
                                          separator_indices & {i + 1 for i in run_indices})
 

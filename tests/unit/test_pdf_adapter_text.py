@@ -109,3 +109,38 @@ def test_named_math_glyph_is_recovered_at_its_own_position(monkeypatch):
     monkeypatch.setattr(pdf_glyphs.fitz, "Font", lambda **_: SimpleNamespace(glyph_count=2, this=None))
     monkeypatch.setattr(pdf_glyphs.fitz.mupdf, "fz_get_glyph_name2", lambda _font, _glyph: "summationdisplay")
     assert pdf_glyphs.text_blocks(Page(), 0)[0]["lines"][0]["spans"][0]["text"] == "∑\ufffd"
+
+
+def test_zero_advance_type3_masks_do_not_replace_native_text():
+    class Page:
+        def __init__(self):
+            self.parent = self
+
+        def get_fonts(self, *, full):
+            return [(3, "n/a", "Type3", "Mask"), (4, "n/a", "Type3", "BitmapText")]
+
+        def xref_get_key(self, xref, key):
+            if key == "ToUnicode":
+                return "null", "null"
+            assert key == "CharProcs"
+            return "dict", "<</a0 6 0 R/a1 7 0 R/a2 8 0 R>>" if xref == 3 else "<</a0 6 0 R/a1 9 0 R>>"
+
+        def xref_stream(self, xref):
+            if xref == 8:
+                return b"3 0 0 0 0 0 d1\n"
+            width = b"3" if xref == 9 else b"0"
+            return width + b" 0 0 0 3 4 d1\n3 0 0 4 0 0 cm\nBI\n/IM true\n/BPC 1\nID \x00\nEI\n"
+
+        def get_text(self, mode, *, flags):
+            mask = {"font": "Mask", "text": "\ufffd", "bbox": (10, 20, 18, 30)}
+            label = {"font": "BitmapText", "text": "01", "bbox": (22, 20, 31, 30)}
+            mixed = {"bbox": (10, 20, 31, 30), "spans": [mask, label]}
+            mask_only = {"bbox": mask["bbox"], "spans": [mask]}
+            return {"blocks": [{"type": 0, "bbox": mixed["bbox"], "lines": [mask_only, mixed]}]}
+
+    page = Page()
+    assert pdf_glyphs.image_mask_fonts(page) == {"Mask"}
+    block, = pdf_glyphs.text_blocks(page, 0)
+    line, = block["lines"]
+    assert [span["text"] for span in line["spans"]] == ["01"]
+    assert block["bbox"] == line["bbox"] == (22, 20, 31, 30)

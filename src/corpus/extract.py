@@ -22,7 +22,7 @@ import pymupdf as fitz
 
 from src.adapters.djvu_adapter import djvu_page_count, djvu_render_pdf, hidden_blocks
 from src.adapters.pdf_adapter import PdfSourceAdapter
-from src.adapters.pdf_glyphs import damaged_text
+from src.adapters.pdf_glyphs import damaged_text, image_mask_fonts
 from src.analyzers import create_default_pipeline
 from src.analyzers.access import block_text, lines, page_of, positioned_text
 from src.analyzers.base import AnalyzerManifest, BaseAnalyzer, KRMPermission
@@ -984,6 +984,21 @@ class CorpusFigureCaptions(BaseAnalyzer):
                     at += 1
 
 
+def _ruled_table_text(table, lines: list, masks: list[fitz.Rect]) -> list[list[str | None]]:
+    def inside(point, bbox):
+        x, y = point
+        return bbox[0] <= x < bbox[2] and bbox[1] <= y < bbox[3]
+
+    if not any(mask.intersects(table.bbox) for mask in masks):
+        return table.extract()
+
+    def cell_text(cell):
+        parts = ["".join(value for point, value in line if inside(point, cell)).strip() for line in lines]
+        return "\n".join(part for part in parts if part)
+
+    return [[cell_text(cell) if cell is not None else None for cell in row.cells] for row in table.rows]
+
+
 class CorpusRuledTables(BaseAnalyzer):
     """Recover simple native ruled grids that the KRM table analyzer left as prose."""
 
@@ -1003,6 +1018,24 @@ class CorpusRuledTables(BaseAnalyzer):
             page = view[0]
             existing = [node.visual_layout.bounding_box for node in walk(doc)
                         if isinstance(node, TableBlock) and node.visual_layout and not node.is_tombstoned]
+            text_lines, masks = [], []
+            if graphics := image_mask_fonts(page):
+                # The table extractor can see masks from a clipped drawing
+                # even when PyMuPDF omits them from the raw text dictionary.
+                masks = [fitz.Rect(span["bbox"]) for span in page.get_texttrace() if span["font"] in graphics]
+                flags = fitz.TEXT_PRESERVE_LIGATURES | fitz.TEXT_PRESERVE_WHITESPACE
+                for block in page.get_text("rawdict", flags=flags, sort=True)["blocks"]:
+                    for line in block.get("lines", ()):
+                        kept = []
+                        for span in line["spans"]:
+                            if span["font"] in graphics:
+                                continue
+                            for char in span["chars"]:
+                                x0, y0, x1, y1 = char["bbox"]
+                                point = ((x0 + x1) / 2, (y0 + y1) / 2)
+                                kept.append((point, char["c"]))
+                        if kept:
+                            text_lines.append(kept)
 
             def normalized(box):
                 values = [max(0.0, min(1.0, coordinate / size))
@@ -1010,7 +1043,7 @@ class CorpusRuledTables(BaseAnalyzer):
                 return NormalizedRect(*values)
 
             for table in page.find_tables(strategy="lines_strict").tables:
-                values = table.extract()
+                values = _ruled_table_text(table, text_lines, masks)
                 if table.row_count < 2 or table.col_count < 2 or sum(bool(text) for row in values for text in row) < 4:
                     continue
                 bounds = normalized(table.bbox)
